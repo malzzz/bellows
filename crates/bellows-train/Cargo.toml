@@ -1,0 +1,17 @@
+[package]
+name = "bellows-train"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+fusion = ["dep:burn-cubecl", "burn-cubecl/fusion"]
+autotune = ["dep:burn-cubecl", "burn-cubecl/autotune"]
+
+[dependencies]
+bellows-hw.workspace = true
+burn = { workspace = true, features = ["std", "wgpu", "flex", "extension", "autodiff", "optim"] }
+burn-cubecl = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

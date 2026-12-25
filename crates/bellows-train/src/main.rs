@@ -1,0 +1,870 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+use burn::tensor::Device;
+
+use bellows_train::bench::{BenchConfig, run_benchmark};
+use bellows_train::checkpoint::load_checkpoint;
+use bellows_train::checks::{
+    run_causality_check, run_overfit_one_batch, run_reference_check, run_restart_verification,
+};
+use bellows_train::config::{DEFAULT_SAMPLE_PROMPT, DataConfig, ModelConfig, TrainConfig};
+use bellows_train::data::ByteDataset;
+use bellows_train::generate::generate_greedy;
+use bellows_train::model::{CausalLm, CausalRuntimeCache};
+use bellows_train::telemetry::{
+    make_flex_device, make_wgpu_device, probe_device, query_macos_vega_telemetry,
+    query_macos_xgmi_hives,
+};
+use bellows_train::train::{evaluate_validation, run_training_with_options};
+
+struct CliArgs {
+    cmd: String,
+    backend: String,
+    gpu_index: usize,
+    out_dir: Option<PathBuf>,
+    out_file: Option<PathBuf>,
+    init_ckpt: Option<PathBuf>,
+    checkpoint: Option<PathBuf>,
+    resume: Option<PathBuf>,
+    steps: Option<usize>,
+    eval_interval: Option<usize>,
+    prompt: Option<String>,
+    new_bytes: Option<usize>,
+    batch_size: Option<usize>,
+    d_model: Option<usize>,
+    n_heads: Option<usize>,
+    d_ff: Option<usize>,
+    n_layers: Option<usize>,
+    seq_len: Option<usize>,
+    warmup_steps: Option<usize>,
+    steady_steps: Option<usize>,
+    min_steady_secs: Option<f64>,
+    max_steady_steps: Option<usize>,
+    phase_warmup_steps: Option<usize>,
+    phase_steps: Option<usize>,
+    poll_ms: Option<u64>,
+    consume_grads: bool,
+    flush_step: bool,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut it = std::env::args().skip(1);
+    let cmd = it.next().ok_or_else(usage)?;
+    let mut backend = "wgpu".to_string();
+    let mut gpu_index = 0usize;
+    let mut out_dir = None;
+    let mut out_file = None;
+    let mut init_ckpt = None;
+    let mut checkpoint = None;
+    let mut resume = None;
+    let mut steps = None;
+    let mut eval_interval = None;
+    let mut prompt = None;
+    let mut new_bytes = None;
+    let mut batch_size = None;
+    let mut d_model = None;
+    let mut n_heads = None;
+    let mut d_ff = None;
+    let mut n_layers = None;
+    let mut seq_len = None;
+    let mut warmup_steps = None;
+    let mut steady_steps = None;
+    let mut min_steady_secs = None;
+    let mut max_steady_steps = None;
+    let mut phase_warmup_steps = None;
+    let mut phase_steps = None;
+    let mut poll_ms = None;
+    let mut consume_grads = false;
+    let mut flush_step = false;
+
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--backend" => backend = it.next().ok_or("missing value for --backend")?,
+            "--gpu-index" => {
+                gpu_index = it
+                    .next()
+                    .ok_or("missing value for --gpu-index")?
+                    .parse()
+                    .map_err(|_| "invalid --gpu-index")?;
+            }
+            "--out-dir" => {
+                out_dir = Some(PathBuf::from(
+                    it.next().ok_or("missing value for --out-dir")?,
+                ))
+            }
+            "--out" => out_file = Some(PathBuf::from(it.next().ok_or("missing value for --out")?)),
+            "--init-ckpt" => {
+                init_ckpt = Some(PathBuf::from(
+                    it.next().ok_or("missing value for --init-ckpt")?,
+                ))
+            }
+            "--checkpoint" => {
+                checkpoint = Some(PathBuf::from(
+                    it.next().ok_or("missing value for --checkpoint")?,
+                ))
+            }
+            "--resume" => {
+                resume = Some(PathBuf::from(
+                    it.next().ok_or("missing value for --resume")?,
+                ))
+            }
+            "--steps" => {
+                steps = Some(
+                    it.next()
+                        .ok_or("missing value for --steps")?
+                        .parse()
+                        .map_err(|_| "invalid --steps")?,
+                );
+            }
+            "--eval-interval" => {
+                eval_interval = Some(
+                    it.next()
+                        .ok_or("missing value for --eval-interval")?
+                        .parse()
+                        .map_err(|_| "invalid --eval-interval")?,
+                );
+            }
+            "--prompt" => prompt = Some(it.next().ok_or("missing value for --prompt")?),
+            "--new-bytes" => {
+                new_bytes = Some(
+                    it.next()
+                        .ok_or("missing value for --new-bytes")?
+                        .parse()
+                        .map_err(|_| "invalid --new-bytes")?,
+                );
+            }
+            "--batch-size" => {
+                batch_size = Some(
+                    it.next()
+                        .ok_or("missing value for --batch-size")?
+                        .parse()
+                        .map_err(|_| "invalid --batch-size")?,
+                );
+            }
+            "--d-model" => {
+                d_model = Some(
+                    it.next()
+                        .ok_or("missing value for --d-model")?
+                        .parse()
+                        .map_err(|_| "invalid --d-model")?,
+                );
+            }
+            "--n-heads" => {
+                n_heads = Some(
+                    it.next()
+                        .ok_or("missing value for --n-heads")?
+                        .parse()
+                        .map_err(|_| "invalid --n-heads")?,
+                );
+            }
+            "--d-ff" => {
+                d_ff = Some(
+                    it.next()
+                        .ok_or("missing value for --d-ff")?
+                        .parse()
+                        .map_err(|_| "invalid --d-ff")?,
+                );
+            }
+            "--n-layers" => {
+                n_layers = Some(
+                    it.next()
+                        .ok_or("missing value for --n-layers")?
+                        .parse()
+                        .map_err(|_| "invalid --n-layers")?,
+                );
+            }
+            "--seq-len" => {
+                seq_len = Some(
+                    it.next()
+                        .ok_or("missing value for --seq-len")?
+                        .parse()
+                        .map_err(|_| "invalid --seq-len")?,
+                );
+            }
+            "--warmup-steps" => {
+                warmup_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --warmup-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --warmup-steps")?,
+                );
+            }
+            "--steady-steps" => {
+                steady_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --steady-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --steady-steps")?,
+                );
+            }
+            "--min-steady-secs" => {
+                min_steady_secs = Some(
+                    it.next()
+                        .ok_or("missing value for --min-steady-secs")?
+                        .parse()
+                        .map_err(|_| "invalid --min-steady-secs")?,
+                );
+            }
+            "--max-steady-steps" => {
+                max_steady_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --max-steady-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --max-steady-steps")?,
+                );
+            }
+            "--phase-warmup-steps" => {
+                phase_warmup_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --phase-warmup-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --phase-warmup-steps")?,
+                );
+            }
+            "--phase-steps" => {
+                phase_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --phase-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --phase-steps")?,
+                );
+            }
+            "--poll-ms" => {
+                poll_ms = Some(
+                    it.next()
+                        .ok_or("missing value for --poll-ms")?
+                        .parse()
+                        .map_err(|_| "invalid --poll-ms")?,
+                );
+            }
+            "--consume-grads" => consume_grads = true,
+            "--flush-step" => flush_step = true,
+            "-h" | "--help" => return Err(usage()),
+            other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
+        }
+    }
+
+    Ok(CliArgs {
+        cmd,
+        backend,
+        gpu_index,
+        out_dir,
+        out_file,
+        init_ckpt,
+        checkpoint,
+        resume,
+        steps,
+        eval_interval,
+        prompt,
+        new_bytes,
+        batch_size,
+        d_model,
+        n_heads,
+        d_ff,
+        n_layers,
+        seq_len,
+        warmup_steps,
+        steady_steps,
+        min_steady_secs,
+        max_steady_steps,
+        phase_warmup_steps,
+        phase_steps,
+        poll_ms,
+        consume_grads,
+        flush_step,
+    })
+}
+
+fn usage() -> String {
+    "Usage: bellows-train <command> [options]
+
+Commands:
+  probe-device     Inspect selected Burn device identity + macOS IOAccelerator dies
+  manifest         Verify Tiny Shakespeare SHA-256 and write dataset_manifest.json
+  check-causality  Run Check 1 (data alignment + suffix/head/batch causality)
+  check-reference  Run Check 2 (identical serialized weights on Flex vs Vega)
+  check-overfit    Run Check 3 (overfit one fixed baseline batch up to 200 steps)
+  train            Run full training trajectory with eval, checkpoints, timing & samples
+  verify-restart   Run Check 4 (fresh-process step-500 reload & 10-step replay check)
+  bench            Run T1 throughput, per-phase timing, and single-die utilization benchmark
+  eval             Evaluate a saved checkpoint on the 64 frozen validation windows
+  sample           Run fixed-prompt greedy generation from a saved checkpoint
+
+Options:
+  --backend <wgpu|flex>       Backend (default: wgpu)
+  --gpu-index <N>             Discrete GPU adapter index (default: 0)
+  --out-dir <DIR>             Output directory (default: artifacts/baseline or artifacts/overfit)
+  --out <FILE>                Output JSON file path (for manifest/checks/bench)
+  --init-ckpt <FILE>          Init checkpoint path for check-reference
+  --checkpoint <FILE>         Checkpoint path (for eval/sample)
+  --resume <FILE>             Resume training from checkpoint
+  --steps <N>                 Override total steps
+  --eval-interval <N>         Override evaluation interval
+  --prompt <TEXT>             Override prompt for sample
+  --new-bytes <N>             Number of bytes to generate (default: 160)
+  --batch-size <B>            Microbatch size (default: 8)
+  --d-model <D>               Transformer width (default: 128)
+  --n-heads <H>               Attention heads (default: d_model / 32)
+  --d-ff <F>                  MLP hidden width (default: 4 * d_model)
+  --n-layers <L>              Number of transformer blocks (default: 4)
+  --seq-len <T>               Sequence length (default: 128)
+  --warmup-steps <N>          Benchmark warmup steps (default: 10)
+  --steady-steps <N>          Benchmark minimum steady-state steps (default: 20)
+  --min-steady-secs <S>       Minimum steady-state window duration in seconds (default: 6.0)
+  --max-steady-steps <N>      Maximum steady-state steps cap (default: 250)
+  --phase-warmup-steps <N>    Unmeasured phase-sync warmup steps before profiling (default: 2)
+  --phase-steps <N>           Phase-synced profiling steps (default: 15)
+  --poll-ms <MS>              macOS ioreg polling interval during steady window (default: 200)
+  --consume-grads             Use deterministic grad_remove() in optimizer (avoids HashMap::drop order jitter)
+  --flush-step                Issue non-blocking device.flush() after each optimizer step"
+        .to_string()
+}
+
+fn build_device(backend: &str, gpu_index: usize) -> Result<Device, String> {
+    match backend {
+        "wgpu" => Ok(make_wgpu_device(gpu_index)),
+        "flex" => Ok(make_flex_device()),
+        other => Err(format!(
+            "unsupported backend: {other} (expected wgpu or flex)"
+        )),
+    }
+}
+
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+    }
+    let txt = serde_json::to_string_pretty(value).map_err(|e| format!("json error: {e}"))?;
+    fs::write(path, txt).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn apply_shape_overrides(
+    model: &mut ModelConfig,
+    data: &mut DataConfig,
+    args: &CliArgs,
+) -> Result<(), String> {
+    if let Some(d) = args.d_model {
+        if d == 0 {
+            return Err("--d-model must be > 0".into());
+        }
+        model.d_model = d;
+        if args.n_heads.is_none() {
+            if !d.is_multiple_of(32) {
+                return Err(format!(
+                    "--d-model ({d}) is not divisible by 32; pass --n-heads explicitly"
+                ));
+            }
+            model.n_heads = d / 32;
+        }
+        if args.d_ff.is_none() {
+            model.d_ff = 4 * d;
+        }
+    }
+    if let Some(h) = args.n_heads {
+        if h == 0 {
+            return Err("--n-heads must be > 0".into());
+        }
+        model.n_heads = h;
+    }
+    if let Some(ff) = args.d_ff {
+        if ff == 0 {
+            return Err("--d-ff must be > 0".into());
+        }
+        model.d_ff = ff;
+    }
+    if let Some(l) = args.n_layers {
+        if l == 0 {
+            return Err("--n-layers must be > 0".into());
+        }
+        model.n_layers = l;
+    }
+    if let Some(t) = args.seq_len {
+        if t == 0 {
+            return Err("--seq-len must be > 0".into());
+        }
+        model.max_seq_len = t;
+        data.seq_len = t;
+    }
+    if let Some(b) = args.batch_size {
+        if b == 0 {
+            return Err("--batch-size must be > 0".into());
+        }
+        data.batch_size = b;
+    }
+    if !model.d_model.is_multiple_of(model.n_heads) {
+        return Err(format!(
+            "d_model ({}) must be divisible by n_heads ({})",
+            model.d_model, model.n_heads
+        ));
+    }
+    model.validate();
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    match args.cmd.as_str() {
+        "probe-device" => {
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let info = probe_device(
+                &device,
+                &args.backend,
+                if args.backend == "wgpu" {
+                    Some(args.gpu_index)
+                } else {
+                    None
+                },
+            );
+            let dies = query_macos_vega_telemetry();
+            let hives = query_macos_xgmi_hives();
+            let payload = serde_json::json!({
+                "device_probe": info,
+                "macos_vega_dies": dies,
+                "macos_xgmi_hives": hives,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            if let Some(out) = args.out_file {
+                write_json(&out, &payload)?;
+            }
+            Ok(())
+        }
+        "manifest" => {
+            let ds = ByteDataset::load(&DataConfig::baseline())?;
+            let manifest = ds.manifest();
+            let out = args
+                .out_file
+                .unwrap_or_else(|| PathBuf::from("artifacts/dataset_manifest.json"));
+            write_json(&out, &manifest)?;
+            println!(
+                "Verified dataset: {} bytes sha256={}",
+                manifest.fingerprint.total_bytes, manifest.fingerprint.full_sha256
+            );
+            println!(
+                "Uniform baseline: nats={:.6} bpb={:.6} ppl={:.3}",
+                manifest.uniform_baseline.mean_nats_per_byte,
+                manifest.uniform_baseline.bits_per_byte,
+                manifest.uniform_baseline.perplexity
+            );
+            println!(
+                "Train-only unigram (+1) baseline: nats={:.6} bpb={:.6} ppl={:.3}",
+                manifest.train_unigram_laplace_baseline.mean_nats_per_byte,
+                manifest.train_unigram_laplace_baseline.bits_per_byte,
+                manifest.train_unigram_laplace_baseline.perplexity
+            );
+            Ok(())
+        }
+        "check-causality" => {
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let label = if args.backend == "wgpu" {
+                format!("wgpu:DiscreteGpu({})", args.gpu_index)
+            } else {
+                "flex:Cpu".to_string()
+            };
+            let report = run_causality_check(&device, &label)?;
+            let out = args.out_file.unwrap_or_else(|| {
+                PathBuf::from(format!("artifacts/causality_{}.json", args.backend))
+            });
+            write_json(&out, &report)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !report.passed {
+                return Err("Check 1 (causality) FAILED".into());
+            }
+            println!("PASS: Check 1 (causality & alignment) on {label}");
+            Ok(())
+        }
+        "check-reference" => {
+            let flex = make_flex_device();
+            let vega = make_wgpu_device(args.gpu_index);
+            let init_ckpt = args
+                .init_ckpt
+                .unwrap_or_else(|| PathBuf::from("artifacts/ref_check_init.ckpt"));
+            let report = run_reference_check(&flex, &vega, &init_ckpt)?;
+            let out = args
+                .out_file
+                .unwrap_or_else(|| PathBuf::from("artifacts/reference_check.json"));
+            write_json(&out, &report)?;
+
+            println!(
+                "Reference Check (Flex vs Vega DiscreteGpu({})):",
+                args.gpu_index
+            );
+            println!(
+                "  loss: flex={:.8} vega={:.8} abs_diff={:.3e}",
+                report.flex_loss, report.vega_loss, report.loss_abs_diff
+            );
+            println!(
+                "  pre_clip_grad_norm: flex={:.8} vega={:.8} abs_diff={:.3e}",
+                report.flex_pre_clip_grad_norm,
+                report.vega_pre_clip_grad_norm,
+                report.grad_norm_abs_diff
+            );
+            println!(
+                "  logits: max_abs={:.3e} rel_l2={:.3e} max_ratio={:.3e} pass={}",
+                report.logits_diff.max_abs,
+                report.logits_diff.rel_l2,
+                report.logits_diff.max_elemwise_ratio,
+                report.logits_diff.elemwise_pass
+            );
+            println!("  Parameter groups:");
+            for g in &report.groups {
+                println!(
+                    "    {:20} grad(max_abs={:.2e}, rel_l2={:.2e}, ratio={:.2e}) upd_w(max_abs={:.2e}, rel_l2={:.2e}) dW_l2(vega={:.2e})",
+                    g.group,
+                    g.grad_diff.max_abs,
+                    g.grad_diff.rel_l2,
+                    g.grad_diff.max_elemwise_ratio,
+                    g.updated_weight_diff.max_abs,
+                    g.updated_weight_diff.rel_l2,
+                    g.vega_update_l2
+                );
+            }
+            println!(
+                "  worst_grad_max_abs={:.3e} worst_grad_rel_l2={:.3e} worst_grad_ratio={:.3e}",
+                report.worst_grad_max_abs,
+                report.worst_grad_rel_l2,
+                report.worst_grad_elemwise_ratio
+            );
+            println!(
+                "  worst_upd_w_max_abs={:.3e} worst_upd_w_rel_l2={:.3e} strict_e2e_elemwise={} outliers={}",
+                report.worst_updated_weight_max_abs,
+                report.worst_updated_weight_rel_l2,
+                report.strict_end_to_end_elemwise_passed,
+                report.update_outliers.len()
+            );
+            println!(
+                "  isolated_adamw (identical grads): max_abs={:.3e} rel_l2={:.3e} passed={}",
+                report.isolated_adamw_max_abs,
+                report.isolated_adamw_rel_l2,
+                report.isolated_adamw_passed
+            );
+            for o in &report.update_outliers {
+                println!(
+                    "    outlier: {}[{}] g_clip(flex={:.3e}, vega={:.3e}, diff={:.3e}) w_diff={:.3e} exact_adamw={:.3e} resid={:.3e}",
+                    o.param,
+                    o.index,
+                    o.g_clipped_flex,
+                    o.g_clipped_vega,
+                    o.g_abs_diff,
+                    o.w_abs_diff,
+                    o.expected_w_diff_exact_adamw,
+                    o.residual_vs_exact_adamw
+                );
+            }
+            println!(
+                "  multistep ({} steps): max_loss_diff={:.3e} final_logits_rel_l2={:.3e} final_w_max_abs={:.3e} final_w_global_rel_l2={:.3e} final_w_param_rel_l2={:.3e} passed={}",
+                report.multistep_trajectory.steps,
+                report.multistep_trajectory.max_loss_abs_diff,
+                report.multistep_trajectory.final_logits_rel_l2,
+                report.multistep_trajectory.final_weight_max_abs,
+                report.multistep_trajectory.final_weight_global_rel_l2,
+                report.multistep_trajectory.final_weight_max_param_rel_l2,
+                report.multistep_trajectory.passed
+            );
+            println!(
+                "  all_blocks_updated={} all_finite={} passed={}",
+                report.all_blocks_updated, report.all_finite, report.passed
+            );
+            if !report.passed {
+                return Err("Check 2 (Flex vs Vega reference check) FAILED".into());
+            }
+            println!("PASS: Check 2 (Flex vs Vega reference check)");
+            Ok(())
+        }
+        "check-overfit" => {
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let mut cfg = TrainConfig::baseline(args.gpu_index);
+            apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
+            let ds = ByteDataset::load(&cfg.data)?;
+            let steps = args.steps.unwrap_or(200);
+            let out_dir = args
+                .out_dir
+                .unwrap_or_else(|| PathBuf::from("artifacts/overfit"));
+            let csv_path = out_dir.join("overfit_one_batch.csv");
+            let report = run_overfit_one_batch(&cfg, &ds, &device, steps, &csv_path)?;
+            write_json(&out_dir.join("overfit_one_batch.json"), &report)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !report.passed {
+                return Err("Check 3 (overfit one batch) FAILED".into());
+            }
+            println!(
+                "PASS: Check 3 (overfit one batch): {:.2}% cross-entropy reduction",
+                report.reduction_percent
+            );
+            Ok(())
+        }
+        "train" => {
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let mut cfg = TrainConfig::baseline(args.gpu_index);
+            apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
+            if let Some(s) = args.steps {
+                cfg.total_steps = s;
+            }
+            if let Some(ei) = args.eval_interval {
+                cfg.eval_interval = ei;
+            }
+            let out_dir = args
+                .out_dir
+                .unwrap_or_else(|| PathBuf::from("artifacts/baseline"));
+            let ds = ByteDataset::load(&cfg.data)?;
+            let consume = args.consume_grads || cfg!(feature = "fusion");
+            let flush = args.flush_step || cfg!(feature = "fusion");
+            let summary = run_training_with_options(
+                &cfg,
+                &ds,
+                &device,
+                &args.backend,
+                &out_dir,
+                args.resume.as_deref(),
+                consume,
+                flush,
+            )?;
+            println!("=== TRAINING SUMMARY ===");
+            println!(
+                "targets={} wall={:.2}s pure_train={:.2}s steady_ms/step={:.2} steady_tok/s={:.1}",
+                summary.targets_processed,
+                summary.total_wall_secs,
+                summary.pure_train_steps_wall_secs,
+                summary.steady_state_mean_ms_per_step,
+                summary.steady_state_mean_tokens_per_sec
+            );
+            println!(
+                "val_bpb: init={:.6} best={:.6} (step {}) final={:.6} | unigram={:.6} uniform={:.6}",
+                summary.init_val.bits_per_byte,
+                summary.best_val.bits_per_byte,
+                summary.best_val.step,
+                summary.final_val.bits_per_byte,
+                summary.unigram_baseline.bits_per_byte,
+                summary.uniform_baseline.bits_per_byte
+            );
+            Ok(())
+        }
+        "verify-restart" => {
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let ds = ByteDataset::load(&DataConfig::baseline())?;
+            let out_dir = args
+                .out_dir
+                .unwrap_or_else(|| PathBuf::from("artifacts/baseline"));
+            let base_ckpt = out_dir.join("checkpoints/step_0500.ckpt");
+            let ref_json = out_dir.join("restart_reference_501_510.json");
+            let ref_post = out_dir.join("checkpoints/ref_step_0510.ckpt");
+            let ref_logits = out_dir.join("restart_probe_logits_step_0510.bin");
+            let report = run_restart_verification(
+                &base_ckpt,
+                &ref_json,
+                &ref_post,
+                &ref_logits,
+                &ds,
+                &device,
+            )?;
+            let out = args
+                .out_file
+                .unwrap_or_else(|| out_dir.join("restart_check.json"));
+            write_json(&out, &report)?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !report.passed {
+                return Err("Check 4 (fresh-process restart verification) FAILED".into());
+            }
+            println!("PASS: Check 4 (fresh-process step-500 restart & 10-step replay)");
+            Ok(())
+        }
+        "bench" => {
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let mut cfg = BenchConfig::for_shape(8, 128, args.gpu_index);
+            apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
+            if let Some(w) = args.warmup_steps {
+                cfg.warmup_steps = w;
+            }
+            if let Some(s) = args.steady_steps {
+                cfg.steady_steps = s;
+            }
+            if let Some(secs) = args.min_steady_secs {
+                cfg.min_steady_secs = secs;
+            }
+            if let Some(max_s) = args.max_steady_steps {
+                cfg.max_steady_steps = max_s;
+            }
+            if let Some(pw) = args.phase_warmup_steps {
+                cfg.phase_warmup_steps = pw;
+            }
+            if let Some(p) = args.phase_steps {
+                cfg.phase_steps = p;
+            }
+            if let Some(poll) = args.poll_ms {
+                cfg.poll_ms = poll;
+            }
+            cfg.consume_grads = args.consume_grads;
+            cfg.flush_after_step = args.flush_step;
+            let ds = ByteDataset::load(&cfg.data)?;
+            let report = run_benchmark(&cfg, &ds, &device, &args.backend)?;
+            let arm_tag = match (
+                report.device_probe.fusion_enabled,
+                report.device_probe.autotune_enabled,
+            ) {
+                (true, true) => "fusion_autotune",
+                (true, false) => "fusion_on",
+                (false, true) => "autotune_only",
+                (false, false) => "fusion_off",
+            };
+            let out = args.out_file.unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "artifacts/t1/bench_{}_B{}_D{}.json",
+                    arm_tag, cfg.data.batch_size, cfg.model.d_model
+                ))
+            });
+            write_json(&out, &report)?;
+
+            println!("=== T1 BENCHMARK SUMMARY ({}) ===", out.display());
+            println!(
+                "backend={} fusion={} autotune={} die={:?}",
+                report.device_probe.backend_name,
+                report.device_probe.fusion_enabled,
+                report.device_probe.autotune_enabled,
+                report.device_probe.registry_entry_id_hex
+            );
+            println!(
+                "shape: B={} T={} L={} d_model={} n_heads={} d_ff={} params={} ({} tensors) est_gflops/step={:.2}",
+                cfg.data.batch_size,
+                cfg.data.seq_len,
+                cfg.model.n_layers,
+                cfg.model.d_model,
+                cfg.model.n_heads,
+                cfg.model.d_ff,
+                report.total_params,
+                report.num_param_tensors,
+                report.estimated_matmul_flops_per_step / 1e9
+            );
+            println!(
+                "steady ({} steps, {:.2}s): {:.2} ms/step | {:.1} targets/s | {:.3} TFLOP/s | loss {:.4}->{:.4} | finite={}",
+                report.steady_steps,
+                report.steady_elapsed_secs,
+                report.steady_ms_per_step,
+                report.steady_targets_per_sec,
+                report.steady_achieved_matmul_tflops,
+                report.steady_start_loss,
+                report.steady_end_loss,
+                report.steady_all_finite
+            );
+            println!(
+                "phases ({} steps): phased_total={:.2} ms/step (sync_overhead={:+.2} ms / {:+.1}%)",
+                report.phase_steps,
+                report.total_phased_mean_ms,
+                report.phase_sync_overhead_ms,
+                report.phase_sync_overhead_pct
+            );
+            for p in &report.phase_breakdown {
+                println!(
+                    "  {:20} mean={:7.2} ms  med={:7.2} ms  p90={:7.2} ms  ({:5.1}%)",
+                    p.phase, p.stats.mean, p.stats.median, p.stats.p90, p.pct_of_phased_total
+                );
+            }
+            println!(
+                "single_die_corroborated={} (ioreg samples={})",
+                report.single_die_corroborated, report.steady_ioreg_sample_count
+            );
+            for dsum in &report.per_die_steady_summary {
+                let util_str = dsum.device_utilization_pct.as_ref().map_or_else(
+                    || "n/a".to_string(),
+                    |u| {
+                        format!(
+                            "mean={:.1}% med={:.1}% p90={:.1}% max={:.0}%",
+                            u.mean, u.median, u.p90, u.max
+                        )
+                    },
+                );
+                let delta_mb = dsum
+                    .max_vram_delta_bytes
+                    .map(|b| (b as f64) / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                println!(
+                    "  die {} selected={:<5} vram_delta={:+7.1} MB  util: {}",
+                    dsum.registry_id_hex, dsum.is_selected_device, delta_mb, util_str
+                );
+            }
+            if !report.steady_all_finite || !report.phase_all_finite {
+                return Err("benchmark encountered non-finite values".into());
+            }
+            Ok(())
+        }
+        "eval" => {
+            let ckpt_path = args.checkpoint.ok_or("eval requires --checkpoint <FILE>")?;
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let eval_device = device.clone().without_autodiff();
+            let ckpt = load_checkpoint(&ckpt_path)?;
+            let mut data_cfg = ckpt
+                .meta
+                .train_config
+                .as_ref()
+                .map(|c| c.data.clone())
+                .unwrap_or_else(DataConfig::baseline);
+            if data_cfg.seq_len > ckpt.meta.model_config.max_seq_len {
+                data_cfg.seq_len = ckpt.meta.model_config.max_seq_len;
+            }
+            let ds = ByteDataset::load(&data_cfg)?;
+            if let Some(ref expected_fp) = ckpt.meta.dataset_fingerprint
+                && ds.fingerprint != *expected_fp
+            {
+                return Err(format!(
+                    "dataset fingerprint mismatch during eval: checkpoint expects {:?}, loaded {:?}",
+                    expected_fp, ds.fingerprint
+                ));
+            }
+            let model =
+                CausalLm::from_host_weights(&ckpt.meta.model_config, &ckpt.weights, &eval_device);
+            let eval_cache =
+                CausalRuntimeCache::new(ckpt.meta.model_config.max_seq_len, &eval_device);
+            let ev = evaluate_validation(
+                &model,
+                &ds,
+                data_cfg.batch_size,
+                &eval_device,
+                &eval_cache,
+                ckpt.meta.step,
+                ckpt.meta.targets_processed,
+            )?;
+            println!(
+                "checkpoint={} sha256={}",
+                ckpt_path.display(),
+                ckpt.file_sha256
+            );
+            println!("{}", serde_json::to_string_pretty(&ev).unwrap());
+            Ok(())
+        }
+        "sample" => {
+            let ckpt_path = args
+                .checkpoint
+                .ok_or("sample requires --checkpoint <FILE>")?;
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let eval_device = device.clone().without_autodiff();
+            let ckpt = load_checkpoint(&ckpt_path)?;
+            let model =
+                CausalLm::from_host_weights(&ckpt.meta.model_config, &ckpt.weights, &eval_device);
+            let eval_cache =
+                CausalRuntimeCache::new(ckpt.meta.model_config.max_seq_len, &eval_device);
+            let prompt = args
+                .prompt
+                .unwrap_or_else(|| DEFAULT_SAMPLE_PROMPT.to_string());
+            let new_bytes = args.new_bytes.unwrap_or(160);
+            let sample = generate_greedy(
+                &model,
+                &eval_device,
+                &eval_cache,
+                &prompt,
+                new_bytes,
+                "cli_sample",
+                ckpt.meta.step,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&sample).unwrap());
+            Ok(())
+        }
+        other => Err(format!("unknown command: {other}\n\n{}", usage())),
+    }
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("ERROR: {err}");
+        process::exit(1);
+    }
+}

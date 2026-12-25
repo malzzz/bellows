@@ -24,7 +24,10 @@ __pycache__/
 .venv/
 venv/
 
-# Model weights, checkpoints, and logs
+# Model weights, checkpoints, datasets, run outputs, and logs
+/data/
+/runs/
+/artifacts/
 *.gguf
 !bellows-llama/models/ggml-vocab-*.gguf*
 *.safetensors
