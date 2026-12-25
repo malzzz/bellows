@@ -399,6 +399,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bellows-lab"
+version = "0.1.0"
+dependencies = [
+ "good_lp",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bellows-metal"
 version = "0.1.0"
 dependencies = [
@@ -2953,6 +2962,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "good_lp"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1f37ada962c3559962a0b4a707b5530437bee82397d2540c6c50fd0a8002d3c"
+dependencies = [
+ "fnv",
+ "microlp",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3762,6 +3781,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "microlp"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cfe5b69a8007b148b682ab74111db65e1e772c4b8475ce4a5e30ec8986a7371"
+dependencies = [
+ "log",
+ "sprs",
+ "web-time",
 ]
 
 [[package]]
@@ -5381,6 +5411,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "sprs"
+version = "0.11.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59468ff1d42d9e2439415c7dbb6d9d965253dac6986f29dbcda72c2e36e94fb7"
+dependencies = [
+ "ndarray 0.17.2",
+ "num-complex",
+ "num-traits",
+ "smallvec",
 ]
 
 [[package]]

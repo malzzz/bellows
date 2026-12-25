@@ -1,0 +1,9 @@
+[package]
+name = "bellows-lab"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+good_lp = { version = "=1.16.0", default-features = false, features = ["microlp"] }
+serde.workspace = true
+serde_json.workspace = true
