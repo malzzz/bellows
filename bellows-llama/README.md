@@ -12,6 +12,8 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 ## Benchmarks
 
+[Live mixed-request experiments](../docs/reports/L2_mixed_request_isolation.md) on MacPro7,1 used the native AR server, continuous batching and a fixed 512-row microbatch. On NemoChonk-Nano-95B UD-Q4_K_XL with a 4096-token background prompt, stock TP4 share 128 gave a 0.354 s median worst active gap and 9.212 s median late TTFT. The opt-in lab priority turn at the same share gave 0.356 s and 0.528 s, with a 13.860 s median long job versus 13.702 s stock. Qwen3.8-27B Q4_K_P missed the 0.5 s gap objective with that policy in a smaller 2048-token smoke case. These are reduced TP4 traces. On the original 131072-token background prompts with two simultaneous bridged TP2 workers, Nemo measured a 0.347 s active gap and 0.361 s late TTFT. Qwen measured 0.505 s and 0.521/0.496 s. Single observations only, with Qwen reaching 1114 W. Full TP4 was thermally blocked. The experimental switches are off by default.
+
 Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD Radeon Pro Vega II Duo (4x `gfx906` dies, 32 GiB HBM2 each = 128 GiB total), macOS Metal wave64 (`-ngl 99 -fa 1`).
 
 ### C7: Wave64 `BK=64` Tiled Prefill GEMM (Dense & MoE, All 29 Wave64 Types)

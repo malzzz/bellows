@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/bellows-hw",
+    "crates/bellows-lab",
     "crates/bellows-metal",
     "crates/bellows-train",
 ]
