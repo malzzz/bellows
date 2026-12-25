@@ -1,5 +1,6 @@
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-lab.h"
 
 #include "log.h"
 
@@ -58,6 +59,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
         if (task.type == SERVER_TASK_TYPE_CANCEL) {
             cleanup_pending_task(task.id_target);
         }
+        server_lab::emit("queue", task.id);
         reset_timer |= task_resets_idle_timer(task.type);
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
         if (front) {

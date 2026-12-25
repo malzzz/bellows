@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-lab.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -1217,6 +1218,7 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+    server_lab::turns lab_turns;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1707,6 +1709,8 @@ private:
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+        if (server_lab::trace()) server_lab::emit("settings", llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt), prefill_share(llama_n_ubatch(ctx_tgt)), params_base.cont_batching);
+        server_lab::emit("capacity", llama_n_ctx(ctx_tgt), n_ctx_slot(), llama_model_n_ctx_train(model_tgt), params_base.n_parallel);
 
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -2341,6 +2345,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        server_lab::emit("admit", slot.task->id, slot.id, slot.task->n_tokens(), slot.n_ctx);
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -2385,6 +2390,7 @@ private:
         slot.sampled = result.tok;
 
         slot.generated.append(token_str, result.tok);
+        server_lab::emit("commit", slot.task->id, slot.id, slot.stats.n_gen, result.tok);
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
         }
@@ -3307,6 +3313,7 @@ private:
                     const int id_task = task.id;
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    server_lab::emit("select", task.id, plan.id_slot);
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -4274,6 +4281,25 @@ private:
             std::stable_sort(fill_order.begin(), fill_order.end(), [](const server_slot * a, const server_slot * b) {
                 return (a->task ? a->task->id : INT_MAX) < (b->task ? b->task->id : INT_MAX);
             });
+
+            if (server_lab::priority() && params_base.cont_batching && n_shared > batch.size() &&
+                    !mctx && !spec && params_base.n_ctx_checkpoints == 0) {
+                server_slot * base = slot_batched;
+                lab_turns.order(fill_order, [&](server_slot * s) {
+                    if (!s->is_processing()) {
+                        return true;
+                    }
+                    if (!base) {
+                        base = s;
+                    }
+                    return s->task->type == SERVER_TASK_TYPE_COMPLETION && !s->task->is_parent() && !s->task->is_child()
+                        && s->can_split() && s->inp_embd.empty() && !s->task->params.cache_prompt && base->can_batch_with(*s);
+                }, [](server_slot * s) {
+                    return s->state == SLOT_STATE_STARTED || s->state == SLOT_STATE_PROCESSING_PROMPT;
+                }, [](server_slot * s) {
+                    return s->state == SLOT_STATE_STARTED && s->task->n_tokens() > 0 && s->task->n_tokens() <= 128;
+                });
+            }
         }
 
         // next, batch any pending prompts without exceeding n_batch
@@ -5019,6 +5045,19 @@ private:
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
+        if (server_lab::trace()) {
+            server_lab::emit("begin", -1, -1, batch.view.size(), has_output);
+            for (int i = off, end = off + batch.view.size(); i < end; ) {
+                const auto & t = batch.tokens[i];
+                const int start = i++;
+                while (i < end && batch.tokens[i].id_slot == t.id_slot && batch.tokens[i].is_prompt == t.is_prompt) {
+                    ++i;
+                }
+                const auto & s = slots[t.id_slot];
+                server_lab::emit(t.is_prompt ? "prompt" : "decode", s.task ? s.task->id : -1, t.id_slot, i - start, t.pos[0]);
+            }
+        }
+
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
@@ -5027,6 +5066,7 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        server_lab::emit("end", -1, -1, ret);
 
         if (ret != 0) {
             {
@@ -5712,6 +5752,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            if (server_lab::trace()) {
+                server_lab::emit("request", task.id, -1, std::atoi(req.get_param("lab").c_str()));
+            }
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,
@@ -6123,6 +6166,9 @@ void server_routes::init_routes() {
         GGML_UNUSED(ctx_server);
 
         res->ok({{"status", "ok"}});
+        if (server_lab::trace()) {
+            res->headers["X-Lab-Ns"] = std::to_string(server_lab::now());
+        }
         return res;
     };
 
@@ -6367,6 +6413,9 @@ void server_routes::init_routes() {
 
     this->post_completions = [this](const server_http_req & req) {
         auto res = create_response();
+        if (server_lab::trace()) {
+            server_lab::emit("arrival", -1, -1, std::atoi(req.get_param("lab").c_str()));
+        }
         std::vector<raw_buffer> files; // dummy
         const json body = json::parse(req.body);
         return handle_completions_impl(

@@ -1,4 +1,10 @@
-# bellows-lab L1
+# bellows-lab
+
+The [L2 live harness](live/README.md) runs separate, guarded native server experiments on MacPro7,1.
+See [mixed-request results and limits](../../docs/reports/L2_mixed_request_isolation.md).
+The Rust example only computes fixed-placement predictions.
+
+## L1
 
 CPU-only replay of a known cohort on four warm Vega II dies. All serving
 predictions are modeled. See the [experiment report](../../docs/reports/L1_placement_replay.md)

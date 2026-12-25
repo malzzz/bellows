@@ -2470,6 +2470,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 } else {
                     dev->mtl_device = ggml_metal_device_default_discrete();
                 }
+                if (getenv("TOSH_LAB_REGISTRY")) {
+                    fprintf(stderr, "LAB_REGISTRY %d %llu\n", device, (unsigned long long) dev->mtl_device.registryID);
+                }
                 [all release];
             } else {
                 dev->mtl_device = ggml_metal_device_default_discrete();
