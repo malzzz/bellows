@@ -1,0 +1,32 @@
+# OS and editors
+.DS_Store
+*.swp
+*.tmp
+.idea/
+.vscode/
+*.code-workspace
+
+# Local agent overrides
+AGENTS.local.md
+
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+
+# CMake / C++ build directories
+/build/
+/build-*/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Model weights, checkpoints, and logs
+*.gguf
+!bellows-llama/models/ggml-vocab-*.gguf*
+*.safetensors
+*.ckpt
+*.log

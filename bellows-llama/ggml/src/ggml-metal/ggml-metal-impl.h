@@ -1,0 +1,2380 @@
+#ifndef GGML_METAL_IMPL
+#define GGML_METAL_IMPL
+
+// kernel parameters for mat-mat threadgroups
+//
+// TODO: become function constants
+
+#define SZ_SIMDGROUP 16
+#define N_MM_NK 2
+#define N_MM_NK_TOTAL (SZ_SIMDGROUP * N_MM_NK)
+
+#define N_MM_BLOCK_X 4
+#define N_MM_BLOCK_Y 2
+#define N_MM_SIMD_GROUP_X 2
+#define N_MM_SIMD_GROUP_Y 2
+
+#define N_ARGMAX_NPART_MAX 256
+#define N_SHORT_ROW_NCOLS 8
+#define N_ARGMAX_CHUNK 4096
+
+#define N_SG_CONV_2D 4
+
+// kernel parameters for mat-vec threadgroups
+//
+// N_R0: number of src0 rows to process per simdgroup
+// N_SG: number of simdgroups per threadgroup
+//
+// TODO: for optimal performance, become function of the device and work size
+
+#define N_R0_Q1_0 8
+#define N_SG_Q1_0 2
+
+#define N_R0_Q2_0 8
+#define N_SG_Q2_0 2
+
+#define N_R0_PQ2_0 8
+#define N_R0_PQ2_0_H 8
+#define N_R0_PQ2_0_NC 8
+#define N_SG_PQ2_0 2
+
+#define N_R0_PTQ1_0 4
+#define N_R0_PTQ1_0_NC 8
+#define N_R0_PTQ1_0_W64 8
+#define N_SG_PTQ1_0_W64 1
+#define N_SG_PTQ1_0 2
+
+#define N_R0_Q4_0 4
+#define N_SG_Q4_0 1
+
+#define N_R0_Q4_1 4
+#define N_SG_Q4_1 2
+
+#define N_R0_Q5_0 4
+#define N_SG_Q5_0 2
+
+#define N_R0_Q5_1 4
+#define N_SG_Q5_1 2
+
+#define N_R0_Q8_0 2
+#define N_SG_Q8_0 4
+
+#define N_R0_MXFP4 4
+#define N_SG_MXFP4 1
+
+#define N_R0_NVFP4 2
+#define N_SG_NVFP4 2
+
+#define N_R0_F8_E4M3 2
+#define N_SG_F8_E4M3 4
+
+#define N_R0_Q2_K 4
+#define N_SG_Q2_K 1
+
+#define N_R0_Q3_K 4
+#define N_SG_Q3_K 2
+
+#define N_R0_Q4_K 2
+#define N_SG_Q4_K 2
+
+#define N_R0_Q5_K 2
+#define N_SG_Q5_K 1
+
+#define N_R0_Q6_K 4
+#define N_SG_Q6_K 2
+
+#define N_R0_IQ1_S 4
+#define N_SG_IQ1_S 2
+#define N_R0_IQ1_S_SPLIT 8
+
+#define N_R0_IQ1_M 4
+#define N_SG_IQ1_M 2
+#define N_R0_IQ1_M_SPLIT 8
+
+#define N_R0_IQ2_XXS 4
+#define N_SG_IQ2_XXS 2
+#define N_R0_IQ2_XXS_SPLIT 8
+
+#define N_R0_IQ2_XS 4
+#define N_SG_IQ2_XS 2
+#define N_R0_IQ2_XS_SPLIT 8
+
+#define N_R0_IQ2_S 4
+#define N_SG_IQ2_S 2
+#define N_R0_IQ2_S_SPLIT 8
+
+#define N_R0_IQ3_XXS 4
+#define N_SG_IQ3_XXS 2
+#define N_R0_IQ3_XXS_SPLIT 8
+
+#define N_R0_IQ3_S 4
+#define N_SG_IQ3_S 2
+#define N_R0_IQ3_S_SPLIT 8
+
+#define N_R0_IQ4_NL 2
+#define N_SG_IQ4_NL 2
+
+#define N_R0_IQ4_XS 2
+#define N_R0_IQ4_XS_NC_W64 4
+#define N_SG_IQ4_XS 2
+
+#define N_R0_TQ2_0 4
+#define N_SG_TQ2_0 2
+
+// function constants offsets
+#define FC_FLASH_ATTN_EXT_PAD          100
+#define FC_FLASH_ATTN_EXT_BLK          200
+#define FC_FLASH_ATTN_EXT              300
+#define FC_FLASH_ATTN_EXT_VEC          400
+#define FC_FLASH_ATTN_EXT_VEC_REDUCE   500
+#define FC_MUL_MV                      600
+#define FC_MUL_MM                      700
+#define FC_ROPE                        800
+#define FC_SSM_CONV                    900
+#define FC_SOLVE_TRI                   1000
+#define FC_COUNT_EQUAL                 1100
+#define FC_UNARY                       1200
+#define FC_BIN                         1300
+#define FC_SUM_ROWS                    1400
+#define FC_UPSCALE                     1500
+#define FC_GATED_DELTA_NET             1600
+#define FC_NORM                        1700
+#define FC_TOPK_MOE                    1800
+#define FC_MOE_REDUCE                  1900
+#define FC_DSV4_HC                     2000
+#define FC_PAD                         2100
+#define FC_FLASH_ATTN_EXT_TENSOR       2200
+#define FC_LIGHTNING_INDEXER           2200
+#define FC_MUL_MV_MMA                  2300
+#define FC_TOP_K_MASK                  2400
+#define FC_GROUP_NORM                  2500
+#define FC_TURBO_WHT                   2600
+#define FC_FWHT                        2700
+#define FC_MOE_W64                     2800
+#define FC_FLASH_ATTN_EXT_AMD          2900
+#define FC_DENSE_GU_W64                3000
+
+// op-specific constants
+#define OP_FLASH_ATTN_EXT_NQPSG 8
+#define OP_FLASH_ATTN_EXT_NCPSG 64
+
+#define OP_FLASH_ATTN_EXT_TENSOR_NQPSG       32
+#define OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE 16
+#define OP_FLASH_ATTN_EXT_TENSOR_NCPSG       64
+#define OP_FLASH_ATTN_EXT_TENSOR_NSG         8
+
+#define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
+#define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
+
+#define OP_LIGHTNING_INDEXER_DK    128
+#define OP_LIGHTNING_INDEXER_NHPTG   8
+#define OP_LIGHTNING_INDEXER_NKPSG   8
+#define OP_LIGHTNING_INDEXER_NSG     8
+#define OP_LIGHTNING_INDEXER_NBPTG   8
+// GPUs without simdgroup matrices: tile sizes for vec (small nb) and 2D-tiled (large nb) kernels
+#define OP_LIGHTNING_INDEXER_AMD_NK      64
+#define OP_LIGHTNING_INDEXER_AMD_NB32    32
+#define OP_LIGHTNING_INDEXER_AMD_NB64    64
+#define OP_LIGHTNING_INDEXER_AMD_VEC_NK   8
+#define OP_LIGHTNING_INDEXER_AMD_VEC_NB   4
+
+#define OP_UNARY_NUM_SCALE      10
+#define OP_UNARY_NUM_FILL       11
+#define OP_UNARY_NUM_CLAMP      12
+#define OP_UNARY_NUM_SQR        13
+#define OP_UNARY_NUM_SQRT       14
+#define OP_UNARY_NUM_SIN        15
+#define OP_UNARY_NUM_COS        16
+#define OP_UNARY_NUM_LOG        17
+#define OP_UNARY_NUM_LEAKY_RELU 18
+
+#define OP_UNARY_NUM_TANH        100
+#define OP_UNARY_NUM_RELU        101
+#define OP_UNARY_NUM_SIGMOID     102
+#define OP_UNARY_NUM_GELU        103
+#define OP_UNARY_NUM_GELU_ERF    104
+#define OP_UNARY_NUM_GELU_QUICK  105
+#define OP_UNARY_NUM_SILU        106
+#define OP_UNARY_NUM_ELU         107
+#define OP_UNARY_NUM_NEG         108
+#define OP_UNARY_NUM_ABS         109
+#define OP_UNARY_NUM_SGN         110
+#define OP_UNARY_NUM_STEP        111
+#define OP_UNARY_NUM_HARDSWISH   112
+#define OP_UNARY_NUM_HARDSIGMOID 113
+#define OP_UNARY_NUM_EXP         114
+#define OP_UNARY_NUM_SOFTPLUS    115
+#define OP_UNARY_NUM_EXPM1       116
+#define OP_UNARY_NUM_FLOOR       117
+#define OP_UNARY_NUM_CEIL        118
+#define OP_UNARY_NUM_ROUND       119
+#define OP_UNARY_NUM_TRUNC       120
+#define OP_UNARY_NUM_XIELU       121
+#define OP_UNARY_NUM_RELU_CLAMP_SQR 122
+
+#define OP_SUM_ROWS_NUM_SUM_ROWS 10
+#define OP_SUM_ROWS_NUM_MEAN     11
+
+#define OP_SSM_SCAN_SSD_CS  64 // Metal-specific; Chunk Size; 64 is largest multiple of 8 (simdgroup tile) fitting into 32 KiB Metal threadgroup mem limit (~26.75 KiB shared mem; see smem layout comment in kernel_ssm_scan_ssd_mma_f32)
+#define OP_SSM_SCAN_SSD_HD  64 // Metal-specific; Head Dim the MMA kernel is specialized for (Mamba-2); use_mma gates on d_inner == this
+#define OP_SSM_SCAN_SSD_NSG 4  // Metal-specific; Number of SimdGroups per threadgroup; NSG*32 == threads dispatched per threadgroup
+
+// kernel argument structs
+//
+// - element counters (e.g. ne00) typically use int32_t to reduce register usage
+//   however, be careful from int overflows when using those in the kernel implementation
+//
+// - strides (e.g. nb00) use uint64_t
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  dim;
+    int32_t  nc0;
+} ggml_metal_kargs_concat;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    slope;
+    float    scale;
+    float    bias;
+    float    val;
+    float    min;
+    float    max;
+    float    pre;  // SILU/SIGMOID: input and output factors of a fused SCALE
+    float    post;
+} ggml_metal_kargs_unary;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t offs;
+    uint64_t o1[8];
+} ggml_metal_kargs_bin;
+
+typedef struct {
+    int64_t ne0;
+    int64_t ne1;
+    size_t nb01;
+    size_t nb02;
+    size_t nb11;
+    size_t nb21;
+} ggml_metal_kargs_add_id;
+
+typedef struct {
+    int64_t  ne0;
+    int64_t  ne2;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t s_nb0;
+    uint64_t s_nb1;
+    uint64_t ids_nb0;
+    uint64_t ids_nb1;
+    int32_t  use_ids;
+    int32_t  has_ids;
+} ggml_metal_kargs_mul_mat_scale;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_repeat;
+
+typedef struct {
+    int64_t  nk0;
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    int64_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_cpy;
+
+typedef struct {
+    int64_t  ne10;
+    int64_t  ne11;
+    int64_t  ne12;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t offs;
+    bool     inplace;
+} ggml_metal_kargs_set;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  n_past;
+    int32_t  n_dims;
+    int32_t  n_offs;
+    int32_t  n_ctx_orig;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    int32_t  sect_0;
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
+    bool     src2;
+    bool     inplace;
+} ggml_metal_kargs_rope;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  w_ne1;
+    int32_t  w_ne2;
+    int32_t  w_ne3;
+    int32_t  pad0;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_w3;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    eps;
+    int32_t  n_dims;
+    int32_t  n_offs;
+    int32_t  n_ctx_orig;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    int32_t  sect_0;
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
+    int32_t  has_src2;
+    int32_t  pad1;
+} ggml_metal_kargs_rms_norm_mul_rope;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  nblocks;
+} ggml_metal_kargs_flash_attn_ext_kv_f16;
+
+// gather the K/V cache rows referenced by the kv_rows lists into contiguous F16 buffers
+typedef struct {
+    int32_t  ne11;      // number of rows per list (n_kv_rows)
+    int32_t  ne_12_2;   // number of K/V heads
+    int32_t  ne10;      // DK
+    int32_t  ne20;      // DV, set to 0 to skip gathering V (V is a view of K)
+    uint64_t v_off;     // byte offset of the gathered V region in dst
+    uint64_t nb11;      // K source strides (ne13 = 1: the cache is shared by all streams)
+    uint64_t nb12;
+    uint64_t nb21;      // V source strides (ne23 = 1)
+    uint64_t nb22;
+} ggml_metal_kargs_flash_attn_ext_rows;
+
+typedef struct {
+    int32_t  ne11;
+    int32_t  ne_12_2; // assume K and V are same shape
+    int32_t  ne_12_3;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+} ggml_metal_kargs_flash_attn_ext_pad;
+
+typedef struct {
+    int32_t  ne01;
+    int32_t  ne30;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+} ggml_metal_kargs_flash_attn_ext_blk;
+
+typedef struct {
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne_12_2; // assume K and V are same shape
+    int32_t  ne_12_3;
+    int32_t  ns10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ns20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    float    scale;
+    float    max_bias;
+    float    m0;
+    float    m1;
+    int32_t  n_head_log2;
+    float    logit_softcap;
+} ggml_metal_kargs_flash_attn_ext;
+
+typedef struct {
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne_12_2; // assume K and V are same shape
+    int32_t  ne_12_3;
+    int32_t  ns10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ns20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    float    scale;
+    float    max_bias;
+    float    m0;
+    float    m1;
+    int32_t  n_head_log2;
+    float    logit_softcap;
+    int32_t  n_kv_max_padded;
+    int32_t  has_sinks; // read by the AMD kernels; upstream uses a function constant
+    int32_t  has_mask;  // 0 for bidirectional attention (vision towers), which has no mask
+} ggml_metal_kargs_flash_attn_ext_vec;
+
+// the AMD kernels take their own copy: a field added to the upstream vec struct changes the
+// constant buffer layout and with it the code the Metal compiler emits for them
+typedef struct {
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne_12_2; // assume K and V are same shape
+    int32_t  ne_12_3;
+    int32_t  ns10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ns20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    float    scale;
+    float    max_bias;
+    float    m0;
+    float    m1;
+    int32_t  n_head_log2;
+    float    logit_softcap;
+    int32_t  has_sinks; // read by the AMD kernels; upstream uses a function constant
+    int32_t  has_mask;  // 0 for bidirectional attention (vision towers), which has no mask
+    int32_t  n_kv_max_padded; // sparse: length of the per-row index list
+    uint64_t nb_b1;     // indexed bias head stride (src[6]->nb[1])
+    uint64_t nb_b2;     // indexed bias flattened query stride (src[6]->nb[2])
+    uint64_t nb_bi1;    // bias_idxs flattened query stride (src[7]->nb[1])
+    int32_t  n_bias_bins; // indexed bias bin count (src[6]->ne[0])
+} ggml_metal_kargs_flash_attn_ext_amd;
+
+typedef struct {
+    int32_t  ne30;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  n_kv_max;
+    int32_t  n_kv_max_padded;
+} ggml_metal_kargs_flash_attn_ext_vec_idx;
+
+typedef struct {
+    int32_t  nrows;
+} ggml_metal_kargs_flash_attn_ext_vec_reduce;
+
+typedef struct {
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    int32_t  ne11;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_bi1;
+    int32_t  ne_12_2;
+    int32_t  ne_12_3;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    int32_t  gqa;
+    int32_t  n_kv_batch_div;
+    int32_t  n_q_tiles;
+    int32_t  nwg;
+    float    scale;
+    float    logit_softcap;
+    int32_t  has_sinks;
+    int32_t  has_mask;
+    int32_t  n_kv_max_padded;
+    int32_t  n_bias_bins;
+} ggml_metal_kargs_flash_attn_ext_w64_dec;
+
+typedef struct {
+    int32_t  nrows;
+    int32_t  dv;
+    int32_t  nwg;
+} ggml_metal_kargs_flash_attn_ext_reduce_w64;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne02;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne12;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne0;
+    int32_t  ne1;
+    int16_t  r2;
+    int16_t  r3;
+} ggml_metal_kargs_mul_mm;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  nr0;
+    int16_t  r2;
+    int16_t  r3;
+} ggml_metal_kargs_mul_mv;
+
+// Three independent decode projections sharing the same activation. The Metal
+// backend recognizes adjacent Q/V/K MUL_MAT nodes and launches them as one grid;
+// each segment retains its own strides because mixed GGUF quants are common.
+typedef struct {
+    ggml_metal_kargs_mul_mv q;
+    ggml_metal_kargs_mul_mv v;
+    ggml_metal_kargs_mul_mv k;
+    uint32_t                nwg_q;
+    uint32_t                nwg_v;
+} ggml_metal_kargs_mul_mv_qvk;
+
+// 2 to 4 adjacent decode projections sharing src1
+typedef struct {
+    ggml_metal_kargs_mul_mv m[4];
+    uint32_t                nwg[4];
+    int32_t                 n_ops;
+} ggml_metal_kargs_mul_mv_multi;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne0;
+    int32_t  ne1;
+    int16_t  r2;
+    int16_t  r3;
+} ggml_metal_kargs_mul_mv_ext;
+
+typedef struct {
+    int32_t  ne02;
+    int32_t  ne10;
+    int32_t  ne11;  // n_expert_used (bcast)
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  ne21; // n_tokens
+    int32_t  ne20;  // n_expert_used
+    uint64_t nb21;
+} ggml_metal_kargs_mul_mm_id_map0;
+
+typedef struct {
+    int32_t  ne0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb21;
+} ggml_metal_kargs_mul_mm_id_zero;
+
+typedef struct {
+    int32_t  ne;
+    int32_t  ne20;
+    int32_t  ne21;
+    uint64_t nb21;
+    int32_t  tile_m;
+    int32_t  n_wg;
+    int32_t  emit_tail;
+    int32_t  tile_m1;
+    int32_t  tile_m2;
+    int32_t  cut0;
+    int32_t  cut1;
+    uint32_t map1_u32_off;
+    uint32_t map2_u32_off;
+    uint32_t ind_u32_off;
+    uint32_t grid_x[12];
+} ggml_metal_kargs_moe_scatter;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  ne20;
+    int32_t  ne0;
+    int32_t  ne1;
+} ggml_metal_kargs_moe_t1;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne02;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne20;
+    int32_t  ne21;
+    int32_t  ne0;
+    int32_t  ne1;
+    int16_t  r2;
+    int16_t  r3;
+} ggml_metal_kargs_mul_mm_id;
+
+typedef struct {
+    int32_t  nei0;
+    int32_t  nei1;
+    uint64_t nbi1;
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  ne0;
+    int32_t  ne1;
+    uint64_t nb1;
+    int32_t  nr0;
+} ggml_metal_kargs_mul_mv_id;
+
+typedef struct {
+    ggml_metal_kargs_mul_mv_id mv;
+    uint64_t nbg1; // per-expert stride of the gate bias
+    uint64_t nbu1; // and of the up bias
+    float    alpha;
+    float    limit;
+} ggml_metal_kargs_mul_mv_id_swiglu_oai;
+
+// NORM
+// RMS_NORM
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne00_t;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    eps;
+    int32_t  nef1[3];
+    int32_t  nef2[3];
+    int32_t  nef3[3];
+    uint64_t nbf1[3];
+    uint64_t nbf2[3];
+    uint64_t nbf3[3];
+    float    scale;
+} ggml_metal_kargs_norm;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne00_4;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    eps;
+} ggml_metal_kargs_rms_norm_back;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    eps;
+} ggml_metal_kargs_l2_norm;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  ngrp;
+    float    eps;
+} ggml_metal_kargs_group_norm;
+
+typedef struct {
+    int32_t  IC;
+    int32_t  IL;
+    int32_t  K;
+    int32_t  s0;
+    uint64_t nb0;
+    uint64_t nb1;
+} ggml_metal_kargs_conv_transpose_1d;
+
+typedef struct {
+    int32_t  T_in;
+    int32_t  T_out;
+    int32_t  OC;
+    int32_t  K;
+    int32_t  K_OC;
+    int32_t  s0;
+    int32_t  p0;
+} ggml_metal_kargs_col2im_1d;
+
+typedef struct {
+    int32_t T;
+    int32_t C;
+} ggml_metal_kargs_snake;
+
+typedef struct {
+    int32_t  IC;
+    int32_t  IH;
+    int32_t  IW;
+    int32_t  KH;
+    int32_t  KW;
+    int32_t  OC;
+    int32_t  s0;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_conv_transpose_2d;
+
+typedef struct {
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  IW;
+    int32_t  IH;
+    int32_t  KW;
+    int32_t  KH;
+    int32_t  IC;
+    int32_t  OC;
+    int32_t  OW;
+    int32_t  OH;
+    int32_t  N;
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  p0;
+    int32_t  p1;
+    int32_t  d0;
+    int32_t  d1;
+    int32_t  nk;    // reduction length per split
+} ggml_metal_kargs_conv_2d;
+
+typedef struct {
+    int32_t  ne;     // output elements
+    int32_t  nsplit;
+} ggml_metal_kargs_conv_2d_reduce;
+
+typedef struct {
+    uint64_t nb00;  // kernel strides
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb10;  // input strides
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb0;   // output strides
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  IW;    // input width
+    int32_t  IH;    // input height
+    int32_t  KW;    // kernel width
+    int32_t  KH;    // kernel height
+    int32_t  C;     // channels (IC == OC for depthwise)
+    int32_t  OW;    // output width
+    int32_t  OH;    // output height
+    int32_t  N;     // batch size
+    int32_t  s0;    // stride x
+    int32_t  s1;    // stride y
+    int32_t  p0;    // padding x
+    int32_t  p1;    // padding y
+    int32_t  d0;    // dilation x
+    int32_t  d1;    // dilation y
+} ggml_metal_kargs_conv_2d_dw;
+
+typedef struct {
+    uint64_t  ofs0;
+    uint64_t  ofs1;
+    int32_t  IW;
+    int32_t  IH;
+    int32_t  CHW;
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  p0;
+    int32_t  p1;
+    int32_t  d0;
+    int32_t  d1;
+    int32_t  N;
+    int32_t  KH;
+    int32_t  KW;
+    int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
+    int32_t  OW;
+} ggml_metal_kargs_im2col;
+
+typedef struct {
+    int32_t  IW;
+    int32_t  OW;
+    int32_t  C;
+    int32_t  B;
+    int32_t  KW;
+    int32_t  d0;
+    uint64_t nb_w2;
+} ggml_metal_kargs_conv1d_dw_silu;
+
+typedef struct {
+    int32_t  IW;
+    int32_t  IH;
+    int32_t  ID;
+    int32_t  OW;
+    int32_t  OH;
+    int32_t  OD;
+    int32_t  KW;
+    int32_t  KH;
+    int32_t  KD;
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  s2;
+    int32_t  p0;
+    int32_t  p1;
+    int32_t  p2;
+    int32_t  d0;
+    int32_t  d1;
+    int32_t  d2;
+    int32_t  IC;
+    int32_t  N;
+    int32_t  OC;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_conv_3d;
+
+typedef struct{
+    int32_t  ne00;
+    uint64_t nb01;
+    int32_t  ne10;
+    uint64_t nb11;
+    int32_t  ne0;
+    uint64_t nb1;
+    int32_t  i00;
+    int32_t  i10;
+    float    alpha;
+    float    limit;
+} ggml_metal_kargs_glu;
+
+typedef struct {
+    uint64_t np;
+} ggml_metal_kargs_sum;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    int64_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_sum_rows;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  net0;
+    int64_t  net1;
+    int64_t  net2;
+    int64_t  net3;
+    uint64_t nbt0;
+    uint64_t nbt1;
+    uint64_t nbt2;
+    uint64_t nbt3;
+    bool     outb;
+} ggml_metal_kargs_cumsum_blk;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  net0;
+    int64_t  net1;
+    int64_t  net2;
+    int64_t  net3;
+    uint64_t nbt0;
+    uint64_t nbt1;
+    uint64_t nbt2;
+    uint64_t nbt3;
+} ggml_metal_kargs_cumsum_add;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    scale;
+    float    max_bias;
+    float    m0;
+    float    m1;
+    int32_t  n_head_log2;
+} ggml_metal_kargs_soft_max;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne00_4;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    scale;
+} ggml_metal_kargs_soft_max_back;
+
+typedef struct {
+    int32_t  ne00;   // classes per row
+    uint64_t nb01;   // logits row stride
+    uint64_t nb1;    // gradient row stride (backward only)
+} ggml_metal_kargs_cross_entropy_rows;
+
+typedef struct {
+    int32_t  n;
+} ggml_metal_kargs_count_equal_masked;
+
+typedef struct {
+    int32_t  ne01;      // queries
+    int32_t  ne02;      // query heads
+    int32_t  ne11;      // keys
+    int32_t  ne12;      // key/value heads
+    int32_t  ne13;      // sequences: dv sits after the dk of every one of them in the DKV result
+    uint64_t nb01, nb02, nb03;  // q
+    uint64_t nb11, nb12, nb13;  // k
+    uint64_t nb21, nb22, nb23;  // v
+    uint64_t nb31, nb32, nb33;  // mask (f16)
+    int32_t  ne32, ne33;        // mask heads and sequences, broadcast
+    int32_t  has_mask;
+    uint64_t nbo1, nbo2, nbo3;  // o: [dv, heads, queries]
+    uint64_t nbg1, nbg2, nbg3;  // gradient of o, same layout
+    uint64_t nbs1, nbs2, nbs3;  // stats: [2, queries, heads]
+    uint64_t nb1, nb2, nb3;     // result
+    float    scale;
+} ggml_metal_kargs_flash_attn_ext_back;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    int64_t  ne10;
+    int64_t  ne11;
+    uint64_t nb10;
+    uint64_t nb11;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+} ggml_metal_kargs_ssm_conv;
+
+typedef struct {
+    int64_t  d_state;
+    int64_t  d_inner;
+    int64_t  n_head;
+    int64_t  n_group;
+    int64_t  n_seq_tokens;
+    int64_t  n_seq_tokens_total;
+    int64_t  token_offset;
+    int64_t  n_seqs;
+    int64_t  K;
+    uint64_t s_off;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t ns12;
+    uint64_t nb13;
+    uint64_t nb20;
+    uint64_t nb21;
+    uint64_t ns21;
+    uint64_t nb22;
+    int64_t  ne30;
+    uint64_t nb31;
+    uint64_t nb41;
+    uint64_t nb42;
+    uint64_t ns42;
+    uint64_t nb43;
+    uint64_t nb51;
+    uint64_t nb52;
+    uint64_t ns52;
+    uint64_t nb53;
+    uint64_t nb0;
+} ggml_metal_kargs_ssm_scan;
+
+typedef struct {
+    int64_t  d_state;
+    int64_t  d_inner;
+    int64_t  n_head;
+    int64_t  n_group;
+    int64_t  n_seq_tokens;
+    int64_t  n_seq_tokens_total;
+    int64_t  token_offset;
+    int64_t  n_seqs;
+    int64_t  K;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t sd_nb_seq;
+    uint64_t sd_nb_slot;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb31;
+    uint64_t nb41;
+    uint64_t nb42;
+    uint64_t nb43;
+    uint64_t nb51;
+    uint64_t nb52;
+    uint64_t nb53;
+    uint64_t nb_z1;
+    uint64_t nb_z2;
+    uint64_t nb_z3;
+    uint64_t cb_offs;
+    int32_t  use_dt_fuse;
+    int32_t  use_post_fuse;
+} ggml_metal_kargs_ssm_scan_w64;
+
+typedef struct {
+    int32_t  d_state;
+    int32_t  n_group;
+    int32_t  n_seq_tokens;
+    int32_t  NT;
+    uint64_t nb41;
+    uint64_t nb42;
+    uint64_t nb43;
+    uint64_t nb51;
+    uint64_t nb52;
+    uint64_t nb53;
+    uint64_t cb_offs;
+} ggml_metal_kargs_ssm_scan_ssd_cb;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne20;
+    int32_t  ne21;
+    int32_t  ne22;
+    int32_t  ne23;
+    uint64_t nb20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ns02;
+    int32_t  ns12;
+    int32_t  ns22;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t s_nb1;  // cache row stride when the state is read straight from the cache
+    uint64_t sd_nb1; // cache row stride when the new state is written straight into it
+    float    eps_q;  // l2 norm of q and k done in the kernel: x / sqrt(sum(x^2) + eps)
+    float    eps_k;
+    int32_t  n_pend; // replay: pending tokens per seq in pend_k, pend_v and pend_gb
+    int32_t  keep;   // replay: write the state after the replay, not the final one
+    uint64_t nb61;   // pend_k
+    uint64_t nb62;
+    uint64_t nb63;
+    uint64_t nb71;   // pend_v
+    uint64_t nb72;
+    uint64_t nb73;
+    uint64_t nb81;   // pend_gb
+    uint64_t nb82;
+    uint64_t nb83;
+    uint64_t nb31;   // g
+    uint64_t nb32;
+    uint64_t nb33;
+    uint64_t nb41;   // beta
+    uint64_t nb42;
+    uint64_t nb43;
+    float    raw_lb;   // KDA lower_bound when raw_mode == 1
+    int32_t  raw_mode; // 0: a * softplus(g + dt), 1: raw_lb / (1 + exp((g + dt) * a))
+} ggml_metal_kargs_gated_delta_net;
+
+typedef struct {
+    int32_t  H;   // value heads
+    int32_t  Hq;  // q/k heads, each shared by H/Hq value heads
+    int32_t  T;   // tokens per sequence
+    int32_t  B;   // sequences
+    int32_t  NT;  // chunks of 64 tokens per sequence
+    int32_t  has_dht;
+    uint64_t nb01, nb02, nb03; // q
+    uint64_t nb11, nb12, nb13; // k
+    uint64_t nb21, nb22, nb23; // v
+    uint64_t nb31, nb32, nb33; // g
+    uint64_t nb41, nb42, nb43; // beta
+    uint64_t nb52, nb53;       // initial state
+    uint64_t offs;             // the scratch, in bytes after the start of dst
+    float    scale;
+} ggml_metal_kargs_gated_delta_net_back;
+
+typedef struct {
+    int32_t  H;      // value heads
+    int32_t  Hq;     // q/k heads, each shared by H/Hq value heads
+    int32_t  T;      // tokens per sequence
+    int32_t  B;      // sequences
+    int32_t  NT;     // chunks of 64 tokens per sequence
+    int32_t  n_pend; // replay: pending tokens per seq
+    int32_t  keep;   // replay: write state after replay, not final
+    float    scale;  // 1 / sqrt(128)
+    uint64_t nb01, nb02, nb03; // q
+    uint64_t nb11, nb12, nb13; // k
+    uint64_t nb21, nb22, nb23; // v
+    uint64_t nb31, nb32, nb33; // g (or raw alpha)
+    uint64_t nb41, nb42, nb43; // beta (or raw beta)
+    uint64_t s_nb1;            // cache row stride when reading state from cache
+    uint64_t sd_nb1;           // cache row stride when writing state to cache
+    uint64_t nb61, nb62, nb63; // pend_k
+    uint64_t nb71, nb72, nb73; // pend_v
+    uint64_t nb81, nb82, nb83; // pend_gb
+    uint64_t offs;             // scratch byte offset after start of dst
+    float    raw_lb;           // KDA lower_bound when raw_mode == 1
+    int32_t  raw_mode;         // 0: a * softplus(g + dt), 1: raw_lb / (1 + exp((g + dt) * a))
+} ggml_metal_kargs_gated_delta_net_chunk;
+
+typedef struct {
+    int32_t  S_k;
+    int32_t  H_k;
+    int32_t  S_v;
+    int32_t  H_v;
+    int32_t  g0;
+    int32_t  n_st;
+    int32_t  n_seqs;
+    int32_t  use_l2k;
+    int32_t  use_raw;
+    int32_t  raw_mode;
+    float    eps_k;
+    float    raw_lb;
+    uint64_t nb_k1, nb_k2, nb_k3;
+    uint64_t nb_v1, nb_v2, nb_v3;
+    uint64_t nb_g1, nb_g2, nb_g3;
+    uint64_t nb_b1, nb_b2, nb_b3;
+    uint64_t nb_dk1, nb_dk2, nb_dk3;
+    uint64_t nb_dv1, nb_dv2, nb_dv3;
+    uint64_t nb_dg1, nb_dg2, nb_dg3;
+    uint64_t nb_db1, nb_db2, nb_db3;
+} ggml_metal_kargs_gdn_store_pend;
+
+typedef struct {
+    int64_t  n_elements;
+    int32_t  direction;
+} ggml_metal_kargs_turbo_wht;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_solve_tri;
+
+typedef struct {
+    int32_t  ne00t;
+    int32_t  ne00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne10;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_get_rows;
+
+typedef struct {
+    int32_t  nk0;
+    int32_t  ne01;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_set_rows;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_diag;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    int64_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    sf0;
+    float    sf1;
+    float    sf2;
+    float    sf3;
+    float    poffs;
+} ggml_metal_kargs_upscale;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    int64_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  lp0;
+    int32_t  lp1;
+    int32_t  lp2;
+    int32_t  lp3;
+} ggml_metal_kargs_pad;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    int64_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  p0;
+    int32_t  p1;
+} ggml_metal_kargs_pad_reflect_1d;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int64_t  ne0;
+    int64_t  ne1;
+    int64_t  ne2;
+    int64_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  s2;
+    int32_t  s3;
+} ggml_metal_kargs_roll;
+
+typedef struct {
+    uint64_t nb1;
+    int      dim;
+    int      max_period;
+} ggml_metal_kargs_timestep_embedding;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_tri;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    int32_t  top_k;
+} ggml_metal_kargs_argsort;
+
+typedef struct {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    int32_t  top_k;
+    int32_t  len;
+} ggml_metal_kargs_argsort_merge;
+
+typedef struct {
+    int32_t  ne00;   // number of columns (elements per row)
+    int32_t  ne01;   // rows
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;   // row stride in src0
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  top_k;  // k
+} ggml_metal_kargs_top_k;
+
+// widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
+// with GGML_METAL_FWHT_TG_NT threads, instead of one row per simdgroup
+#define GGML_METAL_FWHT_TG_MIN_N 512
+#define GGML_METAL_FWHT_TG_NT    256
+
+typedef struct {
+    int32_t  ne01;      // n_tokens
+    uint64_t nb01;      // logits row stride
+    uint64_t nb1_ids;   // ids row stride
+    float    clamp;
+    float    bias;
+    float    scale;
+} ggml_metal_kargs_topk_moe;
+
+typedef struct {
+    int32_t ne00; // n_embd
+    int32_t ne02; // n_tokens
+} ggml_metal_kargs_moe_reduce;
+
+typedef struct {
+    int32_t n_expert;
+    int32_t n_expert_used;
+    int32_t nrows;
+    int32_t mode;            // 0 softmax, 1 sigmoid, 2 sqrt(softplus), 3 raw (delayed softmax)
+    int32_t with_norm;
+    int32_t delayed_softmax;
+    int32_t has_bias;
+    float   clamp;
+    float   scale;
+} ggml_metal_kargs_tosh_topk_moe;
+
+typedef struct {
+    int32_t nrows;
+} ggml_metal_kargs_fwht;
+
+typedef struct {
+    int32_t nrows;  // rows of the output, one transform block each
+    int32_t nsign;  // width of the sign vector, 0 for none
+} ggml_metal_kargs_fwht_fused;
+
+typedef struct {
+    int32_t  ne00;   // row width, a whole number of 1024 blocks
+    float    eps;
+    uint64_t nb01;   // row strides of the input, the norm output and the transform output
+    uint64_t nb1n;
+    uint64_t nb1h;
+    int32_t  write_norm;
+    int32_t  add;    // the row is the sum of two inputs, written out as well
+    uint64_t nb11;
+    uint64_t nb1a;
+} ggml_metal_kargs_rms_norm_fwht;
+
+typedef struct {
+    int64_t  ne0;
+    float    start;
+    float    step;
+} ggml_metal_kargs_arange;
+
+typedef struct {
+    int64_t val;
+} ggml_metal_kargs_memset;
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_batch;
+    int32_t  mask_ne3;
+    uint64_t nb1;
+    uint64_t nb3;
+    uint64_t nbq1;
+    uint64_t nbq2;
+    uint64_t nbq3;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbw1;
+    uint64_t nbw3;
+    uint64_t nbm1;
+    uint64_t nbm3;
+} ggml_metal_kargs_lightning_indexer;
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  m1;
+    int32_t  m2;
+    int32_t  m3;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int64_t  n_elems;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbm1;
+    uint64_t nbm2;
+    uint64_t nbm3;
+    uint64_t nbk0;
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbs0;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb0;
+    uint64_t nbb1;
+    uint64_t nbe0;
+    uint64_t nbe1;
+    uint64_t nbe2;
+    uint64_t nbe3;
+} ggml_metal_kargs_top_k_mask;
+
+typedef struct {
+    int32_t  n_tokens;
+    int32_t  n_iter;
+    uint64_t nb_m0;
+    uint64_t nb_m1;
+    uint64_t nb_s0;
+    uint64_t nb_b0;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    float    eps;
+    float    pre_eps;
+    float    post_eps;
+    int32_t  pad0;
+} ggml_metal_kargs_dsv4_hc_comb;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_w0;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    float    scale;
+} ggml_metal_kargs_dsv4_hc_pre;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_r0;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_c0;
+    uint64_t nb_c1;
+    uint64_t nb_c2;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    int32_t  has_peer;
+    int32_t  _pad;
+} ggml_metal_kargs_dsv4_hc_post;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+} ggml_metal_kargs_count_equal;
+
+typedef struct {
+    int32_t  k0;
+    int32_t  k1;
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  p0;
+    int32_t  p1;
+    int64_t  IH;
+    int64_t  IW;
+    int64_t  OH;
+    int64_t  OW;
+    int64_t  np;
+} ggml_metal_kargs_pool_2d;
+
+typedef struct {
+    int32_t  k0;
+    int32_t  s0;
+    int32_t  p0;
+    int64_t  IW;
+    int64_t  OW;
+    int64_t  np;
+} ggml_metal_kargs_pool_1d;
+
+typedef struct {
+    int64_t ne00;
+    uint64_t nb01;
+    int64_t npart;
+    int64_t ne01;
+} ggml_metal_kargs_argmax;
+
+typedef struct {
+    int64_t  np;
+} ggml_metal_kargs_opt_step_adamw;
+
+typedef struct {
+    int64_t  np;
+} ggml_metal_kargs_opt_step_sgd;
+
+typedef struct {
+    int64_t ne;
+} ggml_metal_kargs_silu_back;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    eps;
+    float    out_scale;
+    int32_t  has_mul;
+    int32_t  has_tau;
+    int32_t  ne21;
+    int32_t  ne22;
+    int32_t  ne23;
+    int32_t  pad0;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+} ggml_metal_kargs_l2_norm_scale;
+
+typedef struct {
+    int64_t  ne01;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    int64_t  ne10;
+    uint64_t nb11;
+    int64_t  ne0;
+    int64_t  ne1;
+    float    scale;
+    int32_t  has_res2;
+} ggml_metal_kargs_ssm_conv_res;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    uint64_t nb11;
+    uint64_t cur_nb1;
+    uint64_t msg_nb1;
+    uint64_t dst_nb1;
+} ggml_metal_kargs_control;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne11;
+    uint64_t s_nb1;
+    uint64_t s_nb2;
+    uint64_t y_nb1;
+    uint64_t y_nb2;
+    uint64_t d_nb1;
+    uint64_t d_nb2;
+} ggml_metal_kargs_mul_mv_short_t0;
+
+typedef struct {
+    int64_t  ne01;
+    int64_t  nc;
+    int32_t  n_tok;
+    int32_t  n_slots;
+    uint64_t past_nb1;
+    uint64_t past_nb2;
+    uint64_t cur_nb0;
+    uint64_t cur_nb1;
+    uint64_t cur_nb2;
+    uint64_t cell_nb_slot;
+    uint64_t cell_nb_ch;
+    uint64_t cell_nb_seq;
+    uint64_t w_nb1;
+    float    scale;
+    int32_t  has_res2;
+} ggml_metal_kargs_conv_decode;
+
+typedef struct {
+    int64_t  ne01;
+    int64_t  nc;
+    int32_t  n_tok;
+    int32_t  n_slots;
+    int32_t  has_bias;
+    int32_t  has_rows;
+    uint64_t past_nb1;
+    uint64_t past_nb2;
+    uint64_t cur_nb0;
+    uint64_t cur_nb1;
+    uint64_t cur_nb2;
+    uint64_t cell_nb_slot;
+    uint64_t cell_nb_ch;
+    uint64_t cell_nb_seq;
+    uint64_t w_nb1;
+} ggml_metal_kargs_conv_silu_decode;
+
+typedef struct {
+    int32_t  channels;
+    int32_t  n_conv;
+    int32_t  n_tok;
+    int32_t  n_dst;
+    int32_t  n_hist;
+    int32_t  _pad;
+    uint64_t hist_nb1;
+    uint64_t hist_nb2;
+    uint64_t cols_nb1;
+    uint64_t x_nb1;
+    uint64_t x_nb2;
+    uint64_t w_nb1;
+    uint64_t dst_h_nb1;
+    uint64_t dst_h_nb2;
+} ggml_metal_kargs_conv_silu_replay;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne11;
+    uint64_t nb01;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t d_nb1;
+    uint64_t d_nb2;
+    uint64_t s_nb1;
+    uint64_t s_nb2;
+} ggml_metal_kargs_pad_mm_sub;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01_a;
+    int32_t  ne01_b;
+    uint64_t nb_a1;
+    uint64_t nb_a2;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    float    eps;
+} ggml_metal_kargs_concat_rms_norm;
+
+typedef struct {
+    int64_t  ne01;
+    int64_t  nc;
+    int32_t  head_dim;
+    int32_t  n_tok;
+    int32_t  n_slots;
+    int32_t  pad0;
+    uint64_t past_nb1;
+    uint64_t past_nb2;
+    uint64_t cur_nb0;
+    uint64_t cur_nb1;
+    uint64_t cur_nb2;
+    uint64_t cell_nb_slot;
+    uint64_t cell_nb_ch;
+    uint64_t cell_nb_seq;
+    uint64_t w_nb1;
+    uint64_t dyn_nb1;
+    uint64_t dyn_nb2;
+    float    scale;
+    int32_t  pad1;
+} ggml_metal_kargs_conv_dyn_decode;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  d_orig;
+    int32_t  n_prev;
+    int32_t  n_qry;
+    uint64_t prev_nb1;
+    uint64_t prev_nb2;
+    uint64_t cur_nb2;
+    uint64_t q_nb1;
+    uint64_t q_nb2;
+    uint64_t dst_nb1;
+    uint64_t dst_nb2;
+    float    eps;
+    float    scale;
+    int32_t  do_rms;
+} ggml_metal_kargs_attn_res_mix;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  d_orig;
+    int32_t  n_prev;
+    int32_t  n_qry;
+    uint64_t prev_nb1;
+    uint64_t prev_nb2;
+    uint64_t cur_nb2;
+    uint64_t q_nb1;
+    uint64_t q_nb2;
+    uint64_t dst0_nb1;
+    uint64_t dst1_nb1;
+    uint64_t dst2_nb1;
+    float    eps;
+    float    scale;
+    int32_t  do_rms;
+    float    out_eps;
+} ggml_metal_kargs_attn_res_mix_norm;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  d_orig;
+    int32_t  n_head;
+    int32_t  n_tok;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_i0;
+    uint64_t nb_d1;
+    uint64_t head_bytes;
+    float    eps;
+    float    out_scale;
+    int32_t  is_l2;
+    int32_t  is_i32;
+} ggml_metal_kargs_kv_norm_store;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  has_lb;
+    uint64_t nb_g1;
+    uint64_t nb_g2;
+    uint64_t nb_u1;
+    uint64_t nb_u2;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    float    inv_beta;
+    float    beta;
+    float    inv_lb;
+    float    lb;
+} ggml_metal_kargs_situ;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  is_silu;
+    uint64_t nb_g1;
+    uint64_t nb_g2;
+    uint64_t nb_g3;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_x3;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_d3;
+    int32_t  g_bcast0;
+    int32_t  pad0;
+} ggml_metal_kargs_unary_mul;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_r0;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    float    pre_scale;
+    float    post_scale;
+    int32_t  has_peer;
+} ggml_metal_kargs_dsv4_hc_post_sig;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  ne00_t;
+    int32_t  n_tokens;
+    int32_t  has_peer;
+    int32_t  w_ne1;
+    int32_t  w_ne2;
+    uint64_t nb_x1;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_xn1;
+    uint64_t nb_xn2;
+    float    pre_scale;
+    float    post_scale;
+    float    eps;
+    int32_t  pad0;
+} ggml_metal_kargs_dsv4_hc_post_norm;
+
+typedef struct {
+    int32_t  lr;
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    int32_t  pad0;
+    uint64_t nb_w1;
+    uint64_t nb_lo1;
+    uint64_t nb_xn1;
+    uint64_t nb_xn2;
+    uint64_t nb_d1;
+    float    in_scale;
+    float    pre_scale;
+} ggml_metal_kargs_hc_up_pre_gated;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  d_orig;
+    int32_t  is_silu;
+    int32_t  w_ne1;
+    int32_t  w_ne2;
+    int32_t  w_ne3;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_x3;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_w3;
+    uint64_t nb_z1;
+    uint64_t nb_z2;
+    uint64_t nb_z3;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_d3;
+    float    eps;
+} ggml_metal_kargs_norm_mul_gated;
+
+typedef struct {
+    int32_t  d;
+    int32_t  n_rows;
+    int32_t  n_tok;
+    float    eps;
+    uint64_t nb_a2;
+    uint64_t nb_b2;
+    uint64_t nb_w1;
+    uint64_t nb_d1;
+} ggml_metal_kargs_concat_rms_mm;
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_tq;
+    int32_t  n_head;
+    int32_t  n_stream;
+    int32_t  m_ne0;
+    int32_t  m_ne1;
+    int32_t  m_ne2;
+    int32_t  m_ne3;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_i1;
+    uint64_t nb_m1;
+    uint64_t nb_m2;
+    uint64_t nb_m3;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_d3;
+} ggml_metal_kargs_rel_pos_mask;
+
+typedef struct {
+    int32_t  idx_dim;
+    int32_t  kpool;
+    int32_t  n_new;
+    int32_t  rope_mode; // 0 = normal, 1 = neox, 2 = mrope, 3 = imrope
+    uint64_t src_nb1;
+    uint64_t dst_nb1;
+    float    scale;
+    float    eps;
+    int32_t  n_dims;
+    int32_t  n_offs;
+    int32_t  n_ctx_orig;
+    int32_t  has_ff;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    int32_t  sect_0;
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
+} ggml_metal_kargs_kpool_update;
+
+typedef struct {
+    int32_t  ne00;      // input dim K
+    int32_t  ne01;      // output dim n_ff
+    int32_t  act;       // 0=swiglu, 1=swiglu_oai, 2=swiglu_clamp
+    int32_t  has_scale; // 0=none, 1=scalar
+    uint64_t nb01;
+    uint64_t up_nb01;
+    float    p0;        // swiglu_oai: alpha
+    float    p1;        // swiglu_oai/clamp: limit
+} ggml_metal_kargs_dense_gu_w64;
+
+typedef struct {
+    int32_t  D;         // indexer head dim (<= 256)
+    int32_t  n_kv;      // indexer KV cache rows
+    int32_t  blk;       // MSA block size (positions per block)
+    int32_t  nblk;      // number of blocks (n_ps / blk)
+    int32_t  T;         // query tokens per stream
+    int32_t  Hd;        // local indexer heads
+    uint64_t nbk1;      // ik_s row stride (bytes)
+    uint64_t nbq1;      // iq_p token stride (bytes)
+    uint64_t nbq2;      // iq_p head stride (bytes)
+    uint64_t nbpm1;     // pm_s token stride (0 if broadcast)
+    uint64_t nbb1;      // bias_s token stride (0 if broadcast)
+    uint64_t nb1;       // dst token stride (bytes)
+    uint64_t nb2;       // dst head stride (bytes)
+} ggml_metal_kargs_msa_block_score;
+
+typedef struct {
+    int32_t ne1;
+} ggml_metal_kargs_hc3_write;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne0_t;
+    int32_t  norm_ne1;
+    float    eps;
+    uint64_t norm_nb1;
+} ggml_metal_kargs_hc3_read_norm;
+
+#if !defined(__METAL_VERSION__)
+#include <stdlib.h>
+// getenv walks the whole environment under a lock, and the encode path asks the same names once
+// per node and token: each call site reads its variable once
+#ifdef __cplusplus
+#define TOSH_ENV(name) ([]() -> const char * { static const char * tosh_env_v = getenv(name); return tosh_env_v; }())
+#else
+#define TOSH_ENV(name) ({ static int tosh_env_i = 0; static const char * tosh_env_v = NULL; \
+    if (!tosh_env_i) { tosh_env_v = getenv(name); tosh_env_i = 1; } tosh_env_v; })
+#endif
+#endif
+
+#endif // GGML_METAL_IMPL
