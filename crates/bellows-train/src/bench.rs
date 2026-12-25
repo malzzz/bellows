@@ -9,8 +9,8 @@ use crate::model::{CausalLm, CausalRuntimeCache};
 use crate::optim::GlobalClipAdamW;
 use crate::telemetry::{
     BackgroundGpuSampler, BurnPoolSnapshot, DeviceProbeInfo, MetricSummary, TelemetrySample,
-    VegaDieTelemetry, probe_device, query_macos_vega_telemetry, snapshot_burn_pool, summarize_f64,
-    summarize_u64,
+    VegaDieTelemetry, is_gpu_backend, probe_device, query_macos_vega_telemetry, snapshot_burn_pool,
+    summarize_f64, summarize_u64,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -259,7 +259,7 @@ fn summarize_bench_dies(
 ///   and non-zero peak utilization.
 /// - Every other die must stay near-zero VRAM delta (<= 16 MB tolerance for OS WindowServer noise).
 fn check_single_die_corroboration(dies: &[BenchDieSummary], backend_mode: &str) -> bool {
-    if backend_mode != "wgpu" || dies.is_empty() {
+    if !is_gpu_backend(backend_mode) || dies.is_empty() {
         return true;
     }
     let Some(sel) = dies.iter().find(|d| d.is_selected_device) else {
@@ -328,7 +328,7 @@ pub fn run_benchmark(
     let device_probe = probe_device(
         device,
         backend_mode,
-        if backend_mode == "wgpu" {
+        if is_gpu_backend(backend_mode) {
             Some(cfg.gpu_index)
         } else {
             None

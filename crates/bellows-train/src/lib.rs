@@ -3,6 +3,7 @@ pub mod checkpoint;
 pub mod checks;
 pub mod config;
 pub mod data;
+pub mod gemm_bench;
 pub mod generate;
 pub mod model;
 pub mod optim;

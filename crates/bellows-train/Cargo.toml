@@ -7,11 +7,14 @@ edition.workspace = true
 default = []
 fusion = ["dep:burn-cubecl", "burn-cubecl/fusion"]
 autotune = ["dep:burn-cubecl", "burn-cubecl/autotune"]
+metal = ["dep:burn-cubecl", "dep:cubecl", "cubecl/metal-native"]
 
 [dependencies]
 bellows-hw.workspace = true
+bellows-metal.workspace = true
 burn = { workspace = true, features = ["std", "wgpu", "flex", "extension", "autodiff", "optim"] }
 burn-cubecl = { workspace = true, optional = true }
+cubecl = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

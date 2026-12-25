@@ -343,7 +343,7 @@ pub fn run_training_with_options(
     let device_probe = probe_device(
         device,
         mode_label,
-        if mode_label == "wgpu" {
+        if crate::telemetry::is_gpu_backend(mode_label) {
             Some(cfg.gpu_index)
         } else {
             None

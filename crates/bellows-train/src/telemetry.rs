@@ -15,12 +15,20 @@ pub struct DeviceProbeInfo {
     pub discrete_index: Option<usize>,
     pub fusion_enabled: bool,
     pub autotune_enabled: bool,
+    #[serde(default)]
+    pub metal_enabled: bool,
     pub backend_name: String,
     pub device_debug: String,
     pub identity_name: Option<String>,
     pub identity_fingerprint: Option<String>,
     pub registry_entry_id_dec: Option<u64>,
     pub registry_entry_id_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_size_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_size_max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmma_count: Option<usize>,
 }
 
 pub fn backend_name(device: &Device) -> String {
@@ -47,8 +55,40 @@ pub fn make_wgpu_device(index: usize) -> Device {
     Device::wgpu(DeviceKind::DiscreteGpu(index)).autodiff()
 }
 
+#[cfg(feature = "metal")]
+pub fn make_metal_device(index: usize) -> Device {
+    Device::new(burn_cubecl::CubeDevice::Metal(
+        cubecl::device::MetalDevice::DiscreteGpu(index),
+    ))
+    .autodiff()
+}
+
 pub fn make_flex_device() -> Device {
     Device::flex().autodiff()
+}
+
+pub fn is_gpu_backend(mode: &str) -> bool {
+    matches!(mode, "wgpu" | "metal")
+}
+
+#[cfg(any(feature = "fusion", feature = "autotune", feature = "metal"))]
+fn probe_cube_hardware(device: &Device) -> (Option<u32>, Option<u32>, Option<usize>) {
+    let inner = device.as_dispatch().clone().inner();
+    if let burn::backend::DispatchDevice::Cube(cube_dev) = inner {
+        let client = cube_dev.client();
+        let props = client.properties();
+        return (
+            Some(props.hardware.plane_size_min),
+            Some(props.hardware.plane_size_max),
+            Some(props.features.matmul.cmma.len()),
+        );
+    }
+    (None, None, None)
+}
+
+#[cfg(not(any(feature = "fusion", feature = "autotune", feature = "metal")))]
+fn probe_cube_hardware(_device: &Device) -> (Option<u32>, Option<u32>, Option<usize>) {
+    (None, None, None)
 }
 
 pub fn probe_device(device: &Device, mode: &str, index: Option<usize>) -> DeviceProbeInfo {
@@ -65,18 +105,23 @@ pub fn probe_device(device: &Device, mode: &str, index: Option<usize>) -> Device
         } else {
             (None, None, None, None)
         };
+    let (plane_size_min, plane_size_max, cmma_count) = probe_cube_hardware(device);
 
     DeviceProbeInfo {
         backend_mode: mode.to_string(),
         discrete_index: index,
         fusion_enabled: cfg!(feature = "fusion"),
         autotune_enabled: cfg!(feature = "autotune"),
+        metal_enabled: cfg!(feature = "metal"),
         backend_name: backend_name(device),
         device_debug: format!("{device:?}"),
         identity_name,
         identity_fingerprint,
         registry_entry_id_dec,
         registry_entry_id_hex,
+        plane_size_min,
+        plane_size_max,
+        cmma_count,
     }
 }
 

@@ -11,10 +11,13 @@ use bellows_train::checks::{
 };
 use bellows_train::config::{DEFAULT_SAMPLE_PROMPT, DataConfig, ModelConfig, TrainConfig};
 use bellows_train::data::ByteDataset;
+use bellows_train::gemm_bench::run_burn_gemm_benchmark;
 use bellows_train::generate::generate_greedy;
 use bellows_train::model::{CausalLm, CausalRuntimeCache};
+#[cfg(feature = "metal")]
+use bellows_train::telemetry::make_metal_device;
 use bellows_train::telemetry::{
-    make_flex_device, make_wgpu_device, probe_device, query_macos_vega_telemetry,
+    is_gpu_backend, make_flex_device, make_wgpu_device, probe_device, query_macos_vega_telemetry,
     query_macos_xgmi_hives,
 };
 use bellows_train::train::{evaluate_validation, run_training_with_options};
@@ -47,6 +50,10 @@ struct CliArgs {
     poll_ms: Option<u64>,
     consume_grads: bool,
     flush_step: bool,
+    dump_dir: Option<PathBuf>,
+    group: Option<String>,
+    warmup_iters: Option<usize>,
+    bench_iters: Option<usize>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -78,6 +85,10 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut poll_ms = None;
     let mut consume_grads = false;
     let mut flush_step = false;
+    let mut dump_dir = None;
+    let mut group = None;
+    let mut warmup_iters = None;
+    let mut bench_iters = None;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -241,6 +252,28 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--consume-grads" => consume_grads = true,
             "--flush-step" => flush_step = true,
+            "--dump-dir" => {
+                dump_dir = Some(PathBuf::from(
+                    it.next().ok_or("missing value for --dump-dir")?,
+                ))
+            }
+            "--group" => group = Some(it.next().ok_or("missing value for --group")?),
+            "--warmup-iters" => {
+                warmup_iters = Some(
+                    it.next()
+                        .ok_or("missing value for --warmup-iters")?
+                        .parse()
+                        .map_err(|_| "invalid --warmup-iters")?,
+                );
+            }
+            "--bench-iters" => {
+                bench_iters = Some(
+                    it.next()
+                        .ok_or("missing value for --bench-iters")?
+                        .parse()
+                        .map_err(|_| "invalid --bench-iters")?,
+                );
+            }
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
@@ -274,6 +307,10 @@ fn parse_args() -> Result<CliArgs, String> {
         poll_ms,
         consume_grads,
         flush_step,
+        dump_dir,
+        group,
+        warmup_iters,
+        bench_iters,
     })
 }
 
@@ -289,11 +326,12 @@ Commands:
   train            Run full training trajectory with eval, checkpoints, timing & samples
   verify-restart   Run Check 4 (fresh-process step-500 reload & 10-step replay check)
   bench            Run T1 throughput, per-phase timing, and single-die utilization benchmark
+  bench-gemm       Run T2 standalone GEMM benchmark matrix on selected Burn backend
   eval             Evaluate a saved checkpoint on the 64 frozen validation windows
   sample           Run fixed-prompt greedy generation from a saved checkpoint
 
 Options:
-  --backend <wgpu|flex>       Backend (default: wgpu)
+  --backend <wgpu|metal|flex> Backend (default: wgpu; metal requires --features metal)
   --gpu-index <N>             Discrete GPU adapter index (default: 0)
   --out-dir <DIR>             Output directory (default: artifacts/baseline or artifacts/overfit)
   --out <FILE>                Output JSON file path (for manifest/checks/bench)
@@ -318,16 +356,31 @@ Options:
   --phase-steps <N>           Phase-synced profiling steps (default: 15)
   --poll-ms <MS>              macOS ioreg polling interval during steady window (default: 200)
   --consume-grads             Use deterministic grad_remove() in optimizer (avoids HashMap::drop order jitter)
-  --flush-step                Issue non-blocking device.flush() after each optimizer step"
+  --flush-step                Issue non-blocking device.flush() after each optimizer step
+  --dump-dir <DIR>            Optional directory to save raw FP32 GEMM outputs for cross-backend comparison
+  --group <NAME>              Filter bench-gemm cases by group name
+  --warmup-iters <N>          GEMM benchmark warmup iterations (default: 5)
+  --bench-iters <N>           GEMM benchmark measured iterations (default: 20)"
         .to_string()
 }
 
 fn build_device(backend: &str, gpu_index: usize) -> Result<Device, String> {
     match backend {
         "wgpu" => Ok(make_wgpu_device(gpu_index)),
+        "metal" => {
+            #[cfg(feature = "metal")]
+            {
+                Ok(make_metal_device(gpu_index))
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                let _ = gpu_index;
+                Err("backend 'metal' requires building bellows-train with --features metal".into())
+            }
+        }
         "flex" => Ok(make_flex_device()),
         other => Err(format!(
-            "unsupported backend: {other} (expected wgpu or flex)"
+            "unsupported backend: {other} (expected wgpu, metal, or flex)"
         )),
     }
 }
@@ -411,7 +464,7 @@ fn run() -> Result<(), String> {
             let info = probe_device(
                 &device,
                 &args.backend,
-                if args.backend == "wgpu" {
+                if is_gpu_backend(&args.backend) {
                     Some(args.gpu_index)
                 } else {
                     None
@@ -457,8 +510,8 @@ fn run() -> Result<(), String> {
         }
         "check-causality" => {
             let device = build_device(&args.backend, args.gpu_index)?;
-            let label = if args.backend == "wgpu" {
-                format!("wgpu:DiscreteGpu({})", args.gpu_index)
+            let label = if is_gpu_backend(&args.backend) {
+                format!("{}:DiscreteGpu({})", args.backend, args.gpu_index)
             } else {
                 "flex:Cpu".to_string()
             };
@@ -476,7 +529,12 @@ fn run() -> Result<(), String> {
         }
         "check-reference" => {
             let flex = make_flex_device();
-            let vega = make_wgpu_device(args.gpu_index);
+            let target_backend = if args.backend == "flex" {
+                "wgpu"
+            } else {
+                args.backend.as_str()
+            };
+            let vega = build_device(target_backend, args.gpu_index)?;
             let init_ckpt = args
                 .init_ckpt
                 .unwrap_or_else(|| PathBuf::from("artifacts/ref_check_init.ckpt"));
@@ -487,8 +545,8 @@ fn run() -> Result<(), String> {
             write_json(&out, &report)?;
 
             println!(
-                "Reference Check (Flex vs Vega DiscreteGpu({})):",
-                args.gpu_index
+                "Reference Check (Flex vs {} DiscreteGpu({})):",
+                target_backend, args.gpu_index
             );
             println!(
                 "  loss: flex={:.8} vega={:.8} abs_diff={:.3e}",
@@ -709,8 +767,8 @@ fn run() -> Result<(), String> {
             };
             let out = args.out_file.unwrap_or_else(|| {
                 PathBuf::from(format!(
-                    "artifacts/t1/bench_{}_B{}_D{}.json",
-                    arm_tag, cfg.data.batch_size, cfg.model.d_model
+                    "artifacts/t1/bench_{}_{}_B{}_D{}.json",
+                    args.backend, arm_tag, cfg.data.batch_size, cfg.model.d_model
                 ))
             });
             write_json(&out, &report)?;
@@ -785,6 +843,31 @@ fn run() -> Result<(), String> {
             if !report.steady_all_finite || !report.phase_all_finite {
                 return Err("benchmark encountered non-finite values".into());
             }
+            Ok(())
+        }
+        "bench-gemm" => {
+            let device = build_device(&args.backend, args.gpu_index)?;
+            let warmup = args.warmup_iters.unwrap_or(5);
+            let iters = args.bench_iters.unwrap_or(20);
+            let report = run_burn_gemm_benchmark(
+                &device,
+                &args.backend,
+                args.gpu_index,
+                warmup,
+                iters,
+                args.dump_dir.as_deref(),
+                args.group.as_deref(),
+            )?;
+            let out = args.out_file.unwrap_or_else(|| {
+                PathBuf::from(format!("runs/t2/bench_gemm_{}.json", report.backend_arm))
+            });
+            write_json(&out, &report)?;
+            println!(
+                "=== BURN GEMM BENCH COMPLETE ({}, single_die_corroborated={}) -> {} ===",
+                report.backend_arm,
+                report.single_die_corroborated,
+                out.display()
+            );
             Ok(())
         }
         "eval" => {

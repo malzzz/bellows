@@ -399,12 +399,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bellows-metal"
+version = "0.1.0"
+dependencies = [
+ "bellows-hw",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bellows-train"
 version = "0.1.0"
 dependencies = [
  "bellows-hw",
+ "bellows-metal",
  "burn",
  "burn-cubecl",
+ "cubecl",
  "serde",
  "serde_json",
  "sha2",
@@ -1706,8 +1717,6 @@ dependencies = [
 [[package]]
 name = "cubecl-metal"
 version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "888e4a690a66a484e8fec9e61598b0af1c44a6af20fed64d7c8fd4e628843d64"
 dependencies = [
  "block2",
  "bytemuck",
