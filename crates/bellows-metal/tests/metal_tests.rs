@@ -1,6 +1,6 @@
 use bellows_metal::{
     DetRng, GemmKind, GemmLayout, GemmRunParams, MetalGemmContext, T2GemmCase, compare_vs_f64,
-    finite_diff_check_grads, gemm_ref_f64, t2_gemm_cases,
+    finite_diff_check_grads, gemm_ref_f64, select_dw_gemm_strategy, t2_gemm_cases,
 };
 
 #[test]
@@ -125,6 +125,74 @@ fn t2_primary_flops_match_training_step_budget() {
     let total_step_flops = 650_687_545_344.0_f64;
     let mlp_pct = (mlp_flops / total_step_flops) * 100.0;
     assert!((mlp_pct - 63.37).abs() < 0.05, "mlp_pct={mlp_pct}");
+}
+
+#[test]
+fn dw_strategy_routes_swap_t_and_splitk_as_qualified() {
+    // Milestone 1 (allow_splitk = false):
+    // fc1_dw (512x2048, K=8192) triggers MpsF32SwapT; fc2_dw, qkvo_dw, lm_dw use MpsF32.
+    assert_eq!(
+        select_dw_gemm_strategy(512, 2048, 8192, false, true),
+        (GemmKind::MpsF32SwapT, 1)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(2048, 512, 8192, false, true),
+        (GemmKind::MpsF32, 1)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(512, 512, 8192, false, true),
+        (GemmKind::MpsF32, 1)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(512, 256, 8192, false, true),
+        (GemmKind::MpsF32, 1)
+    );
+
+    // Milestone 2 (allow_splitk = true, 16-byte aligned offsets):
+    // Small-output tall-K dW shapes route to w64_f32 Split-K; large-output dW stays on MPS.
+    assert_eq!(
+        select_dw_gemm_strategy(512, 256, 8192, true, true),
+        (GemmKind::W64F32_128x64, 16)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(128, 512, 8192, true, true),
+        (GemmKind::W64F32_64x64, 8)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(512, 128, 8192, true, true),
+        (GemmKind::W64F32_128x64, 16)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(128, 128, 1024, true, true),
+        (GemmKind::W64F32_64x64, 8)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(512, 512, 8192, true, true),
+        (GemmKind::MpsF32, 1)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(512, 2048, 8192, true, true),
+        (GemmKind::MpsF32SwapT, 1)
+    );
+    // Wide-output TN shapes with M < N && N >= 1024 must route to MpsF32SwapT even when
+    // M * N <= 512 * 256, and tiny degenerate shapes stay on MpsF32.
+    assert_eq!(
+        select_dw_gemm_strategy(64, 2048, 8192, true, true),
+        (GemmKind::MpsF32SwapT, 1)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(16, 4096, 4096, true, true),
+        (GemmKind::MpsF32SwapT, 1)
+    );
+    assert_eq!(
+        select_dw_gemm_strategy(8, 8, 2048, true, true),
+        (GemmKind::MpsF32, 1)
+    );
+    // Unaligned offsets disable w64_f32 Split-K safely.
+    assert_eq!(
+        select_dw_gemm_strategy(512, 256, 8192, true, false),
+        (GemmKind::MpsF32, 1)
+    );
 }
 
 #[cfg(target_os = "macos")]

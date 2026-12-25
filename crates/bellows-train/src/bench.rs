@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{DataConfig, ModelConfig, OptimConfig};
 use crate::data::{ByteDataset, TrainSampler};
+use crate::metal_linear::{LinearAccelStats, linear_accel_stats, reset_linear_accel_stats};
 use crate::model::{CausalLm, CausalRuntimeCache};
 use crate::optim::GlobalClipAdamW;
 use crate::telemetry::{
@@ -134,6 +135,8 @@ pub struct BenchReport {
     pub steady_min_loss: f32,
     pub steady_clip_triggered_steps: usize,
     pub steady_all_finite: bool,
+    #[serde(default)]
+    pub steady_linear_accel_stats: LinearAccelStats,
 
     // Phase-synced breakdown window
     #[serde(default)]
@@ -437,6 +440,7 @@ pub fn run_benchmark(
     device
         .sync()
         .map_err(|e| format!("pre-steady sync failed: {e:?}"))?;
+    reset_linear_accel_stats();
     let poll_interval = Duration::from_millis(cfg.poll_ms.max(50));
     let initial_delay = Duration::from_millis((cfg.poll_ms.max(50) / 2).max(50));
     let bg_sampler = BackgroundGpuSampler::start_after_delay(initial_delay, poll_interval);
@@ -488,6 +492,7 @@ pub fn run_benchmark(
         .sync()
         .map_err(|e| format!("post-steady sync failed: {e:?}"))?;
     let steady_elapsed_secs = steady_t0.elapsed().as_secs_f64();
+    let steady_linear_accel_stats = linear_accel_stats();
     let steady_ioreg_samples = bg_sampler.stop_and_collect();
 
     let burn_pool_after_steady = snapshot_burn_pool(device);
@@ -700,6 +705,7 @@ pub fn run_benchmark(
         steady_min_loss,
         steady_clip_triggered_steps: steady_clip_triggered,
         steady_all_finite,
+        steady_linear_accel_stats,
         phase_warmup_steps: cfg.phase_warmup_steps,
         phase_steps: cfg.phase_steps,
         phase_clip_triggered_steps: phase_clip_triggered,

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::str::FromStr;
 
 use burn::tensor::Device;
 
@@ -13,6 +14,9 @@ use bellows_train::config::{DEFAULT_SAMPLE_PROMPT, DataConfig, ModelConfig, Trai
 use bellows_train::data::ByteDataset;
 use bellows_train::gemm_bench::run_burn_gemm_benchmark;
 use bellows_train::generate::generate_greedy;
+use bellows_train::metal_linear::{
+    LinearAccelMode, linear_accel_mode_from_env, set_linear_accel_mode,
+};
 use bellows_train::model::{CausalLm, CausalRuntimeCache};
 #[cfg(feature = "metal")]
 use bellows_train::telemetry::make_metal_device;
@@ -25,6 +29,7 @@ use bellows_train::train::{evaluate_validation, run_training_with_options};
 struct CliArgs {
     cmd: String,
     backend: String,
+    linear_backend: Option<String>,
     gpu_index: usize,
     out_dir: Option<PathBuf>,
     out_file: Option<PathBuf>,
@@ -60,6 +65,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().ok_or_else(usage)?;
     let mut backend = "wgpu".to_string();
+    let mut linear_backend = None;
     let mut gpu_index = 0usize;
     let mut out_dir = None;
     let mut out_file = None;
@@ -93,6 +99,9 @@ fn parse_args() -> Result<CliArgs, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--backend" => backend = it.next().ok_or("missing value for --backend")?,
+            "--linear-backend" => {
+                linear_backend = Some(it.next().ok_or("missing value for --linear-backend")?)
+            }
             "--gpu-index" => {
                 gpu_index = it
                     .next()
@@ -282,6 +291,7 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(CliArgs {
         cmd,
         backend,
+        linear_backend,
         gpu_index,
         out_dir,
         out_file,
@@ -332,6 +342,7 @@ Commands:
 
 Options:
   --backend <wgpu|metal|flex> Backend (default: wgpu; metal requires --features metal)
+  --linear-backend <MODE>     Linear GEMM backend: stock, mps, mps-splitk (default: env BELLOWS_LINEAR_BACKEND or stock)
   --gpu-index <N>             Discrete GPU adapter index (default: 0)
   --out-dir <DIR>             Output directory (default: artifacts/baseline or artifacts/overfit)
   --out <FILE>                Output JSON file path (for manifest/checks/bench)
@@ -458,6 +469,25 @@ fn apply_shape_overrides(
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    let linear_mode = match &args.linear_backend {
+        Some(raw) => LinearAccelMode::from_str(raw)?,
+        None => linear_accel_mode_from_env()?,
+    };
+    set_linear_accel_mode(linear_mode)?;
+    if linear_mode != LinearAccelMode::Stock {
+        let effective_backend = if args.cmd == "check-reference" && args.backend == "flex" {
+            "wgpu"
+        } else {
+            args.backend.as_str()
+        };
+        if effective_backend != "wgpu" {
+            eprintln!(
+                "warning: --linear-backend {} only accelerates --backend wgpu; `--backend {}` will fall back to stock linear ops",
+                linear_mode.as_str(),
+                effective_backend
+            );
+        }
+    }
     match args.cmd.as_str() {
         "probe-device" => {
             let device = build_device(&args.backend, args.gpu_index)?;
@@ -775,12 +805,27 @@ fn run() -> Result<(), String> {
 
             println!("=== T1 BENCHMARK SUMMARY ({}) ===", out.display());
             println!(
-                "backend={} fusion={} autotune={} die={:?}",
+                "backend={} fusion={} autotune={} linear_accel={} interop={} die={:?}",
                 report.device_probe.backend_name,
                 report.device_probe.fusion_enabled,
                 report.device_probe.autotune_enabled,
+                report.device_probe.linear_accel_mode,
+                report.device_probe.wgpu_metal_interop_registered,
                 report.device_probe.registry_entry_id_hex
             );
+            let ls = &report.steady_linear_accel_stats;
+            if ls.total_accelerated_calls() > 0 || ls.stock_fallbacks > 0 {
+                println!(
+                    "steady linear dispatch: fwd={} dx={} dw_mps={} dw_swap_t={} dw_w64_sk={} contig_copies={} fallbacks={}",
+                    ls.mps_f32_fwd,
+                    ls.mps_f32_dx,
+                    ls.mps_f32_dw,
+                    ls.mps_f32_swap_t_dw,
+                    ls.w64_splitk_dw,
+                    ls.contiguous_copies,
+                    ls.stock_fallbacks
+                );
+            }
             println!(
                 "shape: B={} T={} L={} d_model={} n_heads={} d_ff={} params={} ({} tensors) est_gflops/step={:.2}",
                 cfg.data.batch_size,

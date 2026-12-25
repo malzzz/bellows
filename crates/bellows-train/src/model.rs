@@ -7,6 +7,7 @@ use burn::tensor::activation::{gelu, softmax};
 use burn::tensor::{Bool, Device, Gradients, Int, Tensor, TensorData};
 
 use crate::config::ModelConfig;
+use crate::metal_linear::linear_forward;
 use crate::rng::SeededRng;
 
 /// Precomputed device-resident causal mask and position IDs so training and eval steps
@@ -93,17 +94,15 @@ impl CausalSelfAttention {
         let dh = self.d_head;
         debug_assert_eq!(d, h * dh);
 
-        let q = self
-            .w_q
-            .forward(x.clone())
+        let q = linear_forward(&self.w_q, x.clone())
             .reshape([b, t, h, dh])
             .swap_dims(1, 2);
-        let k = self
-            .w_k
-            .forward(x.clone())
+        let k = linear_forward(&self.w_k, x.clone())
             .reshape([b, t, h, dh])
             .swap_dims(1, 2);
-        let v = self.w_v.forward(x).reshape([b, t, h, dh]).swap_dims(1, 2);
+        let v = linear_forward(&self.w_v, x)
+            .reshape([b, t, h, dh])
+            .swap_dims(1, 2);
 
         let scale = 1.0_f32 / (dh as f32).sqrt();
         let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale);
@@ -116,7 +115,7 @@ impl CausalSelfAttention {
         let attn = softmax(masked_scores, 3);
 
         let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, t, d]);
-        self.w_o.forward(ctx)
+        linear_forward(&self.w_o, ctx)
     }
 }
 
@@ -128,8 +127,8 @@ pub struct Mlp {
 
 impl Mlp {
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let h = gelu(self.fc1.forward(x));
-        self.fc2.forward(h)
+        let h = gelu(linear_forward(&self.fc1, x));
+        linear_forward(&self.fc2, h)
     }
 }
 
@@ -567,7 +566,7 @@ impl CausalLm {
         }
 
         let x = self.ln_f.forward(x);
-        self.lm_head.forward(x)
+        linear_forward(&self.lm_head, x)
     }
 
     /// Forward pass + stock Burn CrossEntropyLoss returning `(logits [B, T, V], mean_loss [1])`.

@@ -9,6 +9,11 @@ pub use bellows_hw::{
     query_macos_xgmi_hives, summarize_f64, summarize_u64,
 };
 
+use crate::metal_linear::{
+    ensure_wgpu_metal_interop, linear_accel_mode, mps_linear_compiled,
+    wgpu_metal_interop_registered,
+};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceProbeInfo {
     pub backend_mode: String,
@@ -17,6 +22,12 @@ pub struct DeviceProbeInfo {
     pub autotune_enabled: bool,
     #[serde(default)]
     pub metal_enabled: bool,
+    #[serde(default)]
+    pub mps_linear_compiled: bool,
+    #[serde(default)]
+    pub linear_accel_mode: String,
+    #[serde(default)]
+    pub wgpu_metal_interop_registered: bool,
     pub backend_name: String,
     pub device_debug: String,
     pub identity_name: Option<String>,
@@ -52,6 +63,9 @@ pub struct TelemetrySample {
 }
 
 pub fn make_wgpu_device(index: usize) -> Device {
+    if let Err(err) = ensure_wgpu_metal_interop(index) {
+        eprintln!("warning: wgpu Metal interop init for DiscreteGpu({index}) failed: {err}");
+    }
     Device::wgpu(DeviceKind::DiscreteGpu(index)).autodiff()
 }
 
@@ -113,6 +127,13 @@ pub fn probe_device(device: &Device, mode: &str, index: Option<usize>) -> Device
         fusion_enabled: cfg!(feature = "fusion"),
         autotune_enabled: cfg!(feature = "autotune"),
         metal_enabled: cfg!(feature = "metal"),
+        mps_linear_compiled: mps_linear_compiled(),
+        linear_accel_mode: linear_accel_mode().as_str().to_string(),
+        wgpu_metal_interop_registered: (mode == "wgpu")
+            .then_some(index)
+            .flatten()
+            .map(wgpu_metal_interop_registered)
+            .unwrap_or(false),
         backend_name: backend_name(device),
         device_debug: format!("{device:?}"),
         identity_name,

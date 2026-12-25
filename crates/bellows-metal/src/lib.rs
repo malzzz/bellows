@@ -228,11 +228,44 @@ struct FfiGemmBenchResult {
 }
 
 #[cfg(target_os = "macos")]
+#[repr(C)]
+struct FfiRawGemmOp {
+    kind_raw: i32,
+    layout_raw: i32,
+    m: u32,
+    n: u32,
+    k: u32,
+    lda: u32,
+    ldb: u32,
+    ldc: u32,
+    split_k: u32,
+    swizzle_w: u32,
+    buf_a_ptr: *mut c_void,
+    a_offset: u64,
+    buf_b_ptr: *mut c_void,
+    b_offset: u64,
+    buf_c_ptr: *mut c_void,
+    c_offset: u64,
+}
+
+#[cfg(target_os = "macos")]
+type FfiCompletionFn = unsafe extern "C" fn(*mut c_void);
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn bellows_metal_create(
         target_registry_id: u64,
         gemm_w64_src: *const c_char,
         llama_w64_src: *const c_char,
+        out_info: *mut FfiMetalDeviceInfo,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut c_void;
+
+    fn bellows_metal_create_external(
+        mtl_device_ptr: *mut c_void,
+        mtl_queue_ptr: *mut c_void,
+        gemm_w64_src: *const c_char,
         out_info: *mut FfiMetalDeviceInfo,
         err_buf: *mut c_char,
         err_cap: usize,
@@ -263,6 +296,54 @@ unsafe extern "C" {
         out_iter_gpu_ms: *mut f64,
         out_res: *mut FfiGemmBenchResult,
     );
+
+    fn bellows_metal_exec_gemm_raw(
+        ctx_ptr: *mut c_void,
+        kind_raw: i32,
+        layout_raw: i32,
+        m: u32,
+        n: u32,
+        k: u32,
+        lda: u32,
+        ldb: u32,
+        ldc: u32,
+        split_k: u32,
+        swizzle_w: u32,
+        buf_a_ptr: *mut c_void,
+        a_offset: u64,
+        buf_b_ptr: *mut c_void,
+        b_offset: u64,
+        buf_c_ptr: *mut c_void,
+        c_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_gemm_pair_raw(
+        ctx_ptr: *mut c_void,
+        op1: *const FfiRawGemmOp,
+        op2: *const FfiRawGemmOp,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_wait_last_cb(
+        ctx_ptr: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_async_error_count(ctx_ptr: *mut c_void) -> u64;
+
+    fn bellows_metal_buffer_range_is_init(buf_ptr: *mut c_void, offset: u64, len: u64) -> i32;
+
+    fn bellows_metal_buffer_mark_range_init(buf_ptr: *mut c_void, offset: u64, len: u64);
 }
 
 #[cfg(target_os = "macos")]
@@ -464,6 +545,433 @@ impl MetalGemmContext {
 
 #[cfg(target_os = "macos")]
 impl Drop for MetalGemmContext {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { bellows_metal_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Parameters for executing a strict-FP32 GEMM directly on caller-owned `id<MTLBuffer>` handles.
+#[derive(Clone, Copy, Debug)]
+pub struct RawGemmParams {
+    pub kind: GemmKind,
+    pub layout: GemmLayout,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub lda: usize,
+    pub ldb: usize,
+    pub ldc: usize,
+    pub split_k: usize,
+    pub swizzle_w: usize,
+    pub a_offset: u64,
+    pub b_offset: u64,
+    pub c_offset: u64,
+}
+
+impl RawGemmParams {
+    #[allow(clippy::too_many_arguments)]
+    pub fn contiguous(
+        kind: GemmKind,
+        layout: GemmLayout,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_offset: u64,
+        b_offset: u64,
+        c_offset: u64,
+        split_k: usize,
+    ) -> Self {
+        let lda = match layout {
+            GemmLayout::NN | GemmLayout::NT => k,
+            GemmLayout::TN => m,
+        };
+        let ldb = match layout {
+            GemmLayout::NN | GemmLayout::TN => n,
+            GemmLayout::NT => k,
+        };
+        Self {
+            kind,
+            layout,
+            m,
+            n,
+            k,
+            lda,
+            ldb,
+            ldc: n,
+            split_k: split_k.max(1),
+            swizzle_w: 8,
+            a_offset,
+            b_offset,
+            c_offset,
+        }
+    }
+}
+
+/// T2-qualified strict-FP32 dispatch rule for weight-gradient GEMMs (`TN`: `dW[M, N] = X[K, M]^T * G[K, N]`).
+///
+/// - When `allow_splitk` is true and offsets are 16-byte aligned, small-output tall-K `dW`
+///   (`K >= 1024`, `32 <= M <= 512`, `32 <= N <= 512`, `M * N <= 512 * 256`) routes to
+///   hand-tuned `w64_f32` Split-K kernels.
+/// - When `M < N && N >= 1024` (e.g., `fc1_dw` `512 x 2048 x 8192`), routes to `MpsF32SwapT`
+///   to avoid Apple MPS's `M < N` `TN` slowdown (`2.42x` speedup on Vega II).
+/// - Otherwise routes to direct `MpsF32`.
+pub fn select_dw_gemm_strategy(
+    m: usize,
+    n: usize,
+    k: usize,
+    allow_splitk: bool,
+    offsets_aligned_16: bool,
+) -> (GemmKind, usize) {
+    if allow_splitk
+        && offsets_aligned_16
+        && k >= 1024
+        && (32..=512).contains(&m)
+        && (32..=512).contains(&n)
+        && (m as u64).saturating_mul(n as u64) <= 512 * 256
+    {
+        if k >= 4096 {
+            if m >= 256 {
+                return (GemmKind::W64F32_128x64, 16);
+            }
+            return (GemmKind::W64F32_64x64, 8);
+        }
+        return (GemmKind::W64F32_64x64, 8);
+    }
+    if m < n && n >= 1024 {
+        (GemmKind::MpsF32SwapT, 1)
+    } else {
+        (GemmKind::MpsF32, 1)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_u32_dim(name: &str, value: usize) -> Result<u32, String> {
+    u32::try_from(value).map_err(|_| format!("GEMM parameter {name}={value} exceeds u32::MAX"))
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn drop_boxed_pin(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        let boxed: Box<Box<dyn FnOnce() + Send>> = unsafe { Box::from_raw(ptr.cast()) };
+        (boxed)();
+    }
+}
+
+/// Zero-copy Metal GEMM context bound to an externally owned `id<MTLDevice>` and `id<MTLCommandQueue>`
+/// (such as `wgpu`'s Metal queue obtained via `wgpu_hal::api::Metal`).
+///
+/// Serialized externally via `Mutex`; `Send` because the underlying Objective-C state
+/// retains its Metal objects and is only accessed under exclusive mutable reference.
+pub struct MetalExternalContext {
+    #[cfg(target_os = "macos")]
+    ptr: *mut c_void,
+    info: MetalDeviceInfo,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalExternalContext {}
+
+impl MetalExternalContext {
+    /// Create a strict-FP32 Metal execution context attached to raw Objective-C `id<MTLDevice>`
+    /// and `id<MTLCommandQueue>` pointers (passing null for `mtl_queue_ptr` creates a private queue).
+    ///
+    /// # Safety
+    ///
+    /// `mtl_device_ptr` must be a valid non-null Objective-C `id<MTLDevice>` pointer, and
+    /// `mtl_queue_ptr` must either be null or a valid `id<MTLCommandQueue>` created from that device.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn from_raw_device_and_queue(
+        mtl_device_ptr: *mut c_void,
+        mtl_queue_ptr: *mut c_void,
+    ) -> Result<Self, String> {
+        let mut raw_info = FfiMetalDeviceInfo {
+            registry_id: 0,
+            thread_execution_width: 0,
+            has_unified_memory: 0,
+            supports_mps: 0,
+            max_buffer_length: 0,
+            recommended_max_working_set: 0,
+            name: [0; 128],
+            arch_name: [0; 128],
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let ptr = unsafe {
+            bellows_metal_create_external(
+                mtl_device_ptr,
+                mtl_queue_ptr,
+                GEMM_W64_MSL.as_ptr() as *const c_char,
+                &mut raw_info,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ptr.is_null() {
+            return Err(c_char_buf_to_string(&err_buf));
+        }
+        let info = MetalDeviceInfo {
+            registry_id_dec: raw_info.registry_id,
+            registry_id_hex: format!("0x{:016x}", raw_info.registry_id),
+            name: c_char_buf_to_string(&raw_info.name),
+            arch_name: c_char_buf_to_string(&raw_info.arch_name),
+            thread_execution_width: raw_info.thread_execution_width,
+            has_unified_memory: raw_info.has_unified_memory != 0,
+            supports_mps: raw_info.supports_mps != 0,
+            max_buffer_length: raw_info.max_buffer_length,
+            recommended_max_working_set: raw_info.recommended_max_working_set,
+        };
+        Ok(Self { ptr, info })
+    }
+
+    pub fn info(&self) -> &MetalDeviceInfo {
+        &self.info
+    }
+
+    /// Encode and commit a strict-FP32 GEMM directly onto raw `id<MTLBuffer>` handles.
+    ///
+    /// When `wait_until_completed` is `false` and `on_complete` is `Some(f)`, `f` is invoked from
+    /// Metal's command-buffer completion handler (ideal for keeping upstream buffer pins alive
+    /// without stalling the CPU). If this call returns `Err`, `on_complete` is dropped immediately
+    /// without running on Metal.
+    ///
+    /// # Safety
+    ///
+    /// `buf_a_ptr`, `buf_b_ptr`, and `buf_c_ptr` must be valid `id<MTLBuffer>` pointers on the
+    /// same Metal device, and the caller must ensure prior writes to A/B are ordered before this
+    /// command buffer on the shared queue.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_gemm_raw(
+        &mut self,
+        params: &RawGemmParams,
+        buf_a_ptr: *mut c_void,
+        buf_b_ptr: *mut c_void,
+        buf_c_ptr: *mut c_void,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let m = try_u32_dim("m", params.m)?;
+        let n = try_u32_dim("n", params.n)?;
+        let k = try_u32_dim("k", params.k)?;
+        let lda = try_u32_dim("lda", params.lda)?;
+        let ldb = try_u32_dim("ldb", params.ldb)?;
+        let ldc = try_u32_dim("ldc", params.ldc)?;
+        let split_k = try_u32_dim("split_k", params.split_k)?;
+        let swizzle_w = try_u32_dim("swizzle_w", params.swizzle_w)?;
+
+        let mut err_buf = [0 as c_char; 512];
+
+        // If waiting synchronously, keep `on_complete` on Rust side and run after wait so
+        // ownership is unambiguous even if the GPU returns a command-buffer error.
+        type CompletionCb = Box<dyn FnOnce() + Send>;
+        let (ffi_cb, ffi_ctx, sync_cb): (
+            Option<FfiCompletionFn>,
+            *mut c_void,
+            Option<CompletionCb>,
+        ) = if wait_until_completed {
+            (None, std::ptr::null_mut(), on_complete)
+        } else if let Some(cb) = on_complete {
+            let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(cb);
+            (
+                Some(drop_boxed_pin),
+                Box::into_raw(boxed).cast::<c_void>(),
+                None,
+            )
+        } else {
+            (None, std::ptr::null_mut(), None)
+        };
+
+        let status = unsafe {
+            bellows_metal_exec_gemm_raw(
+                self.ptr,
+                params.kind as i32,
+                params.layout as i32,
+                m,
+                n,
+                k,
+                lda,
+                ldb,
+                ldc,
+                split_k,
+                swizzle_w,
+                buf_a_ptr,
+                params.a_offset,
+                buf_b_ptr,
+                params.b_offset,
+                buf_c_ptr,
+                params.c_offset,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+
+        if status != 0 {
+            if !ffi_ctx.is_null() {
+                // Command buffer was not committed; reclaim the callback cleanly without executing.
+                let _reclaimed: Box<Box<dyn FnOnce() + Send>> =
+                    unsafe { Box::from_raw(ffi_ctx.cast()) };
+            }
+            drop(sync_cb);
+            return Err(c_char_buf_to_string(&err_buf));
+        }
+
+        if let Some(cb) = sync_cb {
+            cb();
+        }
+        Ok(())
+    }
+
+    /// Encode and commit two strict-FP32 GEMMs (e.g., backward `dX` + `dW`) into a single
+    /// `MTLCommandBuffer` on the shared queue with one completion pin.
+    ///
+    /// # Safety
+    ///
+    /// All six `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_gemm_pair_raw(
+        &mut self,
+        params1: &RawGemmParams,
+        buf_a1: *mut c_void,
+        buf_b1: *mut c_void,
+        buf_c1: *mut c_void,
+        params2: &RawGemmParams,
+        buf_a2: *mut c_void,
+        buf_b2: *mut c_void,
+        buf_c2: *mut c_void,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let op1 = FfiRawGemmOp {
+            kind_raw: params1.kind as i32,
+            layout_raw: params1.layout as i32,
+            m: try_u32_dim("op1.m", params1.m)?,
+            n: try_u32_dim("op1.n", params1.n)?,
+            k: try_u32_dim("op1.k", params1.k)?,
+            lda: try_u32_dim("op1.lda", params1.lda)?,
+            ldb: try_u32_dim("op1.ldb", params1.ldb)?,
+            ldc: try_u32_dim("op1.ldc", params1.ldc)?,
+            split_k: try_u32_dim("op1.split_k", params1.split_k)?,
+            swizzle_w: try_u32_dim("op1.swizzle_w", params1.swizzle_w)?,
+            buf_a_ptr: buf_a1,
+            a_offset: params1.a_offset,
+            buf_b_ptr: buf_b1,
+            b_offset: params1.b_offset,
+            buf_c_ptr: buf_c1,
+            c_offset: params1.c_offset,
+        };
+        let op2 = FfiRawGemmOp {
+            kind_raw: params2.kind as i32,
+            layout_raw: params2.layout as i32,
+            m: try_u32_dim("op2.m", params2.m)?,
+            n: try_u32_dim("op2.n", params2.n)?,
+            k: try_u32_dim("op2.k", params2.k)?,
+            lda: try_u32_dim("op2.lda", params2.lda)?,
+            ldb: try_u32_dim("op2.ldb", params2.ldb)?,
+            ldc: try_u32_dim("op2.ldc", params2.ldc)?,
+            split_k: try_u32_dim("op2.split_k", params2.split_k)?,
+            swizzle_w: try_u32_dim("op2.swizzle_w", params2.swizzle_w)?,
+            buf_a_ptr: buf_a2,
+            a_offset: params2.a_offset,
+            buf_b_ptr: buf_b2,
+            b_offset: params2.b_offset,
+            buf_c_ptr: buf_c2,
+            c_offset: params2.c_offset,
+        };
+
+        type CompletionCb = Box<dyn FnOnce() + Send>;
+        let (ffi_cb, ffi_ctx, sync_cb): (
+            Option<FfiCompletionFn>,
+            *mut c_void,
+            Option<CompletionCb>,
+        ) = if wait_until_completed {
+            (None, std::ptr::null_mut(), on_complete)
+        } else if let Some(cb) = on_complete {
+            let boxed: Box<CompletionCb> = Box::new(cb);
+            (
+                Some(drop_boxed_pin),
+                Box::into_raw(boxed).cast::<c_void>(),
+                None,
+            )
+        } else {
+            (None, std::ptr::null_mut(), None)
+        };
+
+        let status = unsafe {
+            bellows_metal_exec_gemm_pair_raw(
+                self.ptr,
+                &op1,
+                &op2,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+
+        if status != 0 {
+            if !ffi_ctx.is_null() {
+                let _reclaimed: Box<CompletionCb> = unsafe { Box::from_raw(ffi_ctx.cast()) };
+            }
+            drop(sync_cb);
+            return Err(c_char_buf_to_string(&err_buf));
+        }
+
+        if let Some(cb) = sync_cb {
+            cb();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn wait_last_cb(&mut self) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let status =
+            unsafe { bellows_metal_wait_last_cb(self.ptr, err_buf.as_mut_ptr(), err_buf.len()) };
+        if status != 0 {
+            return Err(c_char_buf_to_string(&err_buf));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn async_error_count(&self) -> u64 {
+        unsafe { bellows_metal_async_error_count(self.ptr) }
+    }
+
+    /// Check whether `[offset, offset + len)` on a raw `id<MTLBuffer>` has already been marked
+    /// initialized in `wgpu-core`'s `BufferInitTracker` during this buffer's lifetime.
+    ///
+    /// # Safety
+    ///
+    /// `buf_ptr` must be a valid `id<MTLBuffer>` pointer. Must be called under the context mutex.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn buffer_range_is_init(&self, buf_ptr: *mut c_void, offset: u64, len: u64) -> bool {
+        unsafe { bellows_metal_buffer_range_is_init(buf_ptr, offset, len) != 0 }
+    }
+
+    /// Record `[offset, offset + len)` on a raw `id<MTLBuffer>` as initialized in `wgpu-core`.
+    /// Stored as an Objective-C associated object on the `id<MTLBuffer>` so it is automatically
+    /// reclaimed when Metal deallocates the buffer.
+    ///
+    /// # Safety
+    ///
+    /// `buf_ptr` must be a valid `id<MTLBuffer>` pointer. Must be called under the context mutex.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn buffer_mark_range_init(&mut self, buf_ptr: *mut c_void, offset: u64, len: u64) {
+        unsafe { bellows_metal_buffer_mark_range_init(buf_ptr, offset, len) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalExternalContext {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe { bellows_metal_destroy(self.ptr) };

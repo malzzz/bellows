@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <objc/runtime.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,6 +93,13 @@ typedef struct {
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, MPSMatrixMultiplication *> *mpsOps;
+@property (nonatomic, strong) id<MTLBuffer> scratchCT;
+@property (nonatomic, assign) size_t scratchCTBytes;
+@property (nonatomic, strong) id<MTLBuffer> scratchPartial;
+@property (nonatomic, assign) size_t scratchPartialBytes;
+@property (nonatomic, strong) id<MTLCommandBuffer> lastSubmittedCb;
+@property (nonatomic, assign) uint64_t asyncErrorCount;
 @property (nonatomic, assign) uint32_t threadExecutionWidth;
 @end
 
@@ -213,6 +221,11 @@ void *bellows_metal_create(
         if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeSafe;
             opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
         }
 
         NSError *err = nil;
@@ -242,6 +255,7 @@ void *bellows_metal_create(
         state.device = chosen;
         state.queue = [chosen newCommandQueue];
         state.pipelines = [NSMutableDictionary dictionary];
+        state.mpsOps = [NSMutableDictionary dictionary];
 
         NSArray<NSString *> *gemm_fns = @[
             @"gemm_w64_f32_128x128_nn",
@@ -306,11 +320,13 @@ void bellows_metal_destroy(void *ctx_ptr) {
     }
 }
 
-static void encode_transpose(
+static void encode_transpose_offset(
     BellowsMetalState *state,
     id<MTLCommandBuffer> cb,
     id<MTLBuffer> src,
+    NSUInteger src_offset,
     id<MTLBuffer> dst,
+    NSUInteger dst_offset,
     uint32_t rows,
     uint32_t cols,
     uint32_t ld_in,
@@ -321,12 +337,25 @@ static void encode_transpose(
     MetalTransposeParams tp = { rows, cols, ld_in, ld_out };
     [enc setComputePipelineState:pso];
     [enc setBytes:&tp length:sizeof(tp) atIndex:0];
-    [enc setBuffer:src offset:0 atIndex:1];
-    [enc setBuffer:dst offset:0 atIndex:2];
+    [enc setBuffer:src offset:src_offset atIndex:1];
+    [enc setBuffer:dst offset:dst_offset atIndex:2];
     MTLSize tg = MTLSizeMake(32, 8, 1);
     MTLSize grid = MTLSizeMake((cols + 31) / 32, (rows + 31) / 32, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     [enc endEncoding];
+}
+
+static void encode_transpose(
+    BellowsMetalState *state,
+    id<MTLCommandBuffer> cb,
+    id<MTLBuffer> src,
+    id<MTLBuffer> dst,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t ld_in,
+    uint32_t ld_out
+) {
+    encode_transpose_offset(state, cb, src, 0, dst, 0, rows, cols, ld_in, ld_out);
 }
 
 static void encode_cast_f32_to_f16(
@@ -885,5 +914,761 @@ void bellows_metal_bench_gemm(
 
         out_res->iter_count = bench_iters;
         out_res->status = 0;
+    }
+}
+
+typedef void (*BellowsCompletionFn)(void *userdata);
+
+static MPSMatrixMultiplication *get_or_create_mps_op(
+    BellowsMetalState *state,
+    BOOL tL,
+    BOOL tR,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K
+) {
+    NSString *key = [NSString stringWithFormat:@"%d_%d_%u_%u_%u",
+                     tL ? 1 : 0, tR ? 1 : 0, M, N, K];
+    MPSMatrixMultiplication *op = state.mpsOps[key];
+    if (op) {
+        return op;
+    }
+    if (state.mpsOps.count >= 256) {
+        [state.mpsOps removeAllObjects];
+    }
+    op = [[MPSMatrixMultiplication alloc] initWithDevice:state.device
+                                           transposeLeft:tL
+                                          transposeRight:tR
+                                              resultRows:M
+                                           resultColumns:N
+                                         interiorColumns:K
+                                                   alpha:1.0
+                                                    beta:0.0];
+    if (op) {
+        state.mpsOps[key] = op;
+    }
+    return op;
+}
+
+static id<MTLBuffer> ensure_scratch_ct(BellowsMetalState *state, size_t bytes) {
+    if (state.scratchCT && state.scratchCTBytes >= bytes) {
+        return state.scratchCT;
+    }
+    size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    id<MTLBuffer> buf = alloc_private_or_shared(state.device, alloc_bytes);
+    if (!buf) {
+        return nil;
+    }
+    state.scratchCT = buf;
+    state.scratchCTBytes = alloc_bytes;
+    return buf;
+}
+
+static id<MTLBuffer> ensure_scratch_partial(BellowsMetalState *state, size_t bytes) {
+    if (state.scratchPartial && state.scratchPartialBytes >= bytes) {
+        return state.scratchPartial;
+    }
+    size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    id<MTLBuffer> buf = alloc_private_or_shared(state.device, alloc_bytes);
+    if (!buf) {
+        return nil;
+    }
+    state.scratchPartial = buf;
+    state.scratchPartialBytes = alloc_bytes;
+    return buf;
+}
+
+void *bellows_metal_create_external(
+    void *mtl_device_ptr,
+    void *mtl_queue_ptr,
+    const char *gemm_w64_src,
+    BellowsMetalDeviceInfo *out_info,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!mtl_device_ptr || !gemm_w64_src) {
+        snprintf(err_buf, err_cap, "null MTLDevice or MSL source");
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device_ptr;
+        id<MTLCommandQueue> queue = mtl_queue_ptr
+            ? (__bridge id<MTLCommandQueue>)mtl_queue_ptr
+            : [device newCommandQueue];
+        if (!queue) {
+            snprintf(err_buf, err_cap, "failed obtaining MTLCommandQueue");
+            return NULL;
+        }
+
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        opts.languageVersion = MTLLanguageVersion3_2;
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+
+        NSError *err = nil;
+        id<MTLLibrary> gemm_lib = [device newLibraryWithSource:[NSString stringWithUTF8String:gemm_w64_src]
+                                                       options:opts
+                                                         error:&err];
+        if (!gemm_lib) {
+            snprintf(err_buf, err_cap, "failed compiling gemm_w64.metal: %s",
+                     err ? [[err localizedDescription] UTF8String] : "unknown");
+            return NULL;
+        }
+
+        BellowsMetalState *state = [[BellowsMetalState alloc] init];
+        state.device = device;
+        state.queue = queue;
+        state.pipelines = [NSMutableDictionary dictionary];
+        state.mpsOps = [NSMutableDictionary dictionary];
+
+        NSArray<NSString *> *gemm_fns = @[
+            @"gemm_w64_f32_128x128_nn",
+            @"gemm_w64_f32_128x128_nt",
+            @"gemm_w64_f32_128x128_tn",
+            @"gemm_w64_f32_128x64_nn",
+            @"gemm_w64_f32_128x64_nt",
+            @"gemm_w64_f32_128x64_tn",
+            @"gemm_w64_f32_64x64_nn",
+            @"gemm_w64_f32_64x64_nt",
+            @"gemm_w64_f32_64x64_tn",
+            @"gemm_splitk_reduce_f32",
+            @"transpose_f32_2d",
+        ];
+        for (NSString *fn_name in gemm_fns) {
+            id<MTLComputePipelineState> pso = compile_fn(device, gemm_lib, fn_name, err_buf, err_cap);
+            if (!pso) return NULL;
+            state.pipelines[fn_name] = pso;
+            state.threadExecutionWidth = (uint32_t)pso.threadExecutionWidth;
+        }
+
+        if (out_info) {
+            memset(out_info, 0, sizeof(*out_info));
+            out_info->registry_id = device.registryID;
+            out_info->thread_execution_width = state.threadExecutionWidth;
+            out_info->has_unified_memory = device.hasUnifiedMemory ? 1 : 0;
+            out_info->supports_mps = MPSSupportsMTLDevice(device) ? 1 : 0;
+            out_info->max_buffer_length = device.maxBufferLength;
+            out_info->recommended_max_working_set = device.recommendedMaxWorkingSetSize;
+            snprintf(out_info->name, sizeof(out_info->name), "%s", [device.name UTF8String]);
+            snprintf(out_info->arch_name, sizeof(out_info->arch_name), "%s",
+                     [device.architecture.name UTF8String]);
+        }
+
+        return (__bridge_retained void *)state;
+    }
+}
+
+static int32_t validate_and_encode_raw_gemm(
+    BellowsMetalState *state,
+    id<MTLCommandBuffer> cb,
+    int32_t kind_raw,
+    int32_t layout_raw,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t lda,
+    uint32_t ldb,
+    uint32_t ldc,
+    uint32_t split_k,
+    uint32_t swizzle_w,
+    void *buf_a_ptr,
+    uint64_t a_offset,
+    void *buf_b_ptr,
+    uint64_t b_offset,
+    void *buf_c_ptr,
+    uint64_t c_offset,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!buf_a_ptr || !buf_b_ptr || !buf_c_ptr) {
+        snprintf(err_buf, err_cap, "null MTLBuffer pointer");
+        return -1;
+    }
+    if (M == 0 || N == 0 || K == 0) {
+        snprintf(err_buf, err_cap, "GEMM dimensions must be > 0 (M=%u, N=%u, K=%u)", M, N, K);
+        return 1;
+    }
+    if (split_k == 0) split_k = 1;
+
+    BellowsGemmKind kind = (BellowsGemmKind)kind_raw;
+    BellowsGemmLayout layout = (BellowsGemmLayout)layout_raw;
+
+    BOOL is_mps = (kind == BELLOWS_GEMM_MPS_F32 || kind == BELLOWS_GEMM_MPS_F32_SWAP_T);
+    BOOL is_w64_f32 = (kind == BELLOWS_GEMM_W64_F32_128x128 ||
+                       kind == BELLOWS_GEMM_W64_F32_128x64 ||
+                       kind == BELLOWS_GEMM_W64_F32_64x64);
+    if (!is_mps && !is_w64_f32) {
+        snprintf(err_buf, err_cap, "unsupported non-strict-FP32 GemmKind=%d in raw exec", kind_raw);
+        return 2;
+    }
+    if (layout != BELLOWS_LAYOUT_NN && layout != BELLOWS_LAYOUT_NT && layout != BELLOWS_LAYOUT_TN) {
+        snprintf(err_buf, err_cap, "invalid layout=%d", layout_raw);
+        return 2;
+    }
+
+    uint32_t min_lda = (layout == BELLOWS_LAYOUT_TN) ? M : K;
+    uint32_t min_ldb = (layout == BELLOWS_LAYOUT_NT) ? K : N;
+    if (lda < min_lda || ldb < min_ldb || ldc < N) {
+        snprintf(err_buf, err_cap,
+                 "invalid strides: lda=%u (min %u), ldb=%u (min %u), ldc=%u (min %u)",
+                 lda, min_lda, ldb, min_ldb, ldc, N);
+        return 3;
+    }
+    if ((a_offset & 3) != 0 || (b_offset & 3) != 0 || (c_offset & 3) != 0) {
+        snprintf(err_buf, err_cap,
+                 "buffer offsets must be 4-byte aligned (a=%llu, b=%llu, c=%llu)",
+                 (unsigned long long)a_offset,
+                 (unsigned long long)b_offset,
+                 (unsigned long long)c_offset);
+        return 4;
+    }
+    if (is_w64_f32 && (((a_offset & 15) != 0) || ((b_offset & 15) != 0) || ((c_offset & 15) != 0))) {
+        snprintf(err_buf, err_cap,
+                 "w64_f32 requires 16-byte aligned offsets (a=%llu, b=%llu, c=%llu)",
+                 (unsigned long long)a_offset,
+                 (unsigned long long)b_offset,
+                 (unsigned long long)c_offset);
+        return 4;
+    }
+
+    id<MTLBuffer> bufA = (__bridge id<MTLBuffer>)buf_a_ptr;
+    id<MTLBuffer> bufB = (__bridge id<MTLBuffer>)buf_b_ptr;
+    id<MTLBuffer> bufC = (__bridge id<MTLBuffer>)buf_c_ptr;
+
+    uint64_t dev_id = state.device.registryID;
+    if (bufA.device.registryID != dev_id ||
+        bufB.device.registryID != dev_id ||
+        bufC.device.registryID != dev_id) {
+        snprintf(err_buf, err_cap, "MTLBuffer device mismatch");
+        return 5;
+    }
+
+    uint64_t a_rows = (layout == BELLOWS_LAYOUT_TN) ? (uint64_t)K : (uint64_t)M;
+    uint64_t b_rows = (layout == BELLOWS_LAYOUT_NT) ? (uint64_t)N : (uint64_t)K;
+    uint64_t a_bytes = a_rows * (uint64_t)lda * sizeof(float);
+    uint64_t b_bytes = b_rows * (uint64_t)ldb * sizeof(float);
+    uint64_t c_bytes = (uint64_t)M * (uint64_t)ldc * sizeof(float);
+
+    if (a_offset > (uint64_t)bufA.length || a_bytes > (uint64_t)bufA.length - a_offset ||
+        b_offset > (uint64_t)bufB.length || b_bytes > (uint64_t)bufB.length - b_offset ||
+        c_offset > (uint64_t)bufC.length || c_bytes > (uint64_t)bufC.length - c_offset) {
+        snprintf(err_buf, err_cap,
+                 "MTLBuffer bounds exceeded (A %llu+%llu>%llu, B %llu+%llu>%llu, C %llu+%llu>%llu)",
+                 (unsigned long long)a_offset, (unsigned long long)a_bytes, (unsigned long long)bufA.length,
+                 (unsigned long long)b_offset, (unsigned long long)b_bytes, (unsigned long long)bufB.length,
+                 (unsigned long long)c_offset, (unsigned long long)c_bytes, (unsigned long long)bufC.length);
+        return 6;
+    }
+
+    if (is_mps && !MPSSupportsMTLDevice(state.device)) {
+        snprintf(err_buf, err_cap, "MPS not supported on Metal device");
+        return 7;
+    }
+
+    if (kind == BELLOWS_GEMM_MPS_F32) {
+        BOOL tL = (layout == BELLOWS_LAYOUT_TN);
+        BOOL tR = (layout == BELLOWS_LAYOUT_NT);
+        NSUInteger aRows = tL ? K : M;
+        NSUInteger aCols = tL ? M : K;
+        NSUInteger bRows = tR ? N : K;
+        NSUInteger bCols = tR ? K : N;
+        MPSMatrixDescriptor *dA = [MPSMatrixDescriptor matrixDescriptorWithRows:aRows
+                                                                        columns:aCols
+                                                                       rowBytes:(NSUInteger)lda * sizeof(float)
+                                                                       dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *dB = [MPSMatrixDescriptor matrixDescriptorWithRows:bRows
+                                                                        columns:bCols
+                                                                       rowBytes:(NSUInteger)ldb * sizeof(float)
+                                                                       dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *dC = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                        columns:N
+                                                                       rowBytes:(NSUInteger)ldc * sizeof(float)
+                                                                       dataType:MPSDataTypeFloat32];
+        MPSMatrix *mpsA = [[MPSMatrix alloc] initWithBuffer:bufA offset:(NSUInteger)a_offset descriptor:dA];
+        MPSMatrix *mpsB = [[MPSMatrix alloc] initWithBuffer:bufB offset:(NSUInteger)b_offset descriptor:dB];
+        MPSMatrix *mpsC = [[MPSMatrix alloc] initWithBuffer:bufC offset:(NSUInteger)c_offset descriptor:dC];
+        MPSMatrixMultiplication *mpsOp = get_or_create_mps_op(state, tL, tR, M, N, K);
+        if (!mpsA || !mpsB || !mpsC || !mpsOp) {
+            snprintf(err_buf, err_cap, "failed creating MPSMatrix / MPSMatrixMultiplication");
+            return -2;
+        }
+        [mpsOp encodeToCommandBuffer:cb leftMatrix:mpsA rightMatrix:mpsB resultMatrix:mpsC];
+    } else if (kind == BELLOWS_GEMM_MPS_F32_SWAP_T) {
+        BOOL tL = (layout == BELLOWS_LAYOUT_NN || layout == BELLOWS_LAYOUT_TN);
+        BOOL tR = (layout == BELLOWS_LAYOUT_NN || layout == BELLOWS_LAYOUT_NT);
+        NSUInteger bRows = (layout == BELLOWS_LAYOUT_NT) ? N : K;
+        NSUInteger bCols = (layout == BELLOWS_LAYOUT_NT) ? K : N;
+        NSUInteger aRows = (layout == BELLOWS_LAYOUT_TN) ? K : M;
+        NSUInteger aCols = (layout == BELLOWS_LAYOUT_TN) ? M : K;
+        id<MTLBuffer> bufCT = ensure_scratch_ct(state, (size_t)N * (size_t)M * sizeof(float));
+        if (!bufCT) {
+            snprintf(err_buf, err_cap, "failed allocating scratchCT buffer");
+            return -3;
+        }
+        MPSMatrixDescriptor *dB = [MPSMatrixDescriptor matrixDescriptorWithRows:bRows
+                                                                        columns:bCols
+                                                                       rowBytes:(NSUInteger)ldb * sizeof(float)
+                                                                       dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *dA = [MPSMatrixDescriptor matrixDescriptorWithRows:aRows
+                                                                        columns:aCols
+                                                                       rowBytes:(NSUInteger)lda * sizeof(float)
+                                                                       dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *dCT = [MPSMatrixDescriptor matrixDescriptorWithRows:N
+                                                                         columns:M
+                                                                        rowBytes:(NSUInteger)M * sizeof(float)
+                                                                        dataType:MPSDataTypeFloat32];
+        MPSMatrix *mpsA = [[MPSMatrix alloc] initWithBuffer:bufB offset:(NSUInteger)b_offset descriptor:dB];
+        MPSMatrix *mpsB = [[MPSMatrix alloc] initWithBuffer:bufA offset:(NSUInteger)a_offset descriptor:dA];
+        MPSMatrix *mpsC = [[MPSMatrix alloc] initWithBuffer:bufCT offset:0 descriptor:dCT];
+        MPSMatrixMultiplication *mpsOp = get_or_create_mps_op(state, tL, tR, N, M, K);
+        if (!mpsA || !mpsB || !mpsC || !mpsOp) {
+            snprintf(err_buf, err_cap, "failed creating swapped MPSMatrix / MPSMatrixMultiplication");
+            return -2;
+        }
+        [mpsOp encodeToCommandBuffer:cb leftMatrix:mpsA rightMatrix:mpsB resultMatrix:mpsC];
+        encode_transpose_offset(state, cb, bufCT, 0, bufC, (NSUInteger)c_offset, N, M, M, ldc);
+    } else if (is_w64_f32) {
+        id<MTLBuffer> bufPartial = nil;
+        if (split_k > 1) {
+            uint64_t mn = (uint64_t)M * (uint64_t)N;
+            if (mn == 0 || (uint64_t)split_k > (UINT64_MAX / sizeof(float)) / mn) {
+                snprintf(err_buf, err_cap, "split-K partial buffer size overflow");
+                return 6;
+            }
+            size_t p_bytes = (size_t)(mn * (uint64_t)split_k * sizeof(float));
+            bufPartial = ensure_scratch_partial(state, p_bytes);
+            if (!bufPartial) {
+                snprintf(err_buf, err_cap, "failed allocating scratchPartial buffer");
+                return -3;
+            }
+        }
+        uint32_t BM = (kind == BELLOWS_GEMM_W64_F32_64x64) ? 64 : 128;
+        uint32_t BN = (kind == BELLOWS_GEMM_W64_F32_128x64 || kind == BELLOWS_GEMM_W64_F32_64x64) ? 64 : 128;
+        uint32_t BK = 16;
+        uint32_t k_per = (K + split_k - 1) / split_k;
+        uint32_t k_slice = ((k_per + BK - 1) / BK) * BK;
+        if (split_k == 1) k_slice = K;
+
+        NSString *fn = w64_fn_name(kind, layout);
+        id<MTLComputePipelineState> pso = state.pipelines[fn];
+        MetalGemmParams gp = { M, N, K, lda, ldb, ldc, split_k, k_slice, swizzle_w };
+        id<MTLBuffer> dstBuf = (split_k > 1) ? bufPartial : bufC;
+        NSUInteger dstOffset = (split_k > 1) ? 0 : (NSUInteger)c_offset;
+
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+        [enc setBuffer:bufA offset:(NSUInteger)a_offset atIndex:1];
+        [enc setBuffer:bufB offset:(NSUInteger)b_offset atIndex:2];
+        [enc setBuffer:dstBuf offset:dstOffset atIndex:3];
+        MTLSize tg = MTLSizeMake(256, 1, 1);
+        MTLSize grid = MTLSizeMake((N + BN - 1) / BN, (M + BM - 1) / BM, split_k);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+
+        if (split_k > 1) {
+            id<MTLComputeCommandEncoder> renc = [cb computeCommandEncoder];
+            id<MTLComputePipelineState> rpso = state.pipelines[@"gemm_splitk_reduce_f32"];
+            MetalSplitKReduceParams rp = { M, N, ldc, split_k };
+            [renc setComputePipelineState:rpso];
+            [renc setBytes:&rp length:sizeof(rp) atIndex:0];
+            [renc setBuffer:bufPartial offset:0 atIndex:1];
+            [renc setBuffer:bufC offset:(NSUInteger)c_offset atIndex:2];
+            uint64_t total = (uint64_t)M * (uint64_t)N;
+            MTLSize rtg = MTLSizeMake(256, 1, 1);
+            MTLSize rgrid = MTLSizeMake((NSUInteger)((total + 255) / 256), 1, 1);
+            [renc dispatchThreadgroups:rgrid threadsPerThreadgroup:rtg];
+            [renc endEncoding];
+        }
+    }
+
+    return 0;
+}
+
+int32_t bellows_metal_exec_gemm_raw(
+    void *ctx_ptr,
+    int32_t kind_raw,
+    int32_t layout_raw,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t lda,
+    uint32_t ldb,
+    uint32_t ldc,
+    uint32_t split_k,
+    uint32_t swizzle_w,
+    void *buf_a_ptr,
+    uint64_t a_offset,
+    void *buf_b_ptr,
+    uint64_t b_offset,
+    void *buf_c_ptr,
+    uint64_t c_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr) {
+        snprintf(err_buf, err_cap, "null metal context");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete callback cannot be combined with wait_until_completed");
+        return 1;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+        int32_t rc = validate_and_encode_raw_gemm(
+            state, cb, kind_raw, layout_raw, M, N, K, lda, ldb, ldc, split_k, swizzle_w,
+            buf_a_ptr, a_offset, buf_b_ptr, b_offset, buf_c_ptr, c_offset, err_buf, err_cap
+        );
+        if (rc != 0) {
+            return rc;
+        }
+
+        if (wait_until_completed == 0) {
+            BellowsCompletionFn cb_fn = on_complete;
+            void *cb_ctx = on_complete_ctx;
+            __weak BellowsMetalState *weak_state = state;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+                if (completed.status != MTLCommandBufferStatusCompleted) {
+                    fprintf(stderr, "bellows-metal: async GEMM command buffer error: %s\n",
+                            completed.error ? [[completed.error localizedDescription] UTF8String] : "unknown");
+                    BellowsMetalState *err_state = weak_state;
+                    if (err_state) {
+                        @synchronized(err_state) {
+                            err_state.asyncErrorCount += 1;
+                        }
+                    }
+                }
+                BellowsMetalState *strong_state = weak_state;
+                if (strong_state) {
+                    @synchronized(strong_state) {
+                        if (strong_state.lastSubmittedCb == completed) {
+                            strong_state.lastSubmittedCb = nil;
+                        }
+                    }
+                }
+                if (cb_fn != NULL) {
+                    cb_fn(cb_ctx);
+                }
+            }];
+            @synchronized(state) {
+                state.lastSubmittedCb = cb;
+            }
+        }
+
+        [cb commit];
+
+        if (wait_until_completed != 0) {
+            [cb waitUntilCompleted];
+            @synchronized(state) {
+                state.lastSubmittedCb = nil;
+            }
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err_buf, err_cap, "raw Metal GEMM GPU error: %s",
+                         cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+                return -5;
+            }
+        }
+
+        return 0;
+    }
+}
+
+typedef struct {
+    int32_t kind_raw;
+    int32_t layout_raw;
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t lda;
+    uint32_t ldb;
+    uint32_t ldc;
+    uint32_t split_k;
+    uint32_t swizzle_w;
+    void *buf_a_ptr;
+    uint64_t a_offset;
+    void *buf_b_ptr;
+    uint64_t b_offset;
+    void *buf_c_ptr;
+    uint64_t c_offset;
+} BellowsRawGemmOp;
+
+int32_t bellows_metal_exec_gemm_pair_raw(
+    void *ctx_ptr,
+    const BellowsRawGemmOp *op1,
+    const BellowsRawGemmOp *op2,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !op1 || !op2) {
+        snprintf(err_buf, err_cap, "null context or GEMM op");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete callback cannot be combined with wait_until_completed");
+        return 1;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+        int32_t rc1 = validate_and_encode_raw_gemm(
+            state, cb, op1->kind_raw, op1->layout_raw, op1->M, op1->N, op1->K,
+            op1->lda, op1->ldb, op1->ldc, op1->split_k, op1->swizzle_w,
+            op1->buf_a_ptr, op1->a_offset, op1->buf_b_ptr, op1->b_offset,
+            op1->buf_c_ptr, op1->c_offset, err_buf, err_cap
+        );
+        if (rc1 != 0) {
+            return rc1;
+        }
+        int32_t rc2 = validate_and_encode_raw_gemm(
+            state, cb, op2->kind_raw, op2->layout_raw, op2->M, op2->N, op2->K,
+            op2->lda, op2->ldb, op2->ldc, op2->split_k, op2->swizzle_w,
+            op2->buf_a_ptr, op2->a_offset, op2->buf_b_ptr, op2->b_offset,
+            op2->buf_c_ptr, op2->c_offset, err_buf, err_cap
+        );
+        if (rc2 != 0) {
+            return rc2;
+        }
+
+        if (wait_until_completed == 0) {
+            BellowsCompletionFn cb_fn = on_complete;
+            void *cb_ctx = on_complete_ctx;
+            __weak BellowsMetalState *weak_state = state;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+                if (completed.status != MTLCommandBufferStatusCompleted) {
+                    fprintf(stderr, "bellows-metal: async GEMM pair command buffer error: %s\n",
+                            completed.error ? [[completed.error localizedDescription] UTF8String] : "unknown");
+                    BellowsMetalState *err_state = weak_state;
+                    if (err_state) {
+                        @synchronized(err_state) {
+                            err_state.asyncErrorCount += 1;
+                        }
+                    }
+                }
+                BellowsMetalState *strong_state = weak_state;
+                if (strong_state) {
+                    @synchronized(strong_state) {
+                        if (strong_state.lastSubmittedCb == completed) {
+                            strong_state.lastSubmittedCb = nil;
+                        }
+                    }
+                }
+                if (cb_fn != NULL) {
+                    cb_fn(cb_ctx);
+                }
+            }];
+            @synchronized(state) {
+                state.lastSubmittedCb = cb;
+            }
+        }
+
+        [cb commit];
+
+        if (wait_until_completed != 0) {
+            [cb waitUntilCompleted];
+            @synchronized(state) {
+                state.lastSubmittedCb = nil;
+            }
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                snprintf(err_buf, err_cap, "raw Metal GEMM pair GPU error: %s",
+                         cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+                return -5;
+            }
+        }
+
+        return 0;
+    }
+}
+
+int32_t bellows_metal_wait_last_cb(
+    void *ctx_ptr,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr) {
+        return 0;
+    }
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLCommandBuffer> cb = nil;
+        @synchronized(state) {
+            cb = state.lastSubmittedCb;
+            state.lastSubmittedCb = nil;
+        }
+        if (!cb) {
+            return 0;
+        }
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            snprintf(err_buf, err_cap, "Metal command buffer error: %s",
+                     cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+            return -1;
+        }
+        return 0;
+    }
+}
+
+uint64_t bellows_metal_async_error_count(void *ctx_ptr) {
+    if (!ctx_ptr) {
+        return 0;
+    }
+    BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+    @synchronized(state) {
+        return state.asyncErrorCount;
+    }
+}
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} BellowsByteRange;
+
+@interface BellowsInitRangeTracker : NSObject {
+@public
+    BellowsByteRange *ranges;
+    size_t count;
+    size_t capacity;
+}
+@end
+
+@implementation BellowsInitRangeTracker
+- (void)dealloc {
+    if (ranges) {
+        free(ranges);
+        ranges = NULL;
+    }
+}
+@end
+
+static char kBellowsInitRangesKey = 0;
+
+int32_t bellows_metal_buffer_range_is_init(
+    void *buf_ptr,
+    uint64_t offset,
+    uint64_t len
+) {
+    if (!buf_ptr || len == 0) {
+        return 1;
+    }
+    if (len > UINT64_MAX - offset) {
+        return 0;
+    }
+    uint64_t end = offset + len;
+    @autoreleasepool {
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buf_ptr;
+        BellowsInitRangeTracker *tracker =
+            objc_getAssociatedObject(buf, &kBellowsInitRangesKey);
+        if (!tracker || tracker->count == 0) {
+            return 0;
+        }
+        for (size_t i = 0; i < tracker->count; ++i) {
+            BellowsByteRange r = tracker->ranges[i];
+            if (r.start <= offset && r.end >= end) {
+                return 1;
+            }
+            if (r.start > offset) {
+                break;
+            }
+        }
+        return 0;
+    }
+}
+
+void bellows_metal_buffer_mark_range_init(
+    void *buf_ptr,
+    uint64_t offset,
+    uint64_t len
+) {
+    if (!buf_ptr || len == 0 || len > UINT64_MAX - offset) {
+        return;
+    }
+    uint64_t new_start = offset;
+    uint64_t new_end = offset + len;
+    @autoreleasepool {
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buf_ptr;
+        BellowsInitRangeTracker *tracker =
+            objc_getAssociatedObject(buf, &kBellowsInitRangesKey);
+        if (!tracker) {
+            tracker = [[BellowsInitRangeTracker alloc] init];
+            tracker->capacity = 8;
+            tracker->ranges = (BellowsByteRange *)malloc(tracker->capacity * sizeof(BellowsByteRange));
+            tracker->count = 0;
+            objc_setAssociatedObject(
+                buf,
+                &kBellowsInitRangesKey,
+                tracker,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            );
+        }
+        if (!tracker->ranges) {
+            return;
+        }
+        // Insert [new_start, new_end) keeping sorted non-overlapping coalesced intervals.
+        size_t i = 0;
+        while (i < tracker->count && tracker->ranges[i].end < new_start) {
+            ++i;
+        }
+        size_t merge_start = i;
+        while (i < tracker->count && tracker->ranges[i].start <= new_end) {
+            if (tracker->ranges[i].start < new_start) new_start = tracker->ranges[i].start;
+            if (tracker->ranges[i].end > new_end) new_end = tracker->ranges[i].end;
+            ++i;
+        }
+        size_t merge_end = i;
+        size_t removed = merge_end - merge_start;
+        if (removed == 0) {
+            if (tracker->count == tracker->capacity) {
+                size_t new_cap = tracker->capacity * 2;
+                BellowsByteRange *nr = (BellowsByteRange *)realloc(
+                    tracker->ranges, new_cap * sizeof(BellowsByteRange));
+                if (!nr) return;
+                tracker->ranges = nr;
+                tracker->capacity = new_cap;
+            }
+            memmove(
+                &tracker->ranges[merge_start + 1],
+                &tracker->ranges[merge_start],
+                (tracker->count - merge_start) * sizeof(BellowsByteRange)
+            );
+            tracker->ranges[merge_start].start = new_start;
+            tracker->ranges[merge_start].end = new_end;
+            tracker->count += 1;
+        } else {
+            tracker->ranges[merge_start].start = new_start;
+            tracker->ranges[merge_start].end = new_end;
+            size_t tail = tracker->count - merge_end;
+            if (tail > 0 && removed > 1) {
+                memmove(
+                    &tracker->ranges[merge_start + 1],
+                    &tracker->ranges[merge_end],
+                    tail * sizeof(BellowsByteRange)
+                );
+            }
+            tracker->count -= (removed - 1);
+        }
     }
 }
