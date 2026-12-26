@@ -501,9 +501,127 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_q8_K_ref(x, y, k);
+#if defined(__AVX2__)
+static inline float hmax_ps_8(const __m256 v) {
+    __m128 m = _mm_max_ps(_mm256_extractf128_ps(v, 1), _mm256_castps256_ps128(v));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_movehdup_ps(m));
+    return _mm_cvtss_f32(m);
+}
+
+static inline float hmin_ps_8(const __m256 v) {
+    __m128 m = _mm_min_ps(_mm256_extractf128_ps(v, 1), _mm256_castps256_ps128(v));
+    m = _mm_min_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_min_ss(m, _mm_movehdup_ps(m));
+    return _mm_cvtss_f32(m);
+}
+#endif
+
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__AVX2__)
+    assert(QK_K == 256);
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    block_q8_K * GGML_RESTRICT y = (block_q8_K *) vy;
+
+    // Stay in 256-bit AVX2 to avoid Cascade Lake AVX-512 License 2 downclocking while matching ref semantics.
+    const __m256i perm     = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i ones_u8  = _mm256_set1_epi8(1);
+    const __m256i ones_i16 = _mm256_set1_epi16(1);
+
+    for (int64_t i = 0; i < nb; ++i) {
+        __m256 vmin0 = _mm256_setzero_ps();
+        __m256 vmax0 = _mm256_setzero_ps();
+        __m256 vmin1 = _mm256_setzero_ps();
+        __m256 vmax1 = _mm256_setzero_ps();
+        __m256 vmin2 = _mm256_setzero_ps();
+        __m256 vmax2 = _mm256_setzero_ps();
+        __m256 vmin3 = _mm256_setzero_ps();
+        __m256 vmax3 = _mm256_setzero_ps();
+
+        for (int j = 0; j < QK_K; j += 32) {
+            const __m256 v0 = _mm256_loadu_ps(x + j +  0);
+            const __m256 v1 = _mm256_loadu_ps(x + j +  8);
+            const __m256 v2 = _mm256_loadu_ps(x + j + 16);
+            const __m256 v3 = _mm256_loadu_ps(x + j + 24);
+            vmin0 = _mm256_min_ps(v0, vmin0);
+            vmax0 = _mm256_max_ps(v0, vmax0);
+            vmin1 = _mm256_min_ps(v1, vmin1);
+            vmax1 = _mm256_max_ps(v1, vmax1);
+            vmin2 = _mm256_min_ps(v2, vmin2);
+            vmax2 = _mm256_max_ps(v2, vmax2);
+            vmin3 = _mm256_min_ps(v3, vmin3);
+            vmax3 = _mm256_max_ps(v3, vmax3);
+        }
+
+        vmin0 = _mm256_min_ps(_mm256_min_ps(vmin0, vmin1), _mm256_min_ps(vmin2, vmin3));
+        vmax0 = _mm256_max_ps(_mm256_max_ps(vmax0, vmax1), _mm256_max_ps(vmax2, vmax3));
+        const float fmin = hmin_ps_8(vmin0);
+        const float fmax = hmax_ps_8(vmax0);
+
+        float max = 0.0f;
+        float amax = 0.0f;
+        const float afmin = -fmin;
+        if (fmax > afmin) {
+            amax = fmax;
+            max  = fmax;
+        } else if (afmin > fmax) {
+            amax = afmin;
+            max  = fmin;
+        } else if (fmax > 0.0f) {
+            // Exact +/- tie: match ref by taking the sign of the first element reaching amax.
+            amax = fmax;
+            for (int j = 0; j < QK_K; ++j) {
+                if (fabsf(x[j]) == amax) {
+                    max = x[j];
+                    break;
+                }
+            }
+        }
+
+        const float iscale = amax > 0.0f ? (-127.0f / max) : 0.0f;
+        if (!amax || !isfinite(iscale)) {
+            y[i].d = 0.0f;
+            memset(y[i].qs, 0, QK_K);
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
+        }
+
+        const __m256 viscale = _mm256_set1_ps(iscale);
+
+        for (int half = 0; half < 2; ++half) {
+            __m256i ms[4];
+            for (int g = 0; g < 4; ++g) {
+                const float * xp = x + half * 128 + g * 32;
+                const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xp +  0), viscale));
+                const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xp +  8), viscale));
+                const __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xp + 16), viscale));
+                const __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xp + 24), viscale));
+
+                const __m256i p01 = _mm256_packs_epi32(i0, i1);
+                const __m256i p23 = _mm256_packs_epi32(i2, i3);
+                const __m256i q = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+                _mm256_storeu_si256((__m256i *) (y[i].qs + half * 128 + g * 32), q);
+
+                ms[g] = _mm256_madd_epi16(ones_i16, _mm256_maddubs_epi16(ones_u8, q));
+            }
+            const __m256i h01 = _mm256_hadd_epi32(ms[0], ms[1]);
+            const __m256i h23 = _mm256_hadd_epi32(ms[2], ms[3]);
+            const __m256i h   = _mm256_hadd_epi32(h01, h23);
+            const __m128i lo  = _mm256_castsi256_si128(h);
+            const __m128i hi  = _mm256_extracti128_si256(h, 1);
+            const __m128i s0123 = _mm_unpacklo_epi32(lo, hi);
+            const __m128i s4567 = _mm_unpackhi_epi32(lo, hi);
+            _mm_storeu_si128((__m128i *) (y[i].bsums + half * 8), _mm_packs_epi32(s0123, s4567));
+        }
+
+        y[i].d = 1.0f / iscale;
+        x += QK_K;
+    }
+#else
+    quantize_row_q8_K_ref(x, vy, k);
+#endif
 }
 
 //===================================== Dot products =================================

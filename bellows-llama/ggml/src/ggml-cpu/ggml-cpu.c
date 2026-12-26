@@ -1397,6 +1397,198 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+static inline void ggml_compute_quantize_src1_span(
+        const struct ggml_tensor * src1,
+        const enum ggml_type       vec_dot_type,
+        const ggml_from_float_t    from_float,
+        const void               * src1_row,
+              void               * wdata_row,
+        const int64_t              n_elems) {
+    if (n_elems <= 0) {
+        return;
+    }
+    if (src1->type == GGML_TYPE_F16) {
+        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, n_elems);
+    } else if (src1->type == GGML_TYPE_BF16) {
+        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, n_elems, vec_dot_type);
+    } else {
+        from_float((const float *) src1_row, wdata_row, n_elems);
+    }
+}
+
+// Quantize src1 into wdata without splitting small buffers across many writers on the same 4 KiB page.
+static void ggml_compute_quantize_src1(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor         * src1,
+        const enum ggml_type               vec_dot_type,
+        const ggml_from_float_t            from_float) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+
+    const size_t nb10 = src1->nb[0];
+    const size_t nb11 = src1->nb[1];
+    const size_t nb12 = src1->nb[2];
+    const size_t nb13 = src1->nb[3];
+
+    char * wdata = params->wdata;
+
+    const size_t nbw0 = ggml_type_size(vec_dot_type);
+    const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
+    const size_t nbw2 = nbw1*ne11;
+    const size_t nbw3 = nbw2*ne12;
+
+    const int64_t n_rows = ne11 * ne12 * ne13;
+    const size_t  total_bytes = (size_t) ne13 * nbw3;
+
+    assert(params->wsize >= total_bytes);
+
+    if (ne10 <= 0 || n_rows <= 0) {
+        return;
+    }
+
+    static atomic_int quant_old_state = 0; // 0=uninit, 1=new, 2=old
+    int qs = atomic_load_explicit(&quant_old_state, memory_order_relaxed);
+    if (qs == 0) {
+        const char * e = getenv("GGML_CPU_QUANT_OLD");
+        qs = (e != NULL && e[0] != '\0' && strcmp(e, "0") != 0) ? 2 : 1;
+        atomic_store_explicit(&quant_old_state, qs, memory_order_relaxed);
+    }
+
+    const int64_t bs = ggml_blck_size(vec_dot_type);
+
+    if (qs == 2) {
+        for (int64_t i13 = 0; i13 < ne13; ++i13) {
+            for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    const int64_t ne10_block_start = (ith * (ne10/bs)) / nth;
+                    const int64_t ne10_block_end   = ((ith + 1) * (ne10/bs)) / nth;
+                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
+                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+                    ggml_compute_quantize_src1_span(src1, vec_dot_type, from_float, src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+                }
+            }
+        }
+        return;
+    }
+
+    // Small activations (<= 32 KiB) stay on thread 0 to avoid Cascade Lake multi-writer page coherency stalls.
+    if (total_bytes <= 32768 || nth <= 1) {
+        if (ith == 0) {
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11;
+                        void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1;
+                        ggml_compute_quantize_src1_span(src1, vec_dot_type, from_float, src1_row, wdata_row, ne10);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const size_t min_bytes_per_thread = 16384; // >= 4 x 4 KiB pages per active writer
+
+    if (n_rows > 1) {
+        int64_t active_nth = (int64_t) (total_bytes / min_bytes_per_thread);
+        if (active_nth < 1) {
+            active_nth = 1;
+        }
+        if (active_nth > nth) {
+            active_nth = nth;
+        }
+        if (active_nth > n_rows) {
+            active_nth = n_rows;
+        }
+
+        if (ith >= active_nth) {
+            return;
+        }
+
+        // Prefer 4 KiB page-aligned split boundaries when row size allows; otherwise fall back to 64-byte cache-line alignment.
+        int64_t row_gran = 1;
+        {
+            int64_t g4k = 1;
+            while (g4k < 4096 && (((size_t) g4k * nbw1) & 4095) != 0) {
+                g4k *= 2;
+            }
+            if ((((size_t) g4k * nbw1) & 4095) == 0 && n_rows / g4k >= active_nth) {
+                row_gran = g4k;
+            } else {
+                int64_t g64 = 1;
+                while (g64 < 64 && (((size_t) g64 * nbw1) & 63) != 0) {
+                    g64 *= 2;
+                }
+                if ((((size_t) g64 * nbw1) & 63) == 0 && n_rows / g64 >= active_nth) {
+                    row_gran = g64;
+                }
+            }
+        }
+
+        const int64_t n_groups = n_rows / row_gran;
+        const int64_t r0 = ((ith * n_groups) / active_nth) * row_gran;
+        const int64_t r1 = (ith + 1 == active_nth) ? n_rows : (((ith + 1) * n_groups) / active_nth) * row_gran;
+
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t i11 = r % ne11;
+            const int64_t t   = r / ne11;
+            const int64_t i12 = t % ne12;
+            const int64_t i13 = t / ne12;
+            const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11;
+            void       * wdata_row =                    wdata  + (size_t) r * nbw1;
+            ggml_compute_quantize_src1_span(src1, vec_dot_type, from_float, src1_row, wdata_row, ne10);
+        }
+        return;
+    }
+
+    // Single wide row (> 32 KiB): split blocks into >= 16 KiB aligned spans (4 KiB when feasible, else 64 B).
+    const int64_t n_blocks = ne10 / bs;
+    int64_t active_nth = (int64_t) (total_bytes / min_bytes_per_thread);
+    if (active_nth < 1) {
+        active_nth = 1;
+    }
+    if (active_nth > nth) {
+        active_nth = nth;
+    }
+    if (active_nth > n_blocks) {
+        active_nth = n_blocks;
+    }
+    if (ith >= active_nth) {
+        return;
+    }
+
+    int64_t block_gran = 1;
+    {
+        int64_t g4k = 1;
+        while (g4k < 4096 && (((size_t) g4k * nbw0) & 4095) != 0) {
+            g4k *= 2;
+        }
+        if ((((size_t) g4k * nbw0) & 4095) == 0 && n_blocks / g4k >= active_nth) {
+            block_gran = g4k;
+        } else {
+            int64_t g64 = 1;
+            while (g64 < 64 && (((size_t) g64 * nbw0) & 63) != 0) {
+                g64 *= 2;
+            }
+            if ((((size_t) g64 * nbw0) & 63) == 0 && n_blocks / g64 >= active_nth) {
+                block_gran = g64;
+            }
+        }
+    }
+
+    const int64_t n_groups = n_blocks / block_gran;
+    const int64_t b0 = ((ith * n_groups) / active_nth) * block_gran;
+    const int64_t b1 = (ith + 1 == active_nth) ? n_blocks : (((ith + 1) * n_groups) / active_nth) * block_gran;
+    const void * src1_row  = (const char *) src1->data + b0*bs*nb10;
+    void       * wdata_row =                    wdata  + b0*nbw0;
+    ggml_compute_quantize_src1_span(src1, vec_dot_type, from_float, src1_row, wdata_row, (b1 - b0) * bs);
+}
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1476,52 +1668,11 @@ UseGgmlGemm1:;
 #endif
 
     if (src1->type != vec_dot_type) {
-        char * wdata = params->wdata;
-
-        const size_t nbw0 = ggml_type_size(vec_dot_type);
-        const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
-        const size_t nbw2 = nbw1*ne11;
-        const size_t nbw3 = nbw2*ne12;
-
-        assert(params->wsize >= ne13*nbw3);
         // src1 is either packed from F32 or BF16 into vec_dot_type, or widened from F16 or BF16 into the F32 work buffer
         GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                     (src1->type == GGML_TYPE_F16 && vec_dot_type == GGML_TYPE_F32));
 
-    #if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                                ne10);
-                }
-            }
-        }
-    #else
-        const int64_t bs = ggml_blck_size(vec_dot_type);
-
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
-
-                    const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
-
-                    if (src1->type == GGML_TYPE_F16) {
-                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
-                    } else if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10_block_size, vec_dot_type);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, ne10_block_size);
-                    }
-                }
-            }
-        }
-    #endif
+        ggml_compute_quantize_src1(params, src1, vec_dot_type, from_float);
     }
 
     if (ith == 0) {
@@ -1850,44 +2001,9 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
     if (src1->type != vec_dot_type) {
-        char * wdata = params->wdata;
-
-        const size_t nbw0 = ggml_type_size(vec_dot_type);
-        const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
-        const size_t nbw2 = nbw1*ne11;
-        const size_t nbw3 = nbw2*ne12;
-
-        assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
 
-#if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = ith; i12 < ne12; i12 += nth) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                               ne10);
-                }
-            }
-        }
-#else
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
-                    if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
-                    }
-                }
-            }
-        }
-#endif
+        ggml_compute_quantize_src1(params, src1, vec_dot_type, from_float);
     }
 
     if (ith == 0) {
