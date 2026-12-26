@@ -61,12 +61,26 @@ struct CliArgs {
     bench_iters: Option<usize>,
 }
 
+fn gpu_index_from_env() -> Result<usize, String> {
+    for key in ["BELLOWS_TRAIN_GPU_INDEX", "BELLOWS_GPU_INDEX"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid {key}={raw:?}"));
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn parse_args() -> Result<CliArgs, String> {
     let mut it = std::env::args().skip(1);
     let cmd = it.next().ok_or_else(usage)?;
     let mut backend = "wgpu".to_string();
     let mut linear_backend = None;
-    let mut gpu_index = 0usize;
+    let mut gpu_index = gpu_index_from_env()?;
     let mut out_dir = None;
     let mut out_file = None;
     let mut init_ckpt = None;
@@ -343,7 +357,7 @@ Commands:
 Options:
   --backend <wgpu|metal|flex> Backend (default: wgpu; metal requires --features metal)
   --linear-backend <MODE>     Linear GEMM backend: stock, mps, mps-splitk (default: env BELLOWS_LINEAR_BACKEND or stock)
-  --gpu-index <N>             Discrete GPU adapter index (default: 0)
+  --gpu-index <N>             Discrete GPU adapter index (default: env BELLOWS_TRAIN_GPU_INDEX / BELLOWS_GPU_INDEX or 0)
   --out-dir <DIR>             Output directory (default: artifacts/baseline or artifacts/overfit)
   --out <FILE>                Output JSON file path (for manifest/checks/bench)
   --init-ckpt <FILE>          Init checkpoint path for check-reference
