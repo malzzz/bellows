@@ -4727,6 +4727,64 @@ void ggml_metal_device_upload_drain(ggml_metal_device_t dev) {
     [dev->stage_lock unlock];
 }
 
+static MTLResourceOptions ggml_metal_stage_set_options(ggml_metal_device_t dev) {
+    static int wc_env = -1;
+    static dispatch_once_t wc_once;
+    dispatch_once(&wc_once, ^{
+        const char * e = TOSH_ENV("TOSH_STAGE_WC_OFF");
+        if (e != NULL && e[0] != '\0') {
+            wc_env = strcmp(e, "0") != 0 ? 1 : 0;
+        }
+    });
+    // default to plain Shared (no WriteCombined) on discrete GPUs so multi-threaded CPU writes saturate PCIe H2D
+    const bool wc_off = wc_env >= 0 ? (wc_env != 0) : !dev->props.has_unified_memory;
+    return wc_off ? MTLResourceStorageModeShared
+                  : (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined);
+}
+
+static void ggml_metal_stage_memcpy_cfg(ggml_metal_device_t dev, int * out_threads, size_t * out_min_bytes) {
+    static int cfg_threads = -1;
+    static size_t cfg_min_bytes = 512 * 1024;
+    static dispatch_once_t cfg_once;
+    dispatch_once(&cfg_once, ^{
+        const char * te = TOSH_ENV("TOSH_STAGE_MEMCPY_THREADS");
+        if (te != NULL && te[0] != '\0') {
+            int v = atoi(te);
+            cfg_threads = v < 1 ? 1 : (v > 8 ? 8 : v);
+        }
+        const char * me = TOSH_ENV("TOSH_STAGE_MEMCPY_MIN_KB");
+        if (me != NULL && me[0] != '\0') {
+            int kb = atoi(me);
+            cfg_min_bytes = kb > 0 ? (size_t) kb * 1024 : 0;
+        }
+    });
+    *out_threads = cfg_threads > 0 ? cfg_threads : (!dev->props.has_unified_memory ? 4 : 1);
+    *out_min_bytes = cfg_min_bytes;
+}
+
+static void ggml_metal_stage_memcpy(ggml_metal_device_t dev, void * dst, const void * src, size_t size) {
+    int n_threads = 1;
+    size_t min_bytes = 0;
+    ggml_metal_stage_memcpy_cfg(dev, &n_threads, &min_bytes);
+    if (n_threads <= 1 || size < min_bytes) {
+        memcpy(dst, src, size);
+        return;
+    }
+    const size_t chunk = (((size + (size_t) n_threads - 1) / (size_t) n_threads) + 63) & ~(size_t) 63;
+    const size_t n_chunks = (size + chunk - 1) / chunk;
+    if (n_chunks <= 1) {
+        memcpy(dst, src, size);
+        return;
+    }
+    char * dst_p = (char *) dst;
+    const char * src_p = (const char *) src;
+    dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t idx) {
+        const size_t off = idx * chunk;
+        const size_t len = (off + chunk <= size) ? chunk : (size - off);
+        memcpy(dst_p + off, src_p + off, len);
+    });
+}
+
 bool ggml_metal_device_stage_set(ggml_metal_device_t dev, struct ggml_metal_buffer_id bid_dst, const void * data, size_t size) {
     if (size == 0) {
         return true;
@@ -4751,12 +4809,8 @@ bool ggml_metal_device_stage_set(ggml_metal_device_t dev, struct ggml_metal_buff
     id<MTLBuffer> stage = dev->stage_set_bufs[slot];
     if (stage == nil || stage.length < size) {
         [stage release];
-        static int wc_off = 0;
-        static dispatch_once_t wc_once;
-        dispatch_once(&wc_once, ^{ wc_off = TOSH_ENV("TOSH_STAGE_WC_OFF") != NULL; });
         stage = [dev->mtl_device newBufferWithLength:MAX(size, (size_t) 256*1024)
-                                             options:wc_off ? MTLResourceStorageModeShared
-                                                            : (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)];
+                                             options:ggml_metal_stage_set_options(dev)];
         dev->stage_set_bufs[slot] = stage;
     }
     if (stage == nil) {
@@ -4764,7 +4818,7 @@ bool ggml_metal_device_stage_set(ggml_metal_device_t dev, struct ggml_metal_buff
         return false;
     }
 
-    memcpy(stage.contents, data, size);
+    ggml_metal_stage_memcpy(dev, stage.contents, data, size);
 
     id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
 
@@ -4827,12 +4881,8 @@ bool ggml_metal_device_stage_set_2d(ggml_metal_device_t dev, struct ggml_metal_b
         id<MTLBuffer> stage = dev->stage_set_bufs[slot];
         if (stage == nil || stage.length < need) {
             [stage release];
-            static int wc_off = 0;
-            static dispatch_once_t wc_once;
-            dispatch_once(&wc_once, ^{ wc_off = TOSH_ENV("TOSH_STAGE_WC_OFF") != NULL; });
             stage = [dev->mtl_device newBufferWithLength:MAX(need, (size_t) 256*1024)
-                                                 options:wc_off ? MTLResourceStorageModeShared
-                                                                : (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)];
+                                                 options:ggml_metal_stage_set_options(dev)];
             dev->stage_set_bufs[slot] = stage;
         }
         if (stage == nil) {
@@ -4841,10 +4891,30 @@ bool ggml_metal_device_stage_set_2d(ggml_metal_device_t dev, struct ggml_metal_b
         }
 
         if (stride_data == size) {
-            memcpy(stage.contents, (const char *) data + i*stride_data, need);
+            ggml_metal_stage_memcpy(dev, stage.contents, (const char *) data + i*stride_data, need);
         } else {
-            for (size_t r = 0; r < k; r++) {
-                memcpy((char *) stage.contents + r*size, (const char *) data + (i + r)*stride_data, size);
+            int n_threads = 1;
+            size_t min_bytes = 0;
+            ggml_metal_stage_memcpy_cfg(dev, &n_threads, &min_bytes);
+            char * dst_p = (char *) stage.contents;
+            const char * src_p = (const char *) data + i*stride_data;
+            if (n_threads > 1 && size >= min_bytes) {
+                for (size_t r = 0; r < k; r++) {
+                    ggml_metal_stage_memcpy(dev, dst_p + r*size, src_p + r*stride_data, size);
+                }
+            } else if (n_threads > 1 && need >= min_bytes && k >= 2) {
+                const size_t nt = MIN(k, (size_t) n_threads);
+                dispatch_apply(nt, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t t) {
+                    const size_t r0 = (t * k) / nt;
+                    const size_t r1 = ((t + 1) * k) / nt;
+                    for (size_t r = r0; r < r1; r++) {
+                        memcpy(dst_p + r*size, src_p + r*stride_data, size);
+                    }
+                });
+            } else {
+                for (size_t r = 0; r < k; r++) {
+                    memcpy(dst_p + r*size, src_p + r*stride_data, size);
+                }
             }
         }
 

@@ -19,6 +19,12 @@
 #include <malloc.h>
 #endif
 
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static constexpr size_t test_file_size = LLAMA_DIRECT_IO_BUFFER_SIZE + 3*1024*1024 + 1;
 static constexpr size_t test_io_size   = 1024*1024;
 
@@ -218,6 +224,88 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+#if defined(__APPLE__)
+static void check_apple_direct_at_and_no_prefetch(testing & t) {
+    temporary_file uncached_file;
+    const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+    const size_t file_size = 10 * 1024 * 1024 + 137; // > 8 MiB to exercise 4-thread parallel pread + unaligned EOF
+
+    {
+        const int wfd = open(uncached_file.path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        t.assert_true("create uncached test file", wfd != -1);
+        if (wfd == -1) {
+            return;
+        }
+        fcntl(wfd, F_NOCACHE, 1);
+        aligned_buffer wbuf(page_size, test_io_size);
+        t.assert_true("allocate aligned write buffer", wbuf.data != nullptr);
+        if (wbuf.data == nullptr) {
+            close(wfd);
+            return;
+        }
+        for (size_t off = 0; off < file_size; off += test_io_size) {
+            const size_t n = std::min(test_io_size, file_size - off);
+            auto * dst = static_cast<uint8_t *>(wbuf.data);
+            for (size_t i = 0; i < n; ++i) {
+                dst[i] = test_byte(off + i);
+            }
+            const ssize_t wr = write(wfd, dst, n);
+            t.assert_equal(static_cast<ssize_t>(n), wr);
+        }
+        close(wfd);
+    }
+
+    auto count_ubc_pages = [&](const llama_mmap & mapping) -> size_t {
+        const size_t n_pages = (mapping.size() + page_size - 1) / page_size;
+        std::vector<char> vec(n_pages, 0);
+        if (mincore(mapping.addr(), mapping.size(), vec.data()) != 0) {
+            return n_pages;
+        }
+        size_t resident = 0;
+        for (char c : vec) {
+            if (c & 1) {
+                ++resident;
+            }
+        }
+        return resident;
+    };
+
+    llama_file file(uncached_file.path.string().c_str(), "rb", false);
+    const size_t align = file.direct_alignment();
+    t.assert_true("direct alignment >= page_size", align >= page_size && (align & (align - 1)) == 0);
+
+    // Baseline residency (F_NOCACHE write of the trailing 137-byte partial page may leave <= 1 page resident on XNU)
+    const size_t ubc_before = [&]() {
+        llama_mmap probe(&file, 0, false);
+        return count_ubc_pages(probe);
+    }();
+    t.assert_true("uncached file starts near-zero UBC", ubc_before <= 1);
+
+    // mmap with full no_prefetch_ranges and prefetch=-1 must not fault any new pages into UBC
+    llama_mmap mapping(&file, (size_t) -1, false, {}, { { 0, file_size } });
+    t.assert_equal(ubc_before, count_ubc_pages(mapping));
+
+    // read_direct_at over > 8 MiB aligned span + EOF via independent F_NOCACHE fd must add 0 pages to UBC
+    const size_t read_len = (file_size + align - 1) & ~(align - 1);
+    aligned_buffer rbuf(align, read_len);
+    t.assert_true("allocate aligned read buffer", rbuf.data != nullptr);
+    if (rbuf.data != nullptr) {
+        t.assert_true("read_direct_at full file succeeds", file.read_direct_at(rbuf.data, 0, read_len));
+        t.assert_true("read_direct_at bytes match", matches(rbuf.data, 0, file_size));
+        const auto * tail = static_cast<const uint8_t *>(rbuf.data) + file_size;
+        bool tail_zero = true;
+        for (size_t i = 0; i < read_len - file_size; ++i) {
+            if (tail[i] != 0) {
+                tail_zero = false;
+                break;
+            }
+        }
+        t.assert_true("read_direct_at zero-pads past EOF", tail_zero);
+        t.assert_equal(ubc_before, count_ubc_pages(mapping));
+    }
+}
+#endif
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +316,8 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+#if defined(__APPLE__)
+    t.test("apple_direct_at_and_no_prefetch", [&] (testing & t) { check_apple_direct_at_and_no_prefetch(t); });
+#endif
     return t.summary();
 }

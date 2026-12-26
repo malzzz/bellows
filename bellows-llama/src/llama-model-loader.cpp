@@ -1668,43 +1668,16 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
-void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    if (use_mmap || lazy.any()) {
-        mappings.reserve(files.size());
-        mmaps_used.reserve(files.size());
-        for (uint32_t idx = 0; idx < files.size(); idx++) {
-            const auto & file = files[idx];
-
-            bool is_numa = false;
-
-            auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (dev) {
-                auto * reg = ggml_backend_dev_backend_reg(dev);
-                auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
-                if (is_numa_fn) {
-                    is_numa = is_numa_fn();
-                }
-            }
-
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
-
-            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
-            mmaps_used.emplace_back(mapping->size(), 0);
-            if (mlock_mmaps) {
-                std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
-                mlock_mmap->init(mapping->addr());
-                mlock_mmaps->emplace_back(std::move(mlock_mmap));
-            }
-            mappings.emplace_back(std::move(mapping));
-        }
-    }
-
-    // compute the total size of all tensors for progress reporting
-    for (const auto & it : weights_map) {
-        size_data += ggml_nbytes(it.second.tensor);
-    }
+static bool llama_use_apple_direct_gpu_load() {
+#if defined(__APPLE__)
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_APPLE_DIRECT_GPU_LOAD");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
 }
 
 using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
@@ -1746,6 +1719,95 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
     }
 
     return res;
+}
+
+void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+    if (use_mmap || lazy.any()) {
+        mappings.reserve(files.size());
+        mmaps_used.reserve(files.size());
+
+        const bool skip_gpu_prefetch = prefetch && use_mmap && llama_use_apple_direct_gpu_load();
+        std::vector<mapping_ranges> gpu_only_ranges;
+        std::vector<mapping_ranges> host_used_ranges;
+        if (skip_gpu_prefetch) {
+            gpu_only_ranges.resize(files.size());
+            host_used_ranges.resize(files.size());
+            for (const auto & it : ctx_map) {
+                if (!it.second) {
+                    continue;
+                }
+                ggml_backend_buffer_type_t buft = it.first.buft;
+                bool is_discrete_gpu = false;
+                if (buft && !ggml_backend_buft_is_host(buft)) {
+                    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                    if (dev) {
+                        ggml_backend_dev_props props;
+                        ggml_backend_dev_get_props(dev, &props);
+                        is_discrete_gpu = !props.caps.buffer_from_host_ptr;
+                    } else {
+                        is_discrete_gpu = true;
+                    }
+                }
+                auto & dst_vec = is_discrete_gpu ? gpu_only_ranges : host_used_ranges;
+                for (ggml_tensor * t = ggml_get_first_tensor(it.second.get()); t; t = ggml_get_next_tensor(it.second.get(), t)) {
+                    const auto * w = get_weight(ggml_get_name(t));
+                    if (w && w->idx < files.size()) {
+                        dst_vec[w->idx].push_back({ w->offs, w->offs + ggml_nbytes(t) });
+                        continue;
+                    }
+                    const auto it_f = fused_map.find(ggml_get_name(t));
+                    if (it_f != fused_map.end() && it_f->second.idx < files.size()) {
+                        const auto & fu = it_f->second;
+                        const size_t part_bytes = (size_t) fu.n_expert * fu.stride;
+                        dst_vec[fu.idx].push_back({ fu.offs_a, fu.offs_a + part_bytes });
+                        dst_vec[fu.idx].push_back({ fu.offs_b, fu.offs_b + part_bytes });
+                    }
+                }
+            }
+        }
+
+        for (uint32_t idx = 0; idx < files.size(); idx++) {
+            const auto & file = files[idx];
+
+            bool is_numa = false;
+
+            auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (dev) {
+                auto * reg = ggml_backend_dev_backend_reg(dev);
+                auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
+                if (is_numa_fn) {
+                    is_numa = is_numa_fn();
+                }
+            }
+
+            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+
+            llama_mmap::ranges no_prefetch;
+            if (skip_gpu_prefetch && !gpu_only_ranges[idx].empty()) {
+                // Skip prefetching everything except host-used ranges so GGUF headers, alignment gaps, and GPU tensors stay out of UBC.
+                for (const auto & r : sub_ranges({ { 0, file->size() } },
+                                                 merge_ranges(std::move(host_used_ranges[idx])))) {
+                    no_prefetch.emplace_back(r.first, r.last);
+                }
+            }
+
+            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+                    lazy.for_file(idx), no_prefetch);
+            mmaps_used.emplace_back(mapping->size(), 0);
+            if (mlock_mmaps) {
+                std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
+                mlock_mmap->init(mapping->addr());
+                mlock_mmaps->emplace_back(std::move(mlock_mmap));
+            }
+            mappings.emplace_back(std::move(mapping));
+        }
+    }
+
+    // compute the total size of all tensors for progress reporting
+    for (const auto & it : weights_map) {
+        size_data += ggml_nbytes(it.second.tensor);
+    }
 }
 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
@@ -1953,9 +2015,11 @@ bool llama_model_loader::load_all_data(
     }
 #endif
 
-    // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
+    const bool apple_direct_gpu = llama_use_apple_direct_gpu_load();
+
+    // without mmap (or with direct GPU reads on Apple), tensors in non-host buffers are staged through a temporary buffer sized like the tensor
     // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
-    if (!use_mmap) {
+    if (!use_mmap || apple_direct_gpu) {
         std::stable_sort(tensors.begin(), tensors.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
             const bool staged_a = a->buffer && !ggml_backend_buffer_is_host(a->buffer);
             const bool staged_b = b->buffer && !ggml_backend_buffer_is_host(b->buffer);
@@ -1969,6 +2033,33 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    auto ensure_read_buf = [&](size_t buf_size) -> uint8_t * {
+        const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+        if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+            // free the old buffer first, so only one is alive
+            read_buf.reset();
+            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+            if (!read_buf) {
+                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+            }
+        }
+        return (uint8_t *) ggml_backend_buffer_get_base(read_buf.get());
+    };
+    auto read_direct_slice = [&](llama_file * file, size_t offs, size_t len, uint8_t ** out_data) -> bool {
+        const size_t align          = file->direct_alignment();
+        const size_t aligned_offset = offs & ~(align - 1);
+        const size_t pad            = offs - aligned_offset;
+        const size_t read_size      = (pad + len + align - 1) & ~(align - 1);
+        const size_t buf_size       = read_size + align - 1;
+        uint8_t * base              = ensure_read_buf(buf_size);
+        uint8_t * read_dst          = (uint8_t *) GGML_PAD((uintptr_t) base, align);
+        if (!file->read_direct_at(read_dst, aligned_offset, read_size)) {
+            return false;
+        }
+        *out_data = read_dst + pad;
+        return true;
+    };
+
     std::vector<uint8_t> fused_buf;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
@@ -1999,22 +2090,43 @@ bool llama_model_loader::load_all_data(
 
                 const auto & file = files.at(fu.idx);
                 const uint8_t * map_addr = mappings.empty() ? nullptr : (const uint8_t *) mappings.at(fu.idx)->addr();
+#if defined(__APPLE__)
+                const bool fused_direct = (apple_direct_gpu || file->has_direct_io()) && cur->buffer && !ggml_backend_buffer_is_host(cur->buffer);
+#else
+                const bool fused_direct = false;
+#endif
 
                 for (int64_t e0 = 0; e0 < fu.n_expert; e0 += batch_e) {
                     const int64_t cnt = std::min<int64_t>(batch_e, fu.n_expert - e0);
-                    if (map_addr) {
+                    const size_t part_bytes = (size_t) cnt * fu.stride;
+                    uint8_t * direct_ptr = nullptr;
+                    bool loaded_direct = false;
+                    if (fused_direct && read_direct_slice(file.get(), fu.offs_a + (size_t) e0*fu.stride, part_bytes, &direct_ptr)) {
                         for (int64_t k = 0; k < cnt; ++k) {
-                            memcpy(fused_buf.data() + k*dst_stride,             map_addr + fu.offs_a + (e0 + k)*fu.stride, fu.stride);
-                            memcpy(fused_buf.data() + k*dst_stride + fu.stride, map_addr + fu.offs_b + (e0 + k)*fu.stride, fu.stride);
+                            memcpy(fused_buf.data() + k*dst_stride, direct_ptr + k*fu.stride, fu.stride);
                         }
-                    } else {
-                        file->seek(fu.offs_a + e0*fu.stride, SEEK_SET);
-                        for (int64_t k = 0; k < cnt; ++k) {
-                            file->read_raw(fused_buf.data() + k*dst_stride, fu.stride);
+                        if (read_direct_slice(file.get(), fu.offs_b + (size_t) e0*fu.stride, part_bytes, &direct_ptr)) {
+                            for (int64_t k = 0; k < cnt; ++k) {
+                                memcpy(fused_buf.data() + k*dst_stride + fu.stride, direct_ptr + k*fu.stride, fu.stride);
+                            }
+                            loaded_direct = true;
                         }
-                        file->seek(fu.offs_b + e0*fu.stride, SEEK_SET);
-                        for (int64_t k = 0; k < cnt; ++k) {
-                            file->read_raw(fused_buf.data() + k*dst_stride + fu.stride, fu.stride);
+                    }
+                    if (!loaded_direct) {
+                        if (map_addr) {
+                            for (int64_t k = 0; k < cnt; ++k) {
+                                memcpy(fused_buf.data() + k*dst_stride,             map_addr + fu.offs_a + (e0 + k)*fu.stride, fu.stride);
+                                memcpy(fused_buf.data() + k*dst_stride + fu.stride, map_addr + fu.offs_b + (e0 + k)*fu.stride, fu.stride);
+                            }
+                        } else {
+                            file->seek(fu.offs_a + e0*fu.stride, SEEK_SET);
+                            for (int64_t k = 0; k < cnt; ++k) {
+                                file->read_raw(fused_buf.data() + k*dst_stride, fu.stride);
+                            }
+                            file->seek(fu.offs_b + e0*fu.stride, SEEK_SET);
+                            for (int64_t k = 0; k < cnt; ++k) {
+                                file->read_raw(fused_buf.data() + k*dst_stride + fu.stride, fu.stride);
+                            }
                         }
                     }
                     ggml_backend_tensor_set(cur, fused_buf.data(), (size_t) e0*dst_stride, (size_t) cnt*dst_stride);
@@ -2051,14 +2163,14 @@ bool llama_model_loader::load_all_data(
                 }
             }
 
-            if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
-                }));
-            }
-
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
+                if (check_tensors) {
+                    validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
+                        return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                    }));
+                }
+
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
 
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
@@ -2071,7 +2183,22 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
+                // on macOS discrete GPUs, read GPU-only tensors via an independent F_NOCACHE fd so they do not pollute UBC
+                uint8_t * direct_data = nullptr;
+                if (apple_direct_gpu && cur->buffer && !ggml_backend_buffer_is_host(cur->buffer) &&
+                        read_direct_slice(files.at(weight->idx).get(), weight->offs, n_size, &direct_data)) {
+                    ggml_backend_tensor_set(cur, direct_data, 0, n_size);
+                    if (check_tensors && !ggml_validate_row_data(cur->type, direct_data, n_size)) {
+                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                    }
+                } else {
+                    if (check_tensors) {
+                        validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
+                            return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                        }));
+                    }
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2150,31 +2277,34 @@ bool llama_model_loader::load_all_data(
                         buffer_idx %= n_buffers;
                     }
                 } else {
-                    // with direct IO read the aligned range around the tensor and use the data inside it, so no bounce buffer is needed
-                    const size_t align          = file->read_alignment();
-                    const size_t aligned_offset = weight->offs & ~(align - 1);
-                    const size_t pad            = weight->offs - aligned_offset;
-                    const size_t read_size      = (pad + n_size + align - 1) & ~(align - 1);
-                    const size_t buf_size       = read_size + align - 1;
-
-                    // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
-                    const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
-                    if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
-                        // free the old buffer first, so only one is alive
-                        read_buf.reset();
-                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
-                        if (!read_buf) {
-                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
+                    uint8_t * direct_data = nullptr;
+#if defined(__APPLE__)
+                    const bool try_direct = apple_direct_gpu || file->has_direct_io();
+#else
+                    const bool try_direct = false;
+#endif
+                    if (try_direct && read_direct_slice(file.get(), weight->offs, n_size, &direct_data)) {
+                        ggml_backend_tensor_set(cur, direct_data, 0, n_size);
+                        if (check_tensors && !ggml_validate_row_data(cur->type, direct_data, n_size)) {
+                            throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                         }
-                    }
-                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
-                    file->seek(aligned_offset, SEEK_SET);
-                    file->read_raw_unsafe(read_dst, read_size);
+                    } else {
+                        // with direct IO read the aligned range around the tensor and use the data inside it, so no bounce buffer is needed
+                        const size_t align          = file->read_alignment();
+                        const size_t aligned_offset = weight->offs & ~(align - 1);
+                        const size_t pad            = weight->offs - aligned_offset;
+                        const size_t read_size      = (pad + n_size + align - 1) & ~(align - 1);
+                        const size_t buf_size       = read_size + align - 1;
 
-                    const uint8_t * data = read_dst + pad;
-                    ggml_backend_tensor_set(cur, data, 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
-                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                        uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ensure_read_buf(buf_size), align);
+                        file->seek(aligned_offset, SEEK_SET);
+                        file->read_raw_unsafe(read_dst, read_size);
+
+                        const uint8_t * data = read_dst + pad;
+                        ggml_backend_tensor_set(cur, data, 0, n_size);
+                        if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
+                            throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                        }
                     }
                 }
             }

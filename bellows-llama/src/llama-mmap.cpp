@@ -36,6 +36,9 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <dispatch/dispatch.h>
+#include <atomic>
+#include <mutex>
 #endif
 
 #ifdef _WIN32
@@ -390,6 +393,17 @@ struct llama_file::impl {
         return fp_win32_direct != INVALID_HANDLE_VALUE && alignment > 1;
     }
 
+    bool read_direct_at(void * ptr, size_t offset, size_t len) {
+        GGML_UNUSED(ptr);
+        GGML_UNUSED(offset);
+        GGML_UNUSED(len);
+        return false;
+    }
+
+    size_t direct_alignment() const {
+        return alignment;
+    }
+
     ~impl() {
         if (fp_win32_direct != INVALID_HANDLE_VALUE) {
             CloseHandle(fp_win32_direct);
@@ -401,7 +415,7 @@ struct llama_file::impl {
     std::string fname;
 #else
     impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) : fname(fname) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         // Try unbuffered I/O for read only
         if (use_direct_io && std::strcmp(mode, "rb") == 0) {
             if (init_fd()) {
@@ -416,7 +430,7 @@ struct llama_file::impl {
         init_fp(mode);
     }
 
-#ifdef __linux__
+#if defined(__linux__)
     bool init_fd() {
         fd = open(fname.c_str(), O_RDONLY | O_DIRECT);
 
@@ -435,6 +449,109 @@ struct llama_file::impl {
         }
         return false;
     }
+#elif defined(__APPLE__)
+    static size_t apple_page_alignment() {
+        const long ps = sysconf(_SC_PAGESIZE);
+        const size_t page = ps > 0 ? (size_t) ps : 4096;
+        return (page >= 4096 && page <= 65536 && (page & (page - 1)) == 0) ? page : 4096;
+    }
+
+    static size_t apple_direct_alignment(const struct stat & st) {
+        const size_t page = apple_page_alignment();
+        const size_t blk = st.st_blksize > 0 ? (size_t) st.st_blksize : page;
+        // XNU F_NOCACHE requires VM page-aligned offsets and buffers to avoid UBC fallback
+        const size_t blk_align = (blk >= 4096 && blk <= 65536 && (blk & (blk - 1)) == 0) ? blk : page;
+        return std::max(page, blk_align);
+    }
+
+    bool init_fd() {
+        fd = open(fname.c_str(), O_RDONLY);
+        if (fd == -1) {
+            return false;
+        }
+        if (fcntl(fd, F_NOCACHE, 1) == -1) {
+            const int saved_errno = errno;
+            close(fd);
+            fd = -1;
+            errno = saved_errno;
+            return false;
+        }
+        struct stat file_stats{};
+        if (fstat(fd, &file_stats) == -1) {
+            const int saved_errno = errno;
+            close(fd);
+            fd = -1;
+            errno = saved_errno;
+            return false;
+        }
+        size = (size_t) file_stats.st_size;
+        alignment = apple_direct_alignment(file_stats);
+        off_t ret = lseek(fd, 0, SEEK_SET);
+        if (ret == -1) {
+            const int saved_errno = errno;
+            close(fd);
+            fd = -1;
+            alignment = 1;
+            errno = saved_errno;
+            throw std::runtime_error(format("seek error: %s", strerror(errno)));
+        }
+        return true;
+    }
+
+    int ensure_nocache_fd() {
+        if (fd != -1) {
+            return fd;
+        }
+        int cur = fd_nocache.load(std::memory_order_acquire);
+        if (cur != -1) {
+            return cur;
+        }
+        std::lock_guard<std::mutex> lock(nocache_mutex);
+        cur = fd_nocache.load(std::memory_order_relaxed);
+        if (cur != -1) {
+            return cur;
+        }
+        if (nocache_failed || !owns_fp || fname.empty()) {
+            return -1;
+        }
+        // open() creates an independent file description so F_NOCACHE does not affect the cached/mmap fd
+        const int nfd = open(fname.c_str(), O_RDONLY);
+        if (nfd == -1) {
+            nocache_failed = true;
+            return -1;
+        }
+        if (fcntl(nfd, F_NOCACHE, 1) == -1) {
+            close(nfd);
+            nocache_failed = true;
+            return -1;
+        }
+        struct stat st{};
+        if (fstat(nfd, &st) == 0) {
+            nocache_align = apple_direct_alignment(st);
+        }
+        fd_nocache.store(nfd, std::memory_order_release);
+        return nfd;
+    }
+
+    static bool pread_exact(int rfd, char * dst, size_t offset, size_t need) {
+        constexpr size_t max_chunk = (size_t) 1 << 30; // macOS pread rejects counts > INT_MAX
+        size_t done = 0;
+        while (done < need) {
+            const size_t chunk = std::min(need - done, max_chunk);
+            const ssize_t ret = ::pread(rfd, dst + done, chunk, (off_t) (offset + done));
+            if (ret == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if (ret == 0) {
+                return false;
+            }
+            done += (size_t) ret;
+        }
+        return true;
+    }
 #endif
 
     void init_fp(const char * mode) {
@@ -442,6 +559,12 @@ struct llama_file::impl {
         if (fp == NULL) {
             throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
         }
+#if defined(__APPLE__)
+        struct stat st{};
+        if (fstat(::fileno(fp), &st) == 0) {
+            nocache_align = apple_direct_alignment(st);
+        }
+#endif
         seek(0, SEEK_END);
         size = tell();
         seek(0, SEEK_SET);
@@ -502,7 +625,12 @@ struct llama_file::impl {
         } else {
             size_t bytes_read = 0;
             while (bytes_read < len) {
+#if defined(__APPLE__)
+                // macOS read() returns EINVAL for counts exceeding INT_MAX
+                const size_t to_read = std::min<size_t>(len - bytes_read, (size_t) 1 << 30);
+#else
                 const size_t to_read = len - bytes_read;
+#endif
                 ssize_t ret = ::read(fd, reinterpret_cast<char *>(ptr) + bytes_read, to_read);
 
                 if (ret == -1) {
@@ -518,7 +646,7 @@ struct llama_file::impl {
                         alignment = 1;
                         init_fp("rb");
                         seek(read_offset, SEEK_SET);
-                        read_raw_unsafe(static_cast<char *>(ptr) + bytes_read, to_read);
+                        read_raw_unsafe(static_cast<char *>(ptr) + bytes_read, len - bytes_read);
                         return;
                     }
                     throw std::runtime_error(format("read error: %s", strerror(errno)));
@@ -571,7 +699,14 @@ struct llama_file::impl {
         size_t copied = 0;
         for (size_t done = 0; done < bytes_to_read; ) {
             const size_t n = std::min(buffer_size, bytes_to_read - done);
+#if defined(__APPLE__)
+            if (!read_direct_at(buffer.get(), (size_t) aligned_offset + done, n)) {
+                seek((size_t) aligned_offset + done, SEEK_SET);
+                read_raw_unsafe(buffer.get(), n);
+            }
+#else
             read_raw_unsafe(buffer.get(), n);
+#endif
 
             const size_t count = std::min(n - skip, len - copied);
             memcpy(reinterpret_cast<char *>(dest) + copied, reinterpret_cast<char *>(buffer.get()) + skip, count);
@@ -617,7 +752,83 @@ struct llama_file::impl {
         return fd != -1 && alignment > 1;
     }
 
+    size_t direct_alignment() const {
+#if defined(__APPLE__)
+        return has_direct_io() ? alignment : nocache_align;
+#else
+        return alignment;
+#endif
+    }
+
+    bool read_direct_at(void * ptr, size_t offset, size_t len) {
+        if (len == 0) {
+            return true;
+        }
+        if (offset > size) {
+            return false;
+        }
+#if defined(__APPLE__)
+        const int rfd = ensure_nocache_fd();
+        if (rfd == -1) {
+            return false;
+        }
+        const size_t align = direct_alignment();
+        const size_t need = std::min(len, size - offset);
+        char * dst = reinterpret_cast<char *>(ptr);
+
+        if (need >= 8 * 1024 * 1024 && (offset & (align - 1)) == 0 && (reinterpret_cast<uintptr_t>(dst) & (align - 1)) == 0) {
+            constexpr size_t n_threads = 4;
+            const size_t chunk = ((need + n_threads - 1) / n_threads + align - 1) & ~(align - 1);
+            const size_t n_chunks = (need + chunk - 1) / chunk;
+            struct pread_ctx {
+                int rfd;
+                char * dst;
+                size_t offset;
+                size_t need;
+                size_t chunk;
+                std::atomic<bool> ok;
+            } ctx { rfd, dst, offset, need, chunk, true };
+
+            dispatch_apply_f(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
+                [](void * raw, size_t idx) {
+                    auto * c = static_cast<pread_ctx *>(raw);
+                    const size_t rel = idx * c->chunk;
+                    if (rel >= c->need) {
+                        return;
+                    }
+                    const size_t sz = std::min(c->chunk, c->need - rel);
+                    if (!pread_exact(c->rfd, c->dst + rel, c->offset + rel, sz)) {
+                        c->ok.store(false, std::memory_order_relaxed);
+                    }
+                });
+            if (!ctx.ok.load(std::memory_order_relaxed)) {
+                return false;
+            }
+        } else {
+            if (!pread_exact(rfd, dst, offset, need)) {
+                return false;
+            }
+        }
+
+        if (len > need) {
+            std::memset(dst + need, 0, len - need);
+        }
+        return true;
+#else
+        GGML_UNUSED(ptr);
+        GGML_UNUSED(offset);
+        GGML_UNUSED(len);
+        return false;
+#endif
+    }
+
     ~impl() {
+#if defined(__APPLE__)
+        const int nfd = fd_nocache.load(std::memory_order_relaxed);
+        if (nfd != -1) {
+            close(nfd);
+        }
+#endif
         if (fd != -1) {
             close(fd);
         } else if (fp && owns_fp) {
@@ -625,6 +836,12 @@ struct llama_file::impl {
         }
     }
     int fd = -1;
+#if defined(__APPLE__)
+    std::mutex nocache_mutex;
+    std::atomic<int> fd_nocache{-1};
+    size_t nocache_align = apple_page_alignment();
+    bool nocache_failed = false;
+#endif
     std::string fname;
 #endif
 
@@ -650,6 +867,7 @@ size_t llama_file::tell() const { return pimpl->tell(); }
 size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
+size_t llama_file::direct_alignment() const { return pimpl->direct_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 
 const char * llama_file::path() const { return pimpl->fname.c_str(); }
@@ -672,6 +890,7 @@ int llama_file::file_id() const {
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+bool llama_file::read_direct_at(void * ptr, size_t offset, size_t len) { return pimpl->read_direct_at(ptr, offset, len); }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
@@ -707,7 +926,8 @@ struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
 
-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges,
+            const llama_mmap::ranges & no_prefetch_ranges) {
         size = file->size();
         int fd = file->file_id();
         int flags = MAP_SHARED;
@@ -718,7 +938,7 @@ struct llama_mmap::impl {
                     strerror(errno));
         }
         // MAP_POPULATE would fault in the lazy ranges too
-        if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
+        if (prefetch && lazy_ranges.empty() && no_prefetch_ranges.empty()) { flags |= MAP_POPULATE; }
 #endif
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
         if (addr == MAP_FAILED) {
@@ -739,7 +959,9 @@ struct llama_mmap::impl {
         };
 
         if (prefetch > 0) {
-            for (const auto & range : ranges_complement(lazy_ranges, std::min(file->size(), prefetch))) {
+            llama_mmap::ranges skip = lazy_ranges;
+            skip.insert(skip.end(), no_prefetch_ranges.begin(), no_prefetch_ranges.end());
+            for (const auto & range : ranges_complement(skip, std::min(file->size(), prefetch))) {
                 advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
             }
         }
@@ -814,8 +1036,10 @@ struct llama_mmap::impl {
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
 
-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges,
+            const llama_mmap::ranges & no_prefetch_ranges) {
         GGML_UNUSED(numa);
+        GGML_UNUSED(no_prefetch_ranges);
 
         size = file->size();
 
@@ -883,11 +1107,13 @@ struct llama_mmap::impl {
         }
     }
 #else
-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges,
+            const llama_mmap::ranges & no_prefetch_ranges) {
         GGML_UNUSED(file);
         GGML_UNUSED(prefetch);
         GGML_UNUSED(numa);
         GGML_UNUSED(lazy_ranges);
+        GGML_UNUSED(no_prefetch_ranges);
 
         throw std::runtime_error("mmap not supported");
     }
@@ -905,7 +1131,8 @@ struct llama_mmap::impl {
 };
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
-        const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
+        const ranges & lazy_ranges, const ranges & no_prefetch_ranges) :
+    pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges, no_prefetch_ranges)) {}
 
 llama_mmap::~llama_mmap() {
     // unpin before the pages are unmapped by the impl destructor

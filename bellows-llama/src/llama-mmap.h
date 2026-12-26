@@ -32,12 +32,14 @@ struct llama_file {
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
     void read_aligned_chunk(void * dest, size_t size);
+    bool read_direct_at(void * ptr, size_t offset, size_t len);
     uint32_t read_u32();
 
     void write_raw(const void * ptr, size_t len) const;
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
+    size_t direct_alignment() const;
     const char * path() const;
     bool has_direct_io() const;
 private:
@@ -51,7 +53,7 @@ struct llama_mmap {
 
     llama_mmap(const llama_mmap &) = delete;
     llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
-               const ranges & lazy_ranges = {});
+               const ranges & lazy_ranges = {}, const ranges & no_prefetch_ranges = {});
     ~llama_mmap();
 
     size_t size() const;

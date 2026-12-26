@@ -27,6 +27,10 @@
 
 #if defined(__linux__)
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <unistd.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -404,6 +408,30 @@ static size_t llama_moe_cache_mem_available() {
         cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
     }
     return avail;
+#elif defined(__APPLE__)
+    uint64_t mem_total = 0;
+    size_t len = sizeof(mem_total);
+    if (sysctlbyname("hw.memsize", &mem_total, &len, nullptr, 0) != 0 || mem_total == 0) {
+        return 0;
+    }
+    const mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) {
+        page_size = 4096;
+    }
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vm, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) {
+        return 0;
+    }
+    // RAM usable by the UBC file cache: total minus wired, non-purgeable anonymous, and compressed pages
+    const uint64_t non_purgeable_internal =
+        vm.internal_page_count > vm.purgeable_count ? (uint64_t) (vm.internal_page_count - vm.purgeable_count) : 0;
+    const uint64_t non_file_bytes =
+        ((uint64_t) vm.wire_count + non_purgeable_internal + (uint64_t) vm.compressor_page_count) * (uint64_t) page_size;
+    return mem_total > non_file_bytes ? (size_t) (mem_total - non_file_bytes) : 0;
 #elif defined(_WIN32)
     MEMORYSTATUSEX st;
     st.dwLength = sizeof(st);
@@ -466,6 +494,7 @@ struct moe_cache_reader {
         ggml_backend_buffer_ptr buf;
         std::vector<slot> slots;
         size_t next = 0; // slot of the next piece
+        bool sync_host_copy = false; // true when set_tensor_async copies out of the slot before returning
     };
 
     std::vector<file> files;
@@ -485,7 +514,7 @@ struct moe_cache_reader {
     bool   stop    = false;
 
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
@@ -513,22 +542,41 @@ struct moe_cache_reader {
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
-            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size) : nullptr);
-            uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+            bool sync_host_copy = false;
+#if defined(__APPLE__)
+            if (buft == nullptr) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                if (reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
+                    buft = ggml_backend_cpu_buffer_type();
+                    // Metal's set_tensor_async synchronously copies data into its own staging buffer before returning
+                    sync_host_copy = true;
+                }
+            }
+#endif
+            const size_t alloc_bytes = n_slots*slot_size + (sync_host_copy ? align_max : 0);
+            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, alloc_bytes) : nullptr);
+            uint8_t * raw_base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+            uint8_t * base = raw_base ? (sync_host_copy ? (uint8_t *) GGML_PAD((uintptr_t) raw_base, align_max) : raw_base) : nullptr;
             if (base == nullptr || (uintptr_t) base % align_max != 0) {
-                LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
+                LLAMA_LOG_WARN("%s: no %s buffer for %s, its experts are read through mmap\n",
+                    __func__, sync_host_copy ? "aligned staging" : "pinned", ggml_backend_name(backend));
                 continue;
             }
             stage & st = stages[backend];
             st.buf = std::move(buf);
+            st.sync_host_copy = sync_host_copy;
             for (int32_t i = 0; i < n_slots; ++i) {
-                st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+                st.slots.push_back({ base + i*slot_size, sync_host_copy ? nullptr : ggml_backend_event_new(dev), false });
             }
+        }
+        if (stages.empty()) {
+            return;
         }
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d %s slots of %zu MiB per device\n",
+            __func__, n_threads, n_slots, stages.begin()->second.sync_host_copy ? "aligned" : "pinned", slot_size/1024/1024);
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -575,7 +623,7 @@ struct moe_cache_reader {
 
     // a short read continues at an aligned offset
     static bool read_piece(const piece & p) {
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t done = 0;
         while (done < p.n_need) {
 #ifdef _WIN32
@@ -704,11 +752,13 @@ struct moe_cache_reader {
             }
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
-                slot & s = st.slots[(st.next + i) % st.slots.size()];
-                if (s.event) {
-                    ggml_backend_event_record(s.event, backend);
+                if (!st.sync_host_copy) {
+                    slot & s = st.slots[(st.next + i) % st.slots.size()];
+                    if (s.event) {
+                        ggml_backend_event_record(s.event, backend);
+                    }
+                    s.busy = true;
                 }
-                s.busy = true;
                 bytes += p.n;
             } else {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
@@ -1670,7 +1720,13 @@ struct llama_moe_cache::impl {
                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+#if defined(__APPLE__)
+                // XNU compresses and swaps once UBC nears available RAM, so enable direct I/O as soon as mapped experts exceed available RAM
+                const double dio_ratio = 1.0;
+#else
+                const double dio_ratio = 1.2;
+#endif
+                bool direct_io = mem_after > 0 && (double) mapped > dio_ratio*(double) mem_avail;
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
