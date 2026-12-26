@@ -1252,6 +1252,27 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+static inline ggml_vec_dot_multi_t ggml_get_cached_vec_dot_multi(enum ggml_type type, bool dense_mm) {
+    static atomic_int flags = 0; // bit 0: initialized, bit 1: no_multi, bit 2: no_mm_multi
+    int f = atomic_load_explicit(&flags, memory_order_relaxed);
+    if (f == 0) {
+        const char * e1 = getenv("GGML_CPU_NO_MULTI_DOT");
+        const char * e2 = getenv("GGML_CPU_NO_MM_MULTI_DOT");
+        f = 1;
+        if (e1 != NULL && e1[0] != '\0' && strcmp(e1, "0") != 0) {
+            f |= 2;
+        }
+        if (e2 != NULL && e2[0] != '\0' && strcmp(e2, "0") != 0) {
+            f |= 4;
+        }
+        atomic_store_explicit(&flags, f, memory_order_relaxed);
+    }
+    if ((f & 2) || (dense_mm && (f & 4))) {
+        return NULL;
+    }
+    return ggml_get_vec_dot_multi(type);
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1292,6 +1313,56 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // block-tiling attempt
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
+
+    // For small multi-token dense batches (e.g. speculative verify n=2..7), unpack weights once per 2..4 columns.
+    if (num_rows_per_vec_dot == 1 && ir1_end - ir1_start >= 2 && nb0 == sizeof(float)) {
+        ggml_vec_dot_multi_t const vec_dot_multi = ggml_get_cached_vec_dot_multi(type, true);
+        if (vec_dot_multi != NULL) {
+            const void * cols[16];
+            float * dsts[16];
+            float res[4];
+            int64_t ir1 = ir1_start;
+            while (ir1 < ir1_end) {
+                const int64_t i13_0 = (ir1 / (ne12 * ne1));
+                const int64_t i12_0 = (ir1 - i13_0 * ne12 * ne1) / ne1;
+                const int64_t i03_0 = i13_0 / r3;
+                const int64_t i02_0 = i12_0 / r2;
+                const char * src0_row = (const char *) src0->data + (i02_0 * nb02 + i03_0 * nb03);
+
+                int nc = 0;
+                while (nc < blck_1 && ir1 < ir1_end) {
+                    const int64_t i13 = (ir1 / (ne12 * ne1));
+                    const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+                    if (i13 / r3 != i03_0 || i12 / r2 != i02_0) {
+                        break;
+                    }
+                    const int64_t i11 = ir1 - i13 * ne12 * ne1 - i12 * ne1;
+                    cols[nc] = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                    dsts[nc] = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+                    ++nc;
+                    ++ir1;
+                }
+
+                for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                    for (int c0 = 0; c0 < nc; c0 += 4) {
+                        const int k = MIN(4, nc - c0);
+                        if (k == 1) {
+                            vec_dot(ne00, res, 0, src0_row + ir0 * nb01, 0, cols[c0], 0, 1);
+                        } else {
+                            vec_dot_multi(ne00, k, res, src0_row + ir0 * nb01, cols + c0);
+                        }
+                        for (int c = 0; c < k; ++c) {
+                            dsts[c0 + c][ir0] = res[c];
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
 
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
@@ -1811,13 +1882,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     float tmp[16];
 
     // a few tokens on one expert (decode, a verify window): unpack each weight block once for all of them
-    static ggml_vec_dot_multi_t multi_cache[GGML_TYPE_COUNT];
-    static bool multi_init[GGML_TYPE_COUNT];
-    if (!multi_init[type]) {
-        multi_cache[type] = getenv("GGML_CPU_NO_MULTI_DOT") ? NULL : ggml_get_vec_dot_multi(type);
-        multi_init[type] = true;
-    }
-    ggml_vec_dot_multi_t const vec_dot_multi = multi_cache[type];
+    ggml_vec_dot_multi_t const vec_dot_multi = ggml_get_cached_vec_dot_multi(type, false);
 
     if (vec_dot_multi != NULL && ir1_end - ir1_start >= 2) {
         const void * cols[16];
