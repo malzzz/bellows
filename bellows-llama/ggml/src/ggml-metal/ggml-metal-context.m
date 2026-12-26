@@ -296,6 +296,7 @@ struct ggml_metal {
     bool use_graph_optimize;
 
     int debug_graph;
+    int has_add_bin_one; // 0 = unknown, 1 = yes, -1 = no
 
     struct ggml_metal_fusion_info * finfo;
 
@@ -2713,6 +2714,13 @@ bool ggml_metal_add_inplace_supported(ggml_metal_t ctx, const struct ggml_tensor
         return false;
     }
 
+    if (ggml_metal_p0b_enabled()) {
+        if (ctx->has_add_bin_one == 0) {
+            ctx->has_add_bin_one = ggml_metal_library_get_pipeline_bin_one(ctx->lib, GGML_OP_ADD).pipeline != NULL ? 1 : -1;
+        }
+        return ctx->has_add_bin_one > 0;
+    }
+
     return ggml_metal_library_get_pipeline_bin_one(ctx->lib, GGML_OP_ADD).pipeline != NULL;
 }
 
@@ -2949,7 +2957,7 @@ static bool ggml_metal_fb_residual(void) {
 }
 
 struct ggml_metal_fb_residual_state {
-    ggml_metal_device_t        dev;
+    _Atomic(ggml_metal_device_t) dev;
     const struct ggml_tensor * t;        // reduced tensor still missing partner partial(s)
     const struct ggml_tensor * alias;    // a same-storage reshape of t that the consumer reads
     int                        n_peers;  // 1..3
@@ -2993,13 +3001,14 @@ static int ggml_metal_fuse_batch(void) {
     return v;
 }
 
-static bool ggml_metal_os_parallel(void) {
-    static int v = -1;
-    if (v < 0) {
+static int ggml_metal_os_parallel(void) {
+    static int v = 1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char * s = TOSH_ENV("TOSH_MGPU_OS_PARALLEL");
-        v = (s && s[0] == '0') ? 0 : 1;
-    }
-    return v == 1;
+        v = s ? atoi(s) : 1;
+    });
+    return v;
 }
 
 static struct ggml_metal_fb_residual_state g_fb_res[8];
@@ -3007,11 +3016,23 @@ static os_unfair_lock g_fb_res_lock = OS_UNFAIR_LOCK_INIT;
 
 // one entry per device, and only that device's encoding thread touches it after lookup
 static struct ggml_metal_fb_residual_state * ggml_metal_fb_residual_get(ggml_metal_device_t dev) {
+    if (ggml_metal_p0b_enabled()) {
+        for (int i = 0; i < 8; i++) {
+            ggml_metal_device_t d = atomic_load_explicit(&g_fb_res[i].dev, memory_order_acquire);
+            if (d == dev) {
+                return &g_fb_res[i];
+            }
+            if (d == NULL) {
+                break;
+            }
+        }
+    }
     struct ggml_metal_fb_residual_state * res = NULL;
     os_unfair_lock_lock(&g_fb_res_lock);
     for (int i = 0; i < 8; i++) {
-        if (g_fb_res[i].dev == dev || g_fb_res[i].dev == NULL) {
-            g_fb_res[i].dev = dev;
+        ggml_metal_device_t d = atomic_load_explicit(&g_fb_res[i].dev, memory_order_relaxed);
+        if (d == dev || d == NULL) {
+            atomic_store_explicit(&g_fb_res[i].dev, dev, memory_order_release);
             res = &g_fb_res[i];
             break;
         }
@@ -3060,6 +3081,28 @@ static bool ggml_metal_tensor_uses_base(const struct ggml_tensor * s, const stru
         }
     }
     return false;
+}
+
+static bool ggml_metal_tensor_overlaps_precomp(const struct ggml_tensor * a,
+                                               ggml_backend_buffer_t rbt,
+                                               struct ggml_metal_buffer_id bt,
+                                               size_t nt) {
+    if (!a || !a->data || !rbt || bt.metal == nil) {
+        return false;
+    }
+    ggml_backend_buffer_t rba = ggml_metal_root_buffer(a);
+    if (rba != rbt) {
+        return false;
+    }
+    if (ggml_is_empty(a)) {
+        return false;
+    }
+    struct ggml_metal_buffer_id ba = ggml_metal_get_buffer_id(a);
+    if (ba.metal != bt.metal) {
+        return false;
+    }
+    const size_t na = ggml_nbytes(a);
+    return ba.offs < bt.offs + nt && bt.offs < ba.offs + na;
 }
 
 static bool ggml_metal_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
@@ -3173,55 +3216,77 @@ static int ggml_metal_fb_residual_before(ggml_metal_t ctx, id<MTLCommandBuffer> 
     int consumer_idx = -1;
     int first_hazard_idx = INT_MAX;
     int n_consumers = 0;
-    for (int i = 0; i < gf->n_nodes; i++) {
-        const struct ggml_tensor * node = gf->nodes[i];
-        bool uses = ggml_metal_tensor_uses_base(node->view_src, t);
-        for (int k = 0; k < GGML_MAX_SRC && !uses; k++) {
-            if (ggml_metal_tensor_uses_base(node->src[k], t)) {
-                uses = true;
-            }
+
+    // Precompute t's Metal buffer range once instead of per node/src in the scan.
+    const bool t_is_output = t != NULL && (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+    ggml_backend_buffer_t rbt = NULL;
+    struct ggml_metal_buffer_id bt = { .metal = nil, .offs = 0 };
+    size_t nt = 0;
+    if (t && t->data && !ggml_is_empty(t)) {
+        ggml_backend_buffer_t rb = ggml_metal_root_buffer(t);
+        if (rb && rb->context) {
+            rbt = rb;
+            bt  = ggml_metal_get_buffer_id(t);
+            nt  = ggml_nbytes(t);
         }
-        if (!uses) {
-            if (i < first_hazard_idx && !ggml_op_is_empty(node->op) && !ggml_is_empty(node) &&
-                (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-                bool ov = ggml_metal_tensors_overlap(node, t);
-                for (int k = 0; k < GGML_MAX_SRC && !ov; ++k) {
-                    if (node->src[k] != NULL && ggml_metal_tensors_overlap(node->src[k], t)) {
-                        ov = true;
+    }
+
+    if (!t_is_output || st->n_waits > 0) {
+        for (int i = 0; i < gf->n_nodes; i++) {
+            const struct ggml_tensor * node = gf->nodes[i];
+            bool uses = ggml_metal_tensor_uses_base(node->view_src, t);
+            for (int k = 0; k < GGML_MAX_SRC && !uses; k++) {
+                if (ggml_metal_tensor_uses_base(node->src[k], t)) {
+                    uses = true;
+                }
+            }
+            if (!uses) {
+                if (i < first_hazard_idx && !ggml_op_is_empty(node->op) && !ggml_is_empty(node) &&
+                    (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                    bool ov = ggml_metal_tensor_overlaps_precomp(node, rbt, bt, nt);
+                    for (int k = 0; k < GGML_MAX_SRC && !ov; ++k) {
+                        if (node->src[k] != NULL && ggml_metal_tensor_overlaps_precomp(node->src[k], rbt, bt, nt)) {
+                            ov = true;
+                        }
+                    }
+                    if (ov) {
+                        first_hazard_idx = i;
+                        break;
                     }
                 }
-                if (ov) {
-                    first_hazard_idx = i;
-                }
+                continue;
             }
-            continue;
+            // a reshape or view of the whole tensor at offset 0 moves no data: follow it once
+            if (alias == NULL && consumer == NULL && (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW) &&
+                node->view_src == t && node->view_offs == 0 && ggml_is_contiguous(node) &&
+                ggml_nelements(node) == ggml_nelements(t)) {
+                alias = node;
+                continue;
+            }
+            if (consumer == NULL) {
+                consumer = node;
+                consumer_idx = i;
+            }
+            if (i < first_hazard_idx) {
+                first_hazard_idx = i;
+            }
+            n_consumers++;
+            if (n_consumers >= 2 || t_is_output || consumer_idx >= n_main || first_hazard_idx < consumer_idx ||
+                !(consumer->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                (consumer->op != GGML_OP_ADD && consumer->op != GGML_OP_DSV4_HC_POST)) {
+                break;
+            }
         }
-        // a reshape or view of the whole tensor at offset 0 moves no data: follow it once
-        if (alias == NULL && consumer == NULL && (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW) &&
-            node->view_src == t && node->view_offs == 0 && ggml_is_contiguous(node) &&
-            ggml_nelements(node) == ggml_nelements(t)) {
-            alias = node;
-            continue;
-        }
-        if (consumer == NULL) {
-            consumer = node;
-            consumer_idx = i;
-        }
-        if (i < first_hazard_idx) {
-            first_hazard_idx = i;
-        }
-        n_consumers++;
     }
     bool arm = false;
     if (consumer != NULL && n_consumers == 1 && consumer_idx < n_main && first_hazard_idx == consumer_idx &&
-        (consumer->flags & GGML_TENSOR_FLAG_COMPUTE) && !(t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        (consumer->flags & GGML_TENSOR_FLAG_COMPUTE) && !t_is_output) {
         const struct ggml_tensor * src0 = consumer->src[0];
         const struct ggml_tensor * src1 = consumer->src[1];
         const bool match_src0 = src0 == t || (alias != NULL && src0 == alias);
         const bool match_src1 = src1 == t || (alias != NULL && src1 == alias);
         const struct ggml_tensor * self_src = match_src0 ? src0 : src1;
         const struct ggml_tensor * res_src  = match_src0 ? src1 : src0;
-        struct ggml_metal_pipeline_with_params pl_add = ggml_metal_device_pipeline_add_dst(ctx->dev, st->n_peers, st->peer_f16);
         const bool arm_add = consumer->op == GGML_OP_ADD && (match_src0 != match_src1) &&
               res_src != NULL && !ggml_metal_tensor_uses_base(res_src, t) &&
               consumer->type == GGML_TYPE_F32 && res_src->type == GGML_TYPE_F32 &&
@@ -3233,7 +3298,7 @@ static int ggml_metal_fb_residual_before(ggml_metal_t ctx, id<MTLCommandBuffer> 
               ggml_metal_get_buffer_id(consumer).offs % 16 == 0 &&
               (!ggml_metal_tensors_overlap(consumer, self_src) || consumer->data == self_src->data) &&
               (!ggml_metal_tensors_overlap(consumer, res_src)  || consumer->data == res_src->data)  &&
-              pl_add.pipeline != NULL;
+              ggml_metal_device_pipeline_add_dst(ctx->dev, st->n_peers, st->peer_f16).pipeline != NULL;
         const bool same_hc_res = consumer->src[1] != NULL && consumer->data == consumer->src[1]->data &&
               consumer->nb[0] == consumer->src[1]->nb[0] && consumer->nb[1] == consumer->src[1]->nb[1] &&
               consumer->nb[2] == consumer->src[1]->nb[2];
@@ -4336,7 +4401,11 @@ bool ggml_metal_allreduce_oneshot_ex(struct ggml_metal_os_ring ** p_ring, ggml_m
         }
     };
 
-    if (distinct_devs && ggml_metal_os_parallel()) {
+    // Fused-held publish does only ~10 us of in-memory encoding with no commit syscall;
+    // running it serially avoids GCD dispatch_apply wakeup contention against CPU workers.
+    const int os_par = ggml_metal_os_parallel();
+    const bool use_par = distinct_devs && (os_par > 1 || (os_par == 1 && !(ggml_metal_p0b_enabled() && all_ec_fused && keep_held)));
+    if (use_par) {
         dispatch_apply(n, DISPATCH_APPLY_AUTO, encode_card);
     } else {
         for (size_t i = 0; i < n; ++i) {
@@ -4815,18 +4884,34 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     @autoreleasepool {
         ctx->gf = gf;
 
+        ggml_metal_fusion_env_begin();
+
+        const bool p0b = ggml_metal_p0b_enabled();
+
+        if (ctx->capture_compute >= 0) {
+            ctx->capture_compute--;
+        }
+
+        const bool use_capture = ctx->capture_compute == 0;
+        const bool fast_single_cb = (n_cb == 1 && ctx->abort_callback == NULL && !use_capture);
+
         // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
         // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
-        // into and the encoders fuse the same nodes as with a single command buffer
-        {
+        // into and the encoders fuse the same nodes as with a single command buffer.
+        // Skip this scan when taking the single-CB chunked fast path, which does not read cb_start.
+        if (!p0b || !fast_single_cb) {
             const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
             const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
 
             int i = 0;
             for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
                 const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
-                while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
+                if (p0b && target >= gf->n_nodes) {
+                    i = gf->n_nodes;
+                } else {
+                    while (i < target) {
+                        i += ggml_metal_fusion_max(gf, i);
+                    }
                 }
                 ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
             }
@@ -4836,11 +4921,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             ctx->n_nodes_1 = gf->n_nodes - ctx->n_nodes_0;
         }
 
-        if (ctx->capture_compute >= 0) {
-            ctx->capture_compute--;
-        }
-
-        const bool use_capture = ctx->capture_compute == 0;
         if (use_capture) {
             // make sure all previous computations have finished before starting the capture
             if (ctx->cmd_buf_last) {
@@ -4886,7 +4966,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. start at 256 nodes for fast GPU kickoff,
         // then ramp up to chunk_max so large graphs do not pay per-CB submission overhead.
-        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+        if (fast_single_cb) {
             static int chunk_max = -1;
             if (chunk_max < 0) {
                 const char * v = TOSH_ENV("TOSH_CB_CHUNK_MAX");
@@ -4896,11 +4976,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
-                int i1 = i0;
-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-                    i1 += ggml_metal_fusion_max(gf, i1);
+                int i1;
+                if (p0b && i0 + n_nodes_chunk >= gf->n_nodes) {
+                    i1 = gf->n_nodes;
+                } else {
+                    i1 = i0;
+                    const int target = MIN(i0 + n_nodes_chunk, gf->n_nodes);
+                    while (i1 < target) {
+                        i1 += ggml_metal_fusion_max(gf, i1);
+                    }
+                    i1 = MIN(i1, gf->n_nodes);
                 }
-                i1 = MIN(i1, gf->n_nodes);
 
                 id<MTLCommandBuffer> cmd_buf = nil;
                 bool fresh_cb = false;
@@ -4994,6 +5080,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
             }
 
+            ggml_metal_fusion_env_end();
             return GGML_STATUS_SUCCESS;
         }
 
@@ -5161,9 +5248,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             ctx->capture_started = false;
 
             if (res != GGML_STATUS_SUCCESS) {
+                ggml_metal_fusion_env_end();
                 return res;
             }
         }
+        ggml_metal_fusion_env_end();
     }
 
     if (cbp != NULL) {

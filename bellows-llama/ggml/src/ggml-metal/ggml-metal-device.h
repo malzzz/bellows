@@ -44,6 +44,14 @@ void ggml_metal_pipelines_free(ggml_metal_pipelines_t ppls);
 void                  ggml_metal_pipelines_add(ggml_metal_pipelines_t ppls, const char * name, ggml_metal_pipeline_t pipeline);
 ggml_metal_pipeline_t ggml_metal_pipelines_get(ggml_metal_pipelines_t ppls, const char * name);
 
+bool ggml_metal_p0b_enabled(void);
+
+#if defined(__GNUC__) || defined(__clang__)
+int ggml_metal_snprintf(char * buf, size_t size, const char * fmt, ...) __attribute__((format(printf, 3, 4)));
+#else
+int ggml_metal_snprintf(char * buf, size_t size, const char * fmt, ...);
+#endif
+
 struct ggml_metal_pipeline_with_params {
     ggml_metal_pipeline_t pipeline;
 

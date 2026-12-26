@@ -203,6 +203,10 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
 int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);
 
+// scope per-graph lazy caching of dynamic fusion env toggles (safe for direct test calls)
+void ggml_metal_fusion_env_begin(void);
+void ggml_metal_fusion_env_end(void);
+
 #ifdef __cplusplus
 }
 #endif

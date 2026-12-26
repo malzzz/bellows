@@ -186,6 +186,10 @@ void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs) {
     mrs->ranges.clear();
 }
 
+void ggml_mem_ranges_set_debug(ggml_mem_ranges_t mrs, int debug) {
+    mrs->debug = debug;
+}
+
 static bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
     mrs->ranges.push_back(mr);
 

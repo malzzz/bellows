@@ -6,10 +6,168 @@
 
 #include "ggml-impl.h"
 
+#include <atomic>
 #include <cassert>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
-#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+bool ggml_metal_p0b_enabled(void) {
+    static const bool enabled = []() {
+        const char * s = TOSH_ENV("TOSH_P0B_DISABLE");
+        return s == nullptr || s[0] == '\0' || s[0] == '0';
+    }();
+    return enabled;
+}
+
+// Fast lock-free snprintf for kernel names (avoids macOS localeconv_l global unfair_lock).
+int ggml_metal_snprintf(char * buf, size_t size, const char * fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+
+    if (!ggml_metal_p0b_enabled()) {
+        const int r = vsnprintf(buf, size, fmt, ap);
+        va_end(ap);
+        return r;
+    }
+
+    va_list ap_orig;
+    va_copy(ap_orig, ap);
+
+    size_t pos = 0;
+    const size_t limit = size > 0 ? size - 1 : 0;
+
+    auto emit_ch = [&](char c) {
+        if (pos < limit) {
+            buf[pos] = c;
+        }
+        ++pos;
+    };
+
+    auto emit_str = [&](const char * s) {
+        if (!s) {
+            s = "(null)";
+        }
+        const size_t len = std::strlen(s);
+        if (pos < limit) {
+            const size_t n = std::min(len, limit - pos);
+            std::memcpy(buf + pos, s, n);
+        }
+        pos += len;
+    };
+
+    auto emit_u64 = [&](uint64_t v) {
+        char tmp[24];
+        int n = 0;
+        do {
+            tmp[n++] = (char) ('0' + (v % 10));
+            v /= 10;
+        } while (v != 0);
+        while (n > 0) {
+            emit_ch(tmp[--n]);
+        }
+    };
+
+    auto emit_i64 = [&](int64_t v) {
+        if (v < 0) {
+            emit_ch('-');
+            emit_u64(0ULL - (uint64_t) v);
+        } else {
+            emit_u64((uint64_t) v);
+        }
+    };
+
+    auto emit_hex = [&](uint64_t v) {
+        static const char hex[] = "0123456789abcdef";
+        char tmp[16];
+        int n = 0;
+        do {
+            tmp[n++] = hex[v & 0xf];
+            v >>= 4;
+        } while (v != 0);
+        while (n > 0) {
+            emit_ch(tmp[--n]);
+        }
+    };
+
+    const char * p = fmt;
+    while (*p != '\0') {
+        if (*p != '%') {
+            const char * q = p + 1;
+            while (*q != '\0' && *q != '%') {
+                ++q;
+            }
+            const size_t len = (size_t) (q - p);
+            if (pos < limit) {
+                const size_t n = std::min(len, limit - pos);
+                std::memcpy(buf + pos, p, n);
+            }
+            pos += len;
+            p = q;
+            continue;
+        }
+
+        ++p;
+        if (*p == '%') {
+            emit_ch('%');
+            ++p;
+        } else if (*p == 's') {
+            emit_str(va_arg(ap, const char *));
+            ++p;
+        } else if (*p == 'd' || *p == 'i') {
+            emit_i64(va_arg(ap, int));
+            ++p;
+        } else if (*p == 'u') {
+            emit_u64(va_arg(ap, unsigned int));
+            ++p;
+        } else if (*p == 'x') {
+            emit_hex(va_arg(ap, unsigned int));
+            ++p;
+        } else if (*p == 'c') {
+            emit_ch((char) va_arg(ap, int));
+            ++p;
+        } else if (*p == 'l' && (p[1] == 'd' || p[1] == 'i')) {
+            emit_i64(va_arg(ap, long));
+            p += 2;
+        } else if (*p == 'l' && p[1] == 'u') {
+            emit_u64(va_arg(ap, unsigned long));
+            p += 2;
+        } else if (*p == 'l' && p[1] == 'l' && (p[2] == 'd' || p[2] == 'i')) {
+            emit_i64(va_arg(ap, long long));
+            p += 3;
+        } else if (*p == 'l' && p[1] == 'l' && p[2] == 'u') {
+            emit_u64(va_arg(ap, unsigned long long));
+            p += 3;
+        } else if (*p == 'z' && p[1] == 'u') {
+            emit_u64(va_arg(ap, size_t));
+            p += 2;
+        } else if (*p == 'z' && (p[1] == 'd' || p[1] == 'i')) {
+            emit_i64((int64_t) va_arg(ap, ptrdiff_t));
+            p += 2;
+        } else {
+            const int r = vsnprintf(buf, size, fmt, ap_orig);
+            va_end(ap_orig);
+            va_end(ap);
+            return r;
+        }
+    }
+
+    if (size > 0) {
+        buf[pos < limit ? pos : limit] = '\0';
+    }
+
+    va_end(ap_orig);
+    va_end(ap);
+    return (int) pos;
+}
+
+#undef snprintf
+#define snprintf ggml_metal_snprintf
 
 struct ggml_metal_device_deleter {
     void operator()(ggml_metal_device_t ctx) {
@@ -27,14 +185,54 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices) {
     return devs.back().get();
 }
 
+static inline uint64_t ggml_metal_fnv1a(const char * s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char * p = (const unsigned char *) s; *p != 0; ++p) {
+        h ^= (uint64_t) *p;
+        h *= 1099511628211ULL;
+    }
+    return h != 0 ? h : 1ULL;
+}
+
+// Wait-free open-addressing pipeline lookup table (writes serialized under lib->lock).
 struct ggml_metal_pipelines {
-    std::unordered_map<std::string, ggml_metal_pipeline_t> data;
+    struct slot {
+        std::atomic<uint64_t>              hash{0};
+        char *                             key = nullptr;
+        std::atomic<ggml_metal_pipeline_t> val{nullptr};
+    };
+
+    struct table {
+        size_t mask  = 0;
+        size_t count = 0;
+        slot * slots = nullptr;
+
+        explicit table(size_t cap) : mask(cap - 1), count(0), slots(new slot[cap]) {}
+        ~table() { delete[] slots; }
+    };
+
+    std::atomic<table *>                      cur{nullptr};
+    std::vector<table *>                      retired;
+    std::vector<char *>                       owned_keys;
+    std::unordered_set<ggml_metal_pipeline_t> owned_vals;
+
+    ggml_metal_pipelines() {
+        cur.store(new table(512), std::memory_order_relaxed);
+    }
+
+    ~ggml_metal_pipelines() {
+        delete cur.load(std::memory_order_relaxed);
+        for (table * t : retired) {
+            delete t;
+        }
+        for (char * k : owned_keys) {
+            std::free(k);
+        }
+    }
 };
 
 ggml_metal_pipelines_t ggml_metal_pipelines_init(void) {
-    ggml_metal_pipelines_t res = new ggml_metal_pipelines();
-
-    return res;
+    return new ggml_metal_pipelines();
 }
 
 void ggml_metal_pipelines_free(ggml_metal_pipelines_t ppls) {
@@ -42,24 +240,95 @@ void ggml_metal_pipelines_free(ggml_metal_pipelines_t ppls) {
         return;
     }
 
-    for (auto it = ppls->data.begin(); it != ppls->data.end(); ++it) {
-        ggml_metal_pipeline_free(it->second);
+    for (ggml_metal_pipeline_t p : ppls->owned_vals) {
+        ggml_metal_pipeline_free(p);
     }
 
     delete ppls;
 }
 
 void ggml_metal_pipelines_add(ggml_metal_pipelines_t ppls, const char * name, ggml_metal_pipeline_t pipeline) {
-    ppls->data[name] = pipeline;
+    const uint64_t h = ggml_metal_fnv1a(name);
+    ggml_metal_pipelines::table * t = ppls->cur.load(std::memory_order_relaxed);
+
+    // Check if key already exists (overwrite path).
+    size_t idx = (size_t) h & t->mask;
+    for (;;) {
+        const uint64_t sh = t->slots[idx].hash.load(std::memory_order_relaxed);
+        if (sh == 0) {
+            break;
+        }
+        if (sh == h && std::strcmp(t->slots[idx].key, name) == 0) {
+            const ggml_metal_pipeline_t prev = t->slots[idx].val.load(std::memory_order_relaxed);
+            if (prev != pipeline) {
+                t->slots[idx].val.store(pipeline, std::memory_order_release);
+                if (pipeline != nullptr) {
+                    ppls->owned_vals.insert(pipeline);
+                }
+            }
+            return;
+        }
+        idx = (idx + 1) & t->mask;
+    }
+
+    const size_t len = std::strlen(name);
+    char * key_copy = (char *) std::malloc(len + 1);
+    std::memcpy(key_copy, name, len + 1);
+    ppls->owned_keys.push_back(key_copy);
+    if (pipeline != nullptr) {
+        ppls->owned_vals.insert(pipeline);
+    }
+
+    if ((t->count + 1) * 2 > (t->mask + 1)) {
+        const size_t new_cap = (t->mask + 1) * 2;
+        auto * nt = new ggml_metal_pipelines::table(new_cap);
+        for (size_t i = 0; i <= t->mask; ++i) {
+            const uint64_t sh = t->slots[i].hash.load(std::memory_order_relaxed);
+            if (sh != 0) {
+                size_t ni = (size_t) sh & nt->mask;
+                while (nt->slots[ni].hash.load(std::memory_order_relaxed) != 0) {
+                    ni = (ni + 1) & nt->mask;
+                }
+                nt->slots[ni].key = t->slots[i].key;
+                nt->slots[ni].val.store(t->slots[i].val.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                nt->slots[ni].hash.store(sh, std::memory_order_relaxed);
+                nt->count++;
+            }
+        }
+        size_t ni = (size_t) h & nt->mask;
+        while (nt->slots[ni].hash.load(std::memory_order_relaxed) != 0) {
+            ni = (ni + 1) & nt->mask;
+        }
+        nt->slots[ni].key = key_copy;
+        nt->slots[ni].val.store(pipeline, std::memory_order_relaxed);
+        nt->slots[ni].hash.store(h, std::memory_order_relaxed);
+        nt->count++;
+
+        ppls->cur.store(nt, std::memory_order_release);
+        ppls->retired.push_back(t);
+        return;
+    }
+
+    t->slots[idx].key = key_copy;
+    t->slots[idx].val.store(pipeline, std::memory_order_relaxed);
+    t->slots[idx].hash.store(h, std::memory_order_release);
+    t->count++;
 }
 
 ggml_metal_pipeline_t ggml_metal_pipelines_get(ggml_metal_pipelines_t ppls, const char * name) {
-    const auto it = ppls->data.find(name);
-    if (it == ppls->data.end()) {
-        return nullptr;
+    const uint64_t h = ggml_metal_fnv1a(name);
+    const ggml_metal_pipelines::table * t = ppls->cur.load(std::memory_order_acquire);
+    size_t idx = (size_t) h & t->mask;
+    for (;;) {
+        const uint64_t sh = t->slots[idx].hash.load(std::memory_order_acquire);
+        if (sh == 0) {
+            return nullptr;
+        }
+        if (sh == h && std::strcmp(t->slots[idx].key, name) == 0) {
+            return t->slots[idx].val.load(std::memory_order_acquire);
+        }
+        idx = (idx + 1) & t->mask;
     }
-
-    return it->second;
 }
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_base(ggml_metal_library_t lib, ggml_op op) {

@@ -849,8 +849,6 @@ ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
 }
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_metal_library_t lib, const char * name) {
-    [lib->lock lock];
-
     struct ggml_metal_pipeline_with_params res = {
         /*.pipeline =*/ nil,
         /*.nsg      =*/ 0,
@@ -862,6 +860,20 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.sgw      =*/ 0,
         /*.ntg      =*/ 0,
     };
+
+    static int lockfree_pl = 0;
+    static dispatch_once_t lockfree_once;
+    dispatch_once(&lockfree_once, ^{
+        const char * dis = TOSH_ENV("TOSH_METAL_FAST_PIPELINE_DISABLE");
+        lockfree_pl = (ggml_metal_p0b_enabled() && (dis == NULL || dis[0] == '\0' || dis[0] == '0')) ? 1 : 0;
+    });
+
+    if (lockfree_pl) {
+        res.pipeline = ggml_metal_pipelines_get(lib->pipelines, name);
+        return res;
+    }
+
+    [lib->lock lock];
 
     res.pipeline = ggml_metal_pipelines_get(lib->pipelines, name);
 
@@ -4747,6 +4759,7 @@ static void ggml_metal_stage_memcpy_cfg(ggml_metal_device_t dev, int * out_threa
     static size_t cfg_min_bytes = 512 * 1024;
     static dispatch_once_t cfg_once;
     dispatch_once(&cfg_once, ^{
+        cfg_min_bytes = ggml_metal_p0b_enabled() ? 1024 * 1024 : 512 * 1024;
         const char * te = TOSH_ENV("TOSH_STAGE_MEMCPY_THREADS");
         if (te != NULL && te[0] != '\0') {
             int v = atoi(te);

@@ -35,6 +35,7 @@ void ggml_mem_ranges_free(ggml_mem_ranges_t mrs);
 
 // remove all ranges from the set
 void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs);
+void ggml_mem_ranges_set_debug(ggml_mem_ranges_t mrs, int debug);
 
 // add src or dst ranges to track
 bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);

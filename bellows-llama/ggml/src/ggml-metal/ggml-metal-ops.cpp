@@ -25,6 +25,26 @@
 #include <unordered_set>
 #include <string>
 
+#undef snprintf
+#define snprintf ggml_metal_snprintf
+
+namespace {
+struct ggml_metal_op_tls_scratch {
+    bool              in_use     = false;
+    ggml_mem_ranges_t mem_ranges = nullptr;
+    std::vector<int>  idxs;
+
+    ~ggml_metal_op_tls_scratch() {
+        if (mem_ranges) {
+            ggml_mem_ranges_free(mem_ranges);
+            mem_ranges = nullptr;
+        }
+    }
+};
+
+thread_local ggml_metal_op_tls_scratch t_op_scratch;
+} // namespace
+
 // threadgroups needed to fill the GPU
 // TODO: dedup
 static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;
@@ -86,7 +106,6 @@ struct ggml_metal_op {
         this->lib             = ggml_metal_device_get_library(dev);
         this->cmd_buf         = cmd_buf;
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
-        this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
         this->idx_start       = idx_start;
         this->idx_end         = idx_end;
@@ -95,7 +114,26 @@ struct ggml_metal_op {
         this->debug_graph     = debug_graph;
         this->gf              = gf;
 
-        idxs.reserve(gf->n_nodes);
+        if (ggml_metal_p0b_enabled() && !t_op_scratch.in_use) {
+            t_op_scratch.in_use = true;
+            this->uses_tls_scratch = true;
+            if (!t_op_scratch.mem_ranges) {
+                t_op_scratch.mem_ranges = ggml_mem_ranges_init(debug_graph);
+            } else {
+                ggml_mem_ranges_reset(t_op_scratch.mem_ranges);
+                ggml_mem_ranges_set_debug(t_op_scratch.mem_ranges, debug_graph);
+            }
+            this->mem_ranges = t_op_scratch.mem_ranges;
+            t_op_scratch.idxs.clear();
+            this->idxs.swap(t_op_scratch.idxs);
+        } else {
+            this->mem_ranges = ggml_mem_ranges_init(debug_graph);
+        }
+
+        const int span = idx_end - idx_start;
+        if (span > 0 && (int) idxs.capacity() < span) {
+            idxs.reserve(span);
+        }
 
         // filter empty nodes
         // TODO: this can be removed when the allocator starts filtering them earlier
@@ -112,7 +150,12 @@ struct ggml_metal_op {
             ggml_metal_encoder_end_encoding(this->enc);
             ggml_metal_encoder_free(this->enc);
         }
-        ggml_mem_ranges_free(this->mem_ranges);
+        if (this->uses_tls_scratch) {
+            t_op_scratch.idxs.swap(this->idxs);
+            t_op_scratch.in_use = false;
+        } else {
+            ggml_mem_ranges_free(this->mem_ranges);
+        }
     }
 
     int n_nodes() const {
@@ -171,6 +214,11 @@ struct ggml_metal_op {
         assert(use_fusion());
         assert(i0 >= 0 && i0 < n_nodes());
 
+        if (ggml_metal_p0b_enabled() && last_fuse_idx == i0 && last_fuse_mode == mode) {
+            *n_out = last_fuse_n;
+            return last_fuse_res;
+        }
+
         const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
         if (fusion != nullptr) {
             const enum ggml_metal_fusion_id fid = ggml_metal_fusion_get_id(fusion);
@@ -179,19 +227,30 @@ struct ggml_metal_op {
                 if (nd->op == GGML_OP_ADD &&
                     (ggml_metal_fb_residual_armed(dev, nd->src[0]) || ggml_metal_fb_residual_armed(dev, nd->src[1]))) {
                     *n_out = 1;
-                    return nullptr;
+                    fusion = nullptr;
+                    break;
                 }
                 if (nd->op == GGML_OP_DSV4_HC_POST &&
                     fid != GGML_METAL_FUSION_SIG_SCALE_HC_POST &&
                     fid != GGML_METAL_FUSION_HC_POST_NORM_MUL &&
                     ggml_metal_fb_residual_armed(dev, nd->src[0])) {
                     *n_out = 1;
-                    return nullptr;
+                    fusion = nullptr;
+                    break;
                 }
             }
         }
 
+        last_fuse_idx  = i0;
+        last_fuse_mode = mode;
+        last_fuse_res  = fusion;
+        last_fuse_n    = *n_out;
+
         return fusion;
+    }
+
+    void reset_fuse_cache() const {
+        last_fuse_idx = -1;
     }
 
     // whether to attempt fusion; the toggle lives in the shared fusion debugging context owned
@@ -252,11 +311,18 @@ struct ggml_metal_op {
     int                      ssm_plan_idx = -1;
     ggml_metal_ssm_scan_plan ssm_plan     = {};
 
+    mutable int                       last_fuse_idx  = -1;
+    mutable ggml_metal_fusion_mode    last_fuse_mode = GGML_METAL_FUSION_FULL;
+    mutable const ggml_metal_fusion * last_fuse_res  = nullptr;
+    mutable int                       last_fuse_n    = 1;
+
 private:
     ggml_cgraph * gf;
 
     int idx_start;
     int idx_end;
+
+    bool uses_tls_scratch = false;
 
     // non-empty node indices
     std::vector<int> idxs;
@@ -921,6 +987,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
     }
+
+    ctx->reset_fuse_cache();
 
     return n_fuse;
 }

@@ -9,10 +9,111 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
 #include <vector>
+
+namespace {
+enum fusion_env_bit : uint32_t {
+    FENV_SSM_CONV_BIAS_SILU_DISABLE = 1u << 0,
+    FENV_MSA_BLOCK_SCORE_DISABLE    = 1u << 1,
+    FENV_NORM_MUL_SWIGLU_DISABLE    = 1u << 2,
+    FENV_ADD_RMS_MUL_DISABLE        = 1u << 3,
+    FENV_ADD_RMS_MUL_MAX_ROWS       = 1u << 4,
+    FENV_RELU_CLAMP_SQR_DISABLE     = 1u << 5,
+    FENV_HC3_FUSE_DISABLE           = 1u << 6,
+    FENV_KDA_RAW_GATE_DISABLE       = 1u << 7,
+    FENV_KDA_RAW_GATE_MAX_T         = 1u << 8,
+    FENV_SSM_FUSION_DISABLE         = 1u << 9,
+};
+
+struct fusion_env_cache {
+    int      depth      = 0;
+    uint32_t valid_mask = 0;
+    uint32_t bool_vals  = 0;
+    int64_t  add_rms_mul_max_rows = 0;
+    int64_t  kda_raw_max_t        = 16;
+};
+
+thread_local fusion_env_cache t_fenv;
+
+inline bool fenv_get_set(fusion_env_bit bit, const char * name) {
+    if (t_fenv.depth > 0 && ggml_metal_p0b_enabled()) {
+        if ((t_fenv.valid_mask & bit) == 0) {
+            if (std::getenv(name) != nullptr) {
+                t_fenv.bool_vals |= bit;
+            } else {
+                t_fenv.bool_vals &= ~bit;
+            }
+            t_fenv.valid_mask |= bit;
+        }
+        return (t_fenv.bool_vals & bit) != 0;
+    }
+    return std::getenv(name) != nullptr;
+}
+
+inline bool fenv_get_nonzero(fusion_env_bit bit, const char * name) {
+    if (t_fenv.depth > 0 && ggml_metal_p0b_enabled()) {
+        if ((t_fenv.valid_mask & bit) == 0) {
+            const char * s = std::getenv(name);
+            const bool v = s != nullptr && s[0] != '\0' && std::strcmp(s, "0") != 0;
+            if (v) {
+                t_fenv.bool_vals |= bit;
+            } else {
+                t_fenv.bool_vals &= ~bit;
+            }
+            t_fenv.valid_mask |= bit;
+        }
+        return (t_fenv.bool_vals & bit) != 0;
+    }
+    const char * s = std::getenv(name);
+    return s != nullptr && s[0] != '\0' && std::strcmp(s, "0") != 0;
+}
+
+inline int64_t fenv_get_add_rms_mul_max_rows() {
+    if (t_fenv.depth > 0 && ggml_metal_p0b_enabled()) {
+        if ((t_fenv.valid_mask & FENV_ADD_RMS_MUL_MAX_ROWS) == 0) {
+            const char * s = std::getenv("TOSH_ADD_RMS_MUL_MAX_ROWS");
+            t_fenv.add_rms_mul_max_rows = s ? std::atoll(s) : 0;
+            t_fenv.valid_mask |= FENV_ADD_RMS_MUL_MAX_ROWS;
+        }
+        return t_fenv.add_rms_mul_max_rows;
+    }
+    const char * s = std::getenv("TOSH_ADD_RMS_MUL_MAX_ROWS");
+    return s ? std::atoll(s) : 0;
+}
+
+inline int64_t fenv_get_kda_raw_max_t() {
+    if (t_fenv.depth > 0 && ggml_metal_p0b_enabled()) {
+        if ((t_fenv.valid_mask & FENV_KDA_RAW_GATE_MAX_T) == 0) {
+            const char * s = std::getenv("TOSH_KDA_RAW_GATE_MAX_T");
+            t_fenv.kda_raw_max_t = s ? std::max<int64_t>(0, std::strtoll(s, nullptr, 10)) : 16;
+            t_fenv.valid_mask |= FENV_KDA_RAW_GATE_MAX_T;
+        }
+        return t_fenv.kda_raw_max_t;
+    }
+    const char * s = std::getenv("TOSH_KDA_RAW_GATE_MAX_T");
+    return s ? std::max<int64_t>(0, std::strtoll(s, nullptr, 10)) : 16;
+}
+} // namespace
+
+void ggml_metal_fusion_env_begin(void) {
+    if (t_fenv.depth == 0) {
+        t_fenv.valid_mask = 0;
+    }
+    t_fenv.depth++;
+}
+
+void ggml_metal_fusion_env_end(void) {
+    if (t_fenv.depth > 0) {
+        t_fenv.depth--;
+        if (t_fenv.depth == 0) {
+            t_fenv.valid_mask = 0;
+        }
+    }
+}
 
 // derive the non-empty op sequence from the raw `ops_all` sequence
 static std::vector<ggml_op> ggml_metal_fusion_filter_ops(const std::vector<ggml_op> & ops_all) {
@@ -317,7 +418,7 @@ static bool ggml_metal_fusion_check_ssm_conv_bias_silu(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(fusion);
-    const bool disabled = getenv("TOSH_SSM_CONV_BIAS_SILU_DISABLE") != nullptr;
+    const bool disabled = fenv_get_set(FENV_SSM_CONV_BIAS_SILU_DISABLE, "TOSH_SSM_CONV_BIAS_SILU_DISABLE");
     if (disabled) {
         return false;
     }
@@ -1704,8 +1805,7 @@ static bool ggml_metal_fusion_check_convolve_silu_dec(
     const int  st_off  = is_rb ? 4 : 1;
     const bool has_b   = nodes[cat_off + st_off + 2]->op == GGML_OP_ADD;
 
-    const bool bias_disabled = getenv("TOSH_SSM_CONV_BIAS_SILU_DISABLE") != nullptr;
-    if (has_b && bias_disabled) {
+    if (has_b && fenv_get_set(FENV_SSM_CONV_BIAS_SILU_DISABLE, "TOSH_SSM_CONV_BIAS_SILU_DISABLE")) {
         return false;
     }
     if (n_ops != cat_off + st_off + (has_b ? 4 : 3)) {
@@ -3673,8 +3773,7 @@ static bool ggml_metal_fusion_check_msa_block_score(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    const char * dis = getenv("TOSH_MSA_BLOCK_SCORE_DISABLE");
-    if (dis != nullptr && dis[0] != '\0' && strcmp(dis, "0") != 0) {
+    if (fenv_get_nonzero(FENV_MSA_BLOCK_SCORE_DISABLE, "TOSH_MSA_BLOCK_SCORE_DISABLE")) {
         return false;
     }
 
@@ -3817,9 +3916,9 @@ static bool ggml_metal_fusion_check_norm_mul_gated(
         }
         z = ug->src[0];
     } else if (n_ops == 3) {
-        const bool swiglu_disabled = getenv("TOSH_NORM_MUL_SWIGLU_DISABLE") != nullptr;
-        if (swiglu_disabled || ggml_get_glu_op(out) != GGML_GLU_OP_SWIGLU ||
-            ggml_get_op_params_i32(out, 1) != 0 || !out->src[0] || !out->src[1]) {
+        if (ggml_get_glu_op(out) != GGML_GLU_OP_SWIGLU ||
+            ggml_get_op_params_i32(out, 1) != 0 || !out->src[0] || !out->src[1] ||
+            fenv_get_set(FENV_NORM_MUL_SWIGLU_DISABLE, "TOSH_NORM_MUL_SWIGLU_DISABLE")) {
             return false;
         }
         if (out->src[1] != mw || out->src[0] == mw) {
@@ -4673,11 +4772,6 @@ static bool ggml_metal_fusion_check_add_rms_norm_mul(
               ggml_metal_fusion_mode   mode) {
     GGML_UNUSED(fusion);
 
-    const char * dis = getenv("TOSH_ADD_RMS_MUL_DISABLE");
-    if (dis != nullptr && dis[0] != '\0' && dis[0] != '0') {
-        return false;
-    }
-
     const ggml_tensor * add  = nodes[0];
     const ggml_tensor * rms  = nodes[1];
     const ggml_tensor * mul  = nodes[2];
@@ -4717,14 +4811,16 @@ static bool ggml_metal_fusion_check_add_rms_norm_mul(
         return false;
     }
 
+    if (fenv_get_nonzero(FENV_ADD_RMS_MUL_DISABLE, "TOSH_ADD_RMS_MUL_DISABLE")) {
+        return false;
+    }
+
     // Above 8192 elements (2 x float4 per thread at ntg=1024), the fallback re-reads x from
     // global memory, so cap rows at 64 to avoid an extra HBM pass on large prefill.
     int64_t max_rows = ne00 > 8192 ? 64 : 0;
-    if (const char * env_rows = getenv("TOSH_ADD_RMS_MUL_MAX_ROWS")) {
-        const int64_t v = std::atoll(env_rows);
-        if (v > 0) {
-            max_rows = max_rows > 0 ? std::min(max_rows, v) : v;
-        }
+    const int64_t env_v = fenv_get_add_rms_mul_max_rows();
+    if (env_v > 0) {
+        max_rows = max_rows > 0 ? std::min(max_rows, env_v) : env_v;
     }
     if (max_rows > 0 && nrows > max_rows) {
         return false;
@@ -4770,10 +4866,10 @@ static bool ggml_metal_fusion_check_relu_clamp_sqr(
     GGML_UNUSED(node_idxs);
     GGML_UNUSED(idx);
 
-    if (getenv("TOSH_RELU_CLAMP_SQR_DISABLE") != nullptr) {
+    if (ggml_get_unary_op(nodes[1]) != GGML_UNARY_OP_TANH ||
+        ggml_get_unary_op(nodes[3]) != GGML_UNARY_OP_RELU) {
         return false;
     }
-
     for (int j = 0; j < 5; ++j) {
         const ggml_tensor * t = nodes[j];
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->src[1] != nullptr ||
@@ -4784,8 +4880,7 @@ static bool ggml_metal_fusion_check_relu_clamp_sqr(
             return false;
         }
     }
-    if (ggml_get_unary_op(nodes[1]) != GGML_UNARY_OP_TANH ||
-        ggml_get_unary_op(nodes[3]) != GGML_UNARY_OP_RELU) {
+    if (fenv_get_set(FENV_RELU_CLAMP_SQR_DISABLE, "TOSH_RELU_CLAMP_SQR_DISABLE")) {
         return false;
     }
     const ggml_tensor * src0 = nodes[0]->src[0];
@@ -4808,10 +4903,6 @@ static bool ggml_metal_fusion_check_hc3_write(
               int                      idx,
               ggml_metal_fusion_mode   mode) {
     GGML_UNUSED(fusion);
-
-    if (getenv("TOSH_HC3_FUSE_DISABLE") != nullptr) {
-        return false;
-    }
 
     const ggml_tensor * m0  = nodes[0];
     const ggml_tensor * m1  = nodes[1];
@@ -4845,6 +4936,10 @@ static bool ggml_metal_fusion_check_hc3_write(
     } else if (is_u_mm(m0) && is_mix_mm(m1)) {
         m_u = m0; m_mix = m1;
     } else {
+        return false;
+    }
+
+    if (fenv_get_set(FENV_HC3_FUSE_DISABLE, "TOSH_HC3_FUSE_DISABLE")) {
         return false;
     }
 
@@ -4909,10 +5004,6 @@ static bool ggml_metal_fusion_check_hc3_read_norm(
               ggml_metal_fusion_mode   mode) {
     GGML_UNUSED(fusion);
 
-    if (getenv("TOSH_HC3_FUSE_DISABLE") != nullptr) {
-        return false;
-    }
-
     const ggml_tensor * mm  = nodes[0];
     const ggml_tensor * rms = nodes[1];
     const ggml_tensor * mul = nodes[2];
@@ -4927,17 +5018,20 @@ static bool ggml_metal_fusion_check_hc3_read_norm(
 
     const ggml_tensor * weights = mm->src[0];
     const ggml_tensor * streams = mm->src[1];
+    if (weights->ne[0] != 3 || weights->ne[1] != 1 || weights->ne[2] != 1 || weights->ne[3] != 1 ||
+        streams->ne[0] != 3 || streams->ne[1] <= 0 || streams->ne[2] != 1 || streams->ne[3] != 1 ||
+        mm->ne[0] != 1 || mm->ne[1] != streams->ne[1] || mm->ne[2] != 1 || mm->ne[3] != 1) {
+        return false;
+    }
+    if (fenv_get_set(FENV_HC3_FUSE_DISABLE, "TOSH_HC3_FUSE_DISABLE")) {
+        return false;
+    }
     if (weights->type != GGML_TYPE_F32 || streams->type != GGML_TYPE_F32 ||
         mm->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
         return false;
     }
     if (!ggml_is_contiguous(weights) || !ggml_is_contiguous(streams) ||
         !ggml_is_contiguous(mm) || !ggml_is_contiguous(rms) || !ggml_is_contiguous(mul)) {
-        return false;
-    }
-    if (weights->ne[0] != 3 || weights->ne[1] != 1 || weights->ne[2] != 1 || weights->ne[3] != 1 ||
-        streams->ne[0] != 3 || streams->ne[1] <= 0 || streams->ne[2] != 1 || streams->ne[3] != 1 ||
-        mm->ne[0] != 1 || mm->ne[1] != streams->ne[1] || mm->ne[2] != 1 || mm->ne[3] != 1) {
         return false;
     }
     if (rms->ne[0] <= 0 || rms->ne[1] <= 0 || rms->ne[2] != 1 || rms->ne[3] != 1 ||
@@ -5600,11 +5694,8 @@ struct ggml_metal_gdn_plan ggml_metal_gdn_analyze(const struct ggml_cgraph * gf,
     //        mode 1 (lower_bound): gate = scale(sigmoid(scale(mul(reshape(add(alpha, dt)), a), -1)), lb)
     //        mode 0 (softplus):    gate = mul(reshape(softplus(add(alpha, dt))), a)
     int sig_idx = -1, add_idx = -1, sp_idx = -1, mul_idx = -1;
-    const bool kda_raw_disabled = getenv("TOSH_KDA_RAW_GATE_DISABLE") != nullptr;
-    int64_t kda_raw_max_t = 16;
-    if (const char * v = getenv("TOSH_KDA_RAW_GATE_MAX_T")) {
-        kda_raw_max_t = std::max<int64_t>(0, std::strtoll(v, nullptr, 10));
-    }
+    const bool kda_raw_disabled = fenv_get_set(FENV_KDA_RAW_GATE_DISABLE, "TOSH_KDA_RAW_GATE_DISABLE");
+    const int64_t kda_raw_max_t = fenv_get_kda_raw_max_t();
     if (ggml_get_op_params_i32(gdn, 3) == 0 && gdn->src[3]->ne[0] == 1) {
         const int outer_uses = p.has_store_pend ? 2 : 1;
         int mul_uses = 0;
@@ -5958,7 +6049,8 @@ struct ggml_metal_gdn_plan ggml_metal_gdn_analyze(const struct ggml_cgraph * gf,
 struct ggml_metal_ssm_scan_plan ggml_metal_ssm_scan_analyze(const struct ggml_cgraph * gf, int gidx, bool check_mem) {
     ggml_metal_ssm_scan_plan p = {};
     p.last_idx = gidx;
-    if (!gf || gidx < 0 || gidx >= gf->n_nodes || getenv("TOSH_SSM_FUSION_DISABLE") != nullptr) {
+    if (!gf || gidx < 0 || gidx >= gf->n_nodes ||
+        fenv_get_set(FENV_SSM_FUSION_DISABLE, "TOSH_SSM_FUSION_DISABLE")) {
         return p;
     }
 
@@ -6660,6 +6752,81 @@ static bool ggml_metal_fusion_check_memory_ranges(
 
 // ---- queries -------------------------------------------------------------
 
+static bool ggml_metal_fusion_match_one(
+        const ggml_metal_fusion & fusion,
+        const ggml_cgraph * gf,
+        const int * node_idxs,
+        int idx,
+        ggml_metal_fusion_mode mode) {
+    const int n_ops = (int) fusion.ops.size();
+    const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
+
+    for (int j = 0; j < n_ops; j++) {
+        nodes[j] = gf->nodes[node_idxs[idx + j]];
+        if (nodes[j]->op != fusion.ops[j]) {
+            return false;
+        }
+    }
+
+    if (!fusion.unsafe) {
+        for (int j = 1; j < n_ops; j++) {
+            if (nodes[j]->src[0] != nodes[j - 1] && nodes[j]->src[1] != nodes[j - 1]) {
+                return false;
+            }
+            if (!ggml_are_same_shape(nodes[j], nodes[j - 1])) {
+                return false;
+            }
+        }
+
+        int outputs_buf[GGML_METAL_FUSION_MAX];
+        outputs_buf[0] = node_idxs[idx + n_ops - 1];
+        for (size_t i = 0; i < fusion.outs.size(); ++i) {
+            const int out_offset = fusion.outs[i];
+            GGML_ASSERT(out_offset >= 0 && out_offset < n_ops);
+            outputs_buf[i + 1] = node_idxs[idx + out_offset];
+        }
+
+        const int n_outputs = 1 + (int) fusion.outs.size();
+        if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_ops, fusion.ops.data(), outputs_buf, n_outputs)) {
+            return false;
+        }
+    }
+
+    if (fusion.check && !fusion.check(&fusion, nodes, gf, node_idxs, idx, mode)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL &&
+            !ggml_metal_fusion_check_memory_ranges(&fusion, nodes, n_ops)) {
+        return false;
+    }
+
+    return true;
+}
+
+struct ggml_metal_fusion_index_table {
+    std::vector<const ggml_metal_fusion *> by_op[GGML_OP_COUNT];
+
+    ggml_metal_fusion_index_table() {
+        for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+            if (fusion.ops.size() < 2) {
+                continue;
+            }
+            const ggml_op op0 = fusion.ops[0];
+            if ((int) op0 >= 0 && (int) op0 < GGML_OP_COUNT) {
+                by_op[op0].push_back(&fusion);
+            }
+        }
+        // Sort longest-first, preserving declaration order on ties so first match equals full scan.
+        for (int op = 0; op < GGML_OP_COUNT; ++op) {
+            std::stable_sort(by_op[op].begin(), by_op[op].end(),
+                [](const ggml_metal_fusion * a, const ggml_metal_fusion * b) {
+                    return a->ops.size() > b->ops.size();
+                });
+        }
+    }
+};
+
 // find the longest pattern matching the node sequence starting at idx
 // (idx is a position in node_idxs, which maps to graph node indices)
 const ggml_metal_fusion * ggml_metal_fusion_next(
@@ -6669,6 +6836,41 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
         int idx,
         ggml_metal_fusion_mode mode,
         int * n_out) {
+    static const bool use_index = []() {
+        if (!ggml_metal_p0b_enabled()) {
+            return false;
+        }
+        const char * s = std::getenv("TOSH_METAL_FUSION_INDEX_DISABLE");
+        return s == nullptr || s[0] == '\0' || s[0] == '0';
+    }();
+
+    if (use_index) {
+        if (idx < 0 || idx >= n_idxs) {
+            *n_out = 1;
+            return nullptr;
+        }
+        static const ggml_metal_fusion_index_table index;
+        const ggml_op op0 = gf->nodes[node_idxs[idx]]->op;
+        if ((int) op0 >= 0 && (int) op0 < GGML_OP_COUNT) {
+            const auto & bucket = index.by_op[op0];
+            for (const ggml_metal_fusion * fusion : bucket) {
+                const int n_ops = (int) fusion->ops.size();
+                if (idx + n_ops > n_idxs) {
+                    continue;
+                }
+                if (gf->nodes[node_idxs[idx + 1]]->op != fusion->ops[1]) {
+                    continue;
+                }
+                if (ggml_metal_fusion_match_one(*fusion, gf, node_idxs, idx, mode)) {
+                    *n_out = n_ops;
+                    return fusion;
+                }
+            }
+        }
+        *n_out = 1;
+        return nullptr;
+    }
+
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
 
@@ -6683,69 +6885,10 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
             continue;
         }
 
-        const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
-
-        // the op sequence must match exactly
-        bool ok = true;
-        for (int j = 0; j < n_ops; j++) {
-            nodes[j] = gf->nodes[node_idxs[idx + j]];
-            if (nodes[j]->op != fusion.ops[j]) {
-                ok = false;
-                break;
-            }
+        if (ggml_metal_fusion_match_one(fusion, gf, node_idxs, idx, mode)) {
+            best = n_ops;
+            res = &fusion;
         }
-        if (!ok) {
-            continue;
-        }
-
-        if (!fusion.unsafe) {
-            // common element-wise chain constraints: each node reads the previous one,
-            // and all nodes have the same shape
-            for (int j = 1; j < n_ops && ok; j++) {
-                if (nodes[j]->src[0] != nodes[j - 1] && nodes[j]->src[1] != nodes[j - 1]) {
-                    ok = false;
-                    break;
-                }
-                if (!ggml_are_same_shape(nodes[j], nodes[j - 1])) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (!ok) {
-                continue;
-            }
-
-            // primary output is the last node; additional outputs come from fusion.outs
-            int outputs_buf[GGML_METAL_FUSION_MAX];
-            outputs_buf[0] = node_idxs[idx + n_ops - 1];
-            for (size_t i = 0; i < fusion.outs.size(); ++i) {
-                const int out_offset = fusion.outs[i];
-                GGML_ASSERT(out_offset >= 0 && out_offset < n_ops);
-                outputs_buf[i + 1] = node_idxs[idx + out_offset];
-            }
-
-            const int n_outputs = 1 + (int) fusion.outs.size();
-
-            // structural subgraph checks (op sequence, elidable uses, view containment)
-            if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_ops, fusion.ops.data(), outputs_buf, n_outputs)) {
-                continue;
-            }
-        }
-
-        // pattern-specific checks (the sole validator for unsafe patterns)
-        if (fusion.check && !fusion.check(&fusion, nodes, gf, node_idxs, idx, mode)) {
-            continue;
-        }
-
-        // the compute phase has allocated tensors and can detect aliasing between
-        // external sources and fused outputs; the optimizer phase cannot do this yet
-        if (mode == GGML_METAL_FUSION_FULL &&
-                !ggml_metal_fusion_check_memory_ranges(&fusion, nodes, n_ops)) {
-            continue;
-        }
-
-        best = n_ops;
-        res = &fusion;
     }
 
     *n_out = best;
