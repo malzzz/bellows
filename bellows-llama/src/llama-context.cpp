@@ -51,8 +51,10 @@ static void llama_verify_hadamard_graph(
     // the MoE cache gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
-        if (const ggml_tensor * cached = moe_cache ? moe_cache->get_experts(w) : nullptr) {
-            forward.emplace(cached, t);
+        if (moe_cache != nullptr) {
+            for (const ggml_tensor * cached : moe_cache->get_experts_all(w)) {
+                forward.emplace(cached, t);
+            }
         }
     }
 
@@ -4114,18 +4116,6 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
-    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
-        // only the looped layers of Inkling read one expert weight in several MUL_MAT_ID nodes, so no other
-        // model pays for this walk. the scheduler copies the device weights of the graph's inputs: find those
-        // read by several MUL_MAT_ID nodes
-        std::unordered_set<const ggml_tensor *> seen;
-        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-            const ggml_tensor * node = ggml_graph_node(gf, i);
-            if (node->op == GGML_OP_MUL_MAT_ID && !seen.insert(node->src[0]).second) {
-                copy_experts.shared.insert(node->src[0]);
-            }
-        }
-    }
 
     if (moe_trace) {
         moe_trace->seen_ids.clear();
@@ -4153,6 +4143,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
         return true;
+    }
+
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
+        return false;
     }
 
     auto & st = lctx->copy_experts;
@@ -4186,10 +4181,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
             }
-        }
-
-        if (st.shared.count(dst)) {
-            st.used.assign(n_expert, true);
         }
 
         st.ids = ids;

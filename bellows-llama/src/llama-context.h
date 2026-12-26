@@ -469,15 +469,10 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
 
-        // device copies of expert weights read by more than one MUL_MAT_ID of the graph (e.g. the looped layers of
-        // Inkling): the scheduler uploads a weight once per graph, so all of its experts are needed
-        std::unordered_set<const ggml_tensor *> shared;
-
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
-            shared.clear();
         }
     };
 
