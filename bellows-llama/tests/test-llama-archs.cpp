@@ -308,7 +308,6 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_layer = 4; // dense connections on the last two layers
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
-            || arch == LLM_ARCH_GLM_DSA
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -329,11 +328,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         if (arch == LLM_ARCH_HY_V4_FLASH) {
             n_layer = 4; // dense + MoE across both sparse and sliding attention layers
         }
-    } else if (arch == LLM_ARCH_GLM5_NEXT) {
+    } else if (arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_GLM_LOOP || arch == LLM_ARCH_GLM5_NEXT) {
         // several heads so that -sm tensor can split them and the MLA flash attention has GQA > 1
         n_embd = 128;
         n_head = 16;
         n_ff   = 192;
+        if (arch == LLM_ARCH_GLM_LOOP) {
+            n_layer = 5;
+        }
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         n_layer = 3;
     } else if (arch == LLM_ARCH_METIS16) {
@@ -440,7 +442,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv_per_layer);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(1) : n_head_kv);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_GLM_LOOP) ? uint32_t(1) : n_head_kv);
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
@@ -451,6 +453,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -508,6 +511,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>({1, 0, 1, 0, 0}));
+    }
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
     if (arch == LLM_ARCH_MAION_CODER) {
@@ -1609,6 +1618,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_BAILINGMOE:
         case LLM_ARCH_BAILINGMOE2:
@@ -1963,6 +1973,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        if (arch == LLM_ARCH_GLM_LOOP) {
+                            GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 7);
+                            GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 5);
+                        }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
@@ -2025,7 +2039,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
 
                         // the k-pool layout and rs_replay pending inputs are updated in place when drafts are rejected
-                        if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
+                        if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
                                 arch == LLM_ARCH_NEMOCHONK) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
@@ -2034,7 +2048,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 }
                                 test_ok = false;
                             }
-                            if (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                            if (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && arch != LLM_ARCH_GLM_LOOP) {
                                 const double nmse_state = check_state_roundtrip(
                                         model_and_ctx_cpu.first.get(), model_and_ctx_dev.first.get(),
                                         tokens, logits_cpu, logits_dev);

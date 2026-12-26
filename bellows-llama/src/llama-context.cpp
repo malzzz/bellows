@@ -768,7 +768,7 @@ llama_context::llama_context(
         // costs nothing on unified memory, so upstream only asks for it when there are several
         // devices to overlap.
         bool pipeline_parallel =
-            model.n_gpu_layers() > model.hparams.n_layer_all &&
+            model.n_gpu_layers() > llama_model_n_layer_offload(&model) &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
@@ -4250,7 +4250,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
-        const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
+        const bool full_offload = model.n_gpu_layers() > llama_model_n_layer_offload(&model);
 
         if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
@@ -5808,6 +5808,7 @@ llama_context * llama_init_from_model(
             model->arch == LLM_ARCH_DEEPSEEK4 ||
             model->arch == LLM_ARCH_DEEPSEEK41 ||
             model->arch == LLM_ARCH_GLM_DSA ||
+            model->arch == LLM_ARCH_GLM_LOOP ||
             model->arch == LLM_ARCH_GLM5_NEXT ||
             model->arch == LLM_ARCH_DOTS3NOTE ||
             model->arch == LLM_ARCH_MISTRAL_LARGE4 ||

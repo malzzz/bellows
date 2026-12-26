@@ -1617,8 +1617,22 @@ struct llama_model_deepseek2ocr : public llama_model_base {
 
 struct llama_model_glm_dsa : public llama_model_base {
     llama_model_glm_dsa(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    uint32_t loop_start = 0;
+    uint32_t loop_end   = 0;
+    uint32_t n_phys     = 0;
+    ggml_tensor * loop_gate[2]   = {};
+    ggml_tensor * loop_gate_b[2] = {};
+
+    int n_layer_physical() const override { return n_phys ? (int) n_phys : (int) hparams.n_layer_all; }
+    int layer_physical(int il) const override {
+        return (n_phys && il >= (int) n_phys) ? (int) (loop_start + (uint32_t) il - n_phys) : il;
+    }
+
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return true; }
 
     struct graph : public llm_graph_context {

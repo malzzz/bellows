@@ -227,6 +227,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_deepseek41(params);
         case LLM_ARCH_XING4_0:
             return new llama_model_xing4_0(params);
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_GLM_DSA:
             return new llama_model_glm_dsa(params);
         case LLM_ARCH_MISTRAL4:
@@ -450,6 +451,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
+    const bool is_glm_dsa   = ud->model->arch == LLM_ARCH_GLM_DSA || ud->model->arch == LLM_ARCH_GLM_LOOP;
     const bool is_hy_v4_flash = ud->model->arch == LLM_ARCH_HY_V4_FLASH;
     const bool is_inkling2 = ud->model->arch == LLM_ARCH_INKLING2;
     const bool is_minimax_m3 = ud->model->arch == LLM_ARCH_MINIMAX_M3;
@@ -631,16 +633,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
             }
         }
-        if (is_glm5_next) {
-            // split the KDA and MLA heads, the MLA latent cache and the indexer stay mirrored
+        if (is_glm5_next || is_glm_dsa) {
+            // MLA is MQA after absorption: split the Q/K/V-b heads, keep the latent cache and the indexer mirrored
             if (std::regex_match(tensor_name, pattern_kv_cache)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
-            if (std::regex_match(tensor_name, pattern_attn_q_b_weight) || std::regex_match(tensor_name, pattern_kda_gate_b) ||
-                    std::regex_match(tensor_name, pattern_ssm_beta)) {
+            if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
             }
-            if (std::regex_match(tensor_name, pattern_attn_kv_b_weight) || std::regex_match(tensor_name, pattern_kda_conv1d)) {
+            if (std::regex_match(tensor_name, pattern_attn_kv_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2, "attn_output.weight");
+            }
+        }
+        if (is_glm5_next) {
+            // KDA heads split with the MLA output; recurrent state is per-head
+            if (std::regex_match(tensor_name, pattern_kda_gate_b) || std::regex_match(tensor_name, pattern_ssm_beta)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_kda_conv1d)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2, "attn_output.weight");
             }
             if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a) ||
@@ -733,7 +743,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
             }
         }
-        if (is_dsv4 || is_glm5_next || is_hy_v4_flash || is_minimax_m3 || is_nemochonk || is_nemotron_h) {
+        if (is_dsv4 || is_glm5_next || is_glm_dsa || is_hy_v4_flash || is_minimax_m3 || is_nemochonk || is_nemotron_h) {
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
@@ -1081,7 +1091,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_s_cache)) {
                 return {granularity_qkv * head_dim};
             }
-        } else if (is_glm5_next || is_hy_v4_flash) {
+        } else if (is_glm5_next || is_glm_dsa || is_hy_v4_flash) {
             // MLA, each device holds whole heads
             // an even number of heads per device, the HIP tile FA kernel for D=512 needs an even GQA ratio
             const int64_t granularity_head = std::lcm(std::lcm(hparams.n_embd_head_v_mla(), blck_size) / hparams.n_embd_head_v_mla(), int64_t(2));
@@ -2945,7 +2955,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (llama_supports_gpu_offload()) {
-        const int n_gpu = std::min(n_gpu_layers, n_layer_all);
+        const int n_gpu = std::min(n_gpu_layers, n_phys);
 
         int n_repeating = n_gpu;
         if (n_repeating > 0) {
@@ -2954,8 +2964,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
 
-        const int max_backend_supported_layers = n_layer_all + 1;
-        const int max_offloadable_layers       = n_layer_all + 1;
+        const int max_backend_supported_layers = n_phys + 1;
+        const int max_offloadable_layers       = n_phys + 1;
 
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
@@ -3443,7 +3453,7 @@ const float * llama_model::tensor_split() const {
 
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
-    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : llama_model_n_layer_offload(this) + 1;
 }
 
 llama_split_mode llama_model::split_mode() const {
@@ -3643,7 +3653,7 @@ void llama_model::print_info() const {
         }
 
         if (arch == LLM_ARCH_DEEPSEEK2 || arch == LLM_ARCH_DEEPSEEK2OCR ||
-                arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA ||
+                arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_GLM_LOOP ||
                 arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MISTRAL4 ||
                 arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
                 arch == LLM_ARCH_HY_V4_FLASH) {
@@ -3955,6 +3965,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_idx,
                         nullptr);
             } break;
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_DEEPSEEK32:
             {
@@ -3989,23 +4000,41 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     if (hparams.n_layer_nextn > 0) {
                         filter_mla = [&](uint32_t il) { return il < hparams.n_layer(); };
                     }
-                    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && (arch != LLM_ARCH_GLM_DSA || hparams.is_indexer_full(il)); };
+                    llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && (arch == LLM_ARCH_DEEPSEEK32 || hparams.is_indexer_full(il)); };
 
-                    res = new llama_kv_cache_dsa(
-                            *this,
-                            params.no_alloc,
-                            params.type_k,
-                            params.type_v,
-                            !cparams.flash_attn,
-                            cparams.offload_kqv,
-                            cparams.kv_unified,
-                            cparams.n_ctx_seq,
-                            cparams.n_seq_max,
-                            hparams.n_swa,
-                            hparams.swa_type,
-                            filter_mla,
-                            filter_lid,
-                            nullptr);
+                    if (arch == LLM_ARCH_GLM_LOOP) {
+                        res = new llama_kv_cache_dsa_iswa(
+                                *this,
+                                params.no_alloc,
+                                params.type_k,
+                                params.type_v,
+                                !cparams.flash_attn,
+                                cparams.offload_kqv,
+                                params.swa_full,
+                                cparams.kv_unified,
+                                cparams.n_ctx_seq,
+                                cparams.n_seq_max,
+                                cparams.n_ubatch,
+                                filter_mla,
+                                filter_lid,
+                                nullptr);
+                    } else {
+                        res = new llama_kv_cache_dsa(
+                                *this,
+                                params.no_alloc,
+                                params.type_k,
+                                params.type_v,
+                                !cparams.flash_attn,
+                                cparams.offload_kqv,
+                                cparams.kv_unified,
+                                cparams.n_ctx_seq,
+                                cparams.n_seq_max,
+                                hparams.n_swa,
+                                hparams.swa_type,
+                                filter_mla,
+                                filter_lid,
+                                nullptr);
+                    }
                 }
             } break;
         case LLM_ARCH_MISTRAL_LARGE4:
@@ -4599,6 +4628,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
 }
 
+uint32_t llama_model_n_layer_offload(const llama_model * model) {
+    return (uint32_t) model->n_layer_physical();
+}
+
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
@@ -4771,6 +4804,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LLAMA_EMBED:
         case LLM_ARCH_MAINCODER:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_NANBEIGE:
         case LLM_ARCH_POCKETTTS:
