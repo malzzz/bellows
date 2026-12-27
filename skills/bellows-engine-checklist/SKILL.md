@@ -13,7 +13,7 @@ Before editing engine source code, verify the frozen judge record:
 1. Run `tools/handoff/handoff_check.py index --ledger <ledger.csv> --solutions <candidates_dir>` to verify every candidate file SHA-256 matches a `status=pass` row in the append-only `ledger.csv`.
 2. Audit the candidate contract offline:
    - **Alignment & bounds:** Non-multiple-of-tile tails (`M`, `N`, `K`, `n_kv`, `n_batch`), non-contiguous / padded strides (`nb[1..3]`, `lda/ldb/ldc`), 4B/16B buffer offset alignment, empty/zero-size dimensions, multi-stream / broadcast dimensions.
-   - **Precision contract:** Strict FP32 (`rel_l2 <= 1e-5` vs FP64 + central FD `< 1e-4`) for `bellows-train`; exact `test-backend-ops` tolerance (e.g., `NMSE <= 1e-6` + exact `-inf` mask preservation) for `bellows-llama`.
+   - **Precision & selection contract:** Strict FP32 (`rel_l2 <= 1e-5` vs FP64 + central FD `< 1e-4`) for `bellows-train`; exact `test-backend-ops` tolerance (e.g., `NMSE <= 1e-6` + exact `-inf` mask preservation) for `bellows-llama`. For `LIGHTNING_INDEXER` promotion, require Judge v2 (`tools/ralph/judges/lightning_indexer_v2/`) and `handoff_check.py --require-v2` with zero non-tied top-2048 selection substitutions on deterministic strict fixtures and zero mask/parity violations; keep top-2048 attention selection checks strictly separate from vocabulary top-K KL.
    - **Wave64 & PSO safety:** `threadExecutionWidth == 64`, `th_max` verified with no silent VGPR spill cliff, LDS within 64 KiB/CU budget, zero `zmm` instructions in x86 CPU kernels.
 3. Write `INTAKE.json` and validate:
    ```sh
@@ -58,7 +58,7 @@ Wire the kernel into the engine behind a clean reversible toggle and verify all 
        --base-url http://127.0.0.1:8080 --ref runs/kl/ref.json \
        --out runs/kl/cand_score.json --max-mean-kl 0.005 --max-p99-kl 0.05 --max-tv 0.05
      ```
-   - Inspect `mean_kl`, `p99_kl`, `max_kl`, `mean_tv`, `max_tv`, `top1_match_rate`, `mass_covered`, and first divergence position. Lossless kernel optimizations on the same precision should show `mean_kl < 1e-4..1e-3` and near-100% top-1 agreement (investigate any outlier token before accepting).
+   - Inspect `mean_kl`, `p99_kl`, `max_kl`, `mean_tv`, `max_tv`, `top1_match_rate`, `mass_covered`, and first divergence position. Note that truncated top-K KL/TV lower bounds cannot certify full-distribution equality (label `truncated_lower_bound_only: true` in `COMPARE` v2 and pair with operator-specific checks such as top-2048 attention selection and held-out perplexity). Lossless kernel optimizations on the same precision should show `mean_kl < 1e-4..1e-3` and near-100% top-1 agreement (investigate any outlier token before accepting).
    - Complement with greedy `--temp 0` (`llama-completion -no-cnv < /dev/null`) and 3-chunk PPL sanity when altering accumulation precision.
 2. **Paired Alternating A/B Benchmarks (Same Binary, Cooled, Guarded):**
    - Run `>= 2` alternating pairs (`OFF -> ON -> OFF -> ON`) through `tools/bellows-gpu-run --cool-to ... --power-log ...`.

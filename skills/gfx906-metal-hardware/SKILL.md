@@ -21,8 +21,8 @@ Use this skill before designing, modifying, or reviewing any Metal shader, C++/O
 - **Two independent 2-die XGMI hives (`XGMI_HiveSize = 2`), NOT a 4-die ring under macOS:**
   - Intra-Duo Infinity Fabric (`MTL0<->MTL1`, `MTL2<->MTL3`): **`32.1-32.5 GB/s`** measured Metal AllReduce busbw (symmetric across both hives, zero PCIe crossing).
   - Cross-Duo PCIe Gen3 x16: **`5.48 GB/s`** alg/bus (`~11 GB/s` bidirectional). Always respect the `2 x 2` hierarchical topology `(0,1) <-> (2,3)`.
-- **Device Index Trap (NEVER assume integer GPU indices match across stacks):**
-  - `bellows-llama` (Metal): single-die runs pin to headless GPU 3 via `GGML_METAL_DEVICE_INDEX=3`; 4-die TP4 uses `GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1` (`-ctxcp 0` for clean Qwen timing); TP2 bridged pairs use `GGML_METAL_DEVICE_LIST=2,3` or `0,1`.
+- **Device Index Trap (NEVER assume integer GPU indices match across stacks or unpinned defaults):**
+  - `bellows-llama` (Metal): under `MTLCopyAllDevices()` (`GGML_METAL_DEVICES=4`, `GGML_METAL_DEVICE_INDEX`, `GGML_METAL_DEVICE_LIST`, `tools/bellows-gpu-run map`), live MacPro7,1 indices are `MTL0=0x0000000100000c47` (headless), `MTL1=0x0000000100000c3e` (DISPLAY), `MTL2=0x0000000100000c46` (headless), `MTL3=0x0000000100000c41` (headless); without any `GGML_METAL_DEVICE_*` env var, `MTLCreateSystemDefaultDevice()` binds logical `MTL0` to the display die (`0x0000000100000c3e`). Pin single-die runs to headless GPU 3 via `GGML_METAL_DEVICE_INDEX=3` (`0x0000000100000c41`); 4-die TP4 uses `GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`; TP2 bridged pairs use `GGML_METAL_DEVICE_LIST=2,3` or `0,1`. Confirm exact slots with `TOSH_LAB_REGISTRY=1`.
   - `bellows-train` (`wgpu` / `cubecl-metal`): `DiscreteGpu(0)` maps to headless die `0x0000000100000c47`, while the display WindowServer die is `0x0000000100000c3e`.
   - Always corroborate the active die via `IORegistryEntryID` (`bellows-hw` or `tools/bellows-gpu-run map`). Never enumerate Metal (`MTLCopyAllDevices()`) while GPU workers are active.
 - **Host CPU & DRAM (`Xeon W-3245`, 16 cores, 176 GiB RAM):**

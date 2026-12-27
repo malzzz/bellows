@@ -25,7 +25,7 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds local user
 ## Hardware and Testing Rules (MacPro7,1 / 4x Vega II Duo)
 
 - Run GPU tests and benchmarks strictly sequentially (never run two GPU processes concurrently).
-- Pin single-die tests and benchmarks to headless GPU 3 via `GGML_METAL_DEVICE_INDEX=3` (avoid stressing display-attached GPU 0).
+- Pin single-die tests and benchmarks to headless GPU 3 (`0x0000000100000c41`) via `tools/bellows-gpu-run` or `GGML_METAL_DEVICE_INDEX=3` (avoid stressing display-attached die `0x0000000100000c3e`, which is `MTL1` under `MTLCopyAllDevices()` / `GGML_METAL_DEVICES=4` and is selected as default `MTL0` when unpinned). Corroborate device mapping with `TOSH_LAB_REGISTRY=1` and `tools/bellows-gpu-run map`.
 - When running `test-backend-ops`, always pass narrow explicit `-o` and `-p` filters.
 - For 4-die tensor-parallel runs, use `GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1` (add `-ctxcp 0` for clean Qwen4 timing runs).
 - Always pass `-no-cnv < /dev/null` when invoking `llama-completion` non-interactively so it does not block in `console::readline()`.

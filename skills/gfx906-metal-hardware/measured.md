@@ -19,10 +19,10 @@ All figures below were measured directly on this host (`MacPro7,1`, Intel Xeon W
 
 | Role | `IORegistryEntryID` | PCI ID | XGMI Hive ID | Stack Selector |
 | --- | --- | --- | --- | --- |
-| Headless compute (Duo A) | `0x0000000100000c47` | `0x100000716` | `4647982285908506405` | `bellows-train`: `DiscreteGpu(0)` |
-| Display WindowServer (Duo A) | `0x0000000100000c3e` | `0x10000071a` | `4647982285908506405` | Avoid for single-die benchmarks |
-| Headless compute (Duo B) | `0x0000000100000c46` | `0x10000066a` | `9354473006829883129` | TP2 bridged pair `2,3` |
-| Headless compute (Duo B) | `0x0000000100000c41` | `0x100000666` | `9354473006829883129` | `bellows-llama`: `GGML_METAL_DEVICE_INDEX=3` |
+| Headless compute (Duo A) | `0x0000000100000c47` | `0x100000716` | `4647982285908506405` | `bellows-llama` (`MTLCopyAllDevices`): `MTL0`; `bellows-train`: `DiscreteGpu(0)` |
+| Display WindowServer (Duo A) | `0x0000000100000c3e` | `0x10000071a` | `4647982285908506405` | `bellows-llama` (`MTLCopyAllDevices`): `MTL1` (or logical `MTL0` when unpinned via `MTLCreateSystemDefaultDevice`); avoid for single-die benchmarks |
+| Headless compute (Duo B) | `0x0000000100000c46` | `0x10000066a` | `9354473006829883129` | `bellows-llama`: `MTL2` (TP2 bridged pair `2,3`) |
+| Headless compute (Duo B) | `0x0000000100000c41` | `0x100000666` | `9354473006829883129` | `bellows-llama`: `MTL3` (`GGML_METAL_DEVICE_INDEX=3`) |
 
 Always re-verify with `tools/bellows-gpu-run map` after reboot or display changes.
 
@@ -35,7 +35,7 @@ Always re-verify with `tools/bellows-gpu-run map` after reboot or display change
 | P0-B + P2 (Host encode + 0-zmm VNNI) | Hybrid CPU+GPU & TP4 | `Qwen4` TP4 `pp +24.5%`, `GLM-5.4` Arm 2 `tg +7.4%` (`4.92 t/s`), Arm 1 wall `+11.2%` | `0 zmm` emitted; 4-ch DDR4 `47.7 GB/s` limits `tok=1` CPU MoE |
 | P1-1 (`ADD+RMS_NORM+MUL`, `n_peers=0`) | Pre-norm 1-die & layer split | `Qwen3-VL-2B tg64 +4.84%`, `Qwen3.8-27B +1.36%`, `-10 MiB` compute VRAM | Register-buffered `<= 2 x float4` (`D <= 8192`), `th_max=1024` |
 | P1-2 (`pl_v4` `add_inplace_into`) | 64 MiB F32 AllReduce | `9.57x` TP2 bridged (`19.56 GB/s`), `4.00x-4.82x` TP4 Hier | Requires `n % 4 == 0` and 16B offset alignment |
-| `NemoChonk-Nano-95B` open target | `LIGHTNING_INDEXER` + `TOP_K` @ 64K | `~363 ms` = `43%` of `pp512@64K` (`NH=4, DK=128, top_k=2048, F16 K`) | Current `kernel_lightning_indexer_amd_mm` runs FP32 `fma` on `half2` LDS (`32 KiB` LDS -> 2 TGs/CU) |
+| `NemoChonk-Nano-95B` open target (KDA-2 measured) | Sparse `FLASH_ATTN_EXT` @ 64K (8 MQA+indexer layers) | `pp512@64K` TP4 (`vis_kv=65,536`): `782.8 ms` total; `+360 ms` depth delta (`d=64K - d=0`) = `FLASH_ATTN_EXT` `297.3 ms` (`83.6%`), `LIGHTNING_INDEXER` `46.2 ms` (`13.0%`), `TOP_K` `10.6 ms` (`3.0%`), `TOP_K_MASK` `1.65 ms` (`0.5%`) | `TOSH_FA_AMD_SPARSE_MAX_NQ=15` forces dense `pf_amd_dk256_kf16_vf16_w64_lg16` (`BQ=32, BK=64`) over `78.5-86.3%` active tiles at `pp512` (vs `9.4 ms` compacted `K=2048` lower bound) |
 
 ## 4. Training Anchors (`bellows-train`, Single Die `0x0000000100000c47`)
 

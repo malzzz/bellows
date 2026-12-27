@@ -32,9 +32,9 @@ For C++/ObjC++/Metal/CMake inference work inside `bellows-llama/`, also read [be
 ## Hardware and Testing Rules (MacPro7,1 / 4x Vega II Duo)
 
 - Run ALL GPU workloads (inference AND training) strictly sequentially. Never run two GPU processes concurrently.
-- Be aware that backend integer GPU indices differ across stacks:
-  - In `bellows-llama` (Metal), display GPU is `MTL0`; pin single-die runs to headless GPU 3 via `GGML_METAL_DEVICE_INDEX=3`.
-  - In `bellows-train` (`wgpu`), `DiscreteGpu(0)` maps to headless die `0x0000000100000c47` while the display die is `0x0000000100000c3e`. Always corroborate the active die via `IORegistryEntryID` (`bellows-hw`).
+- Be aware that backend integer GPU indices differ across stacks and modes:
+  - In `bellows-llama` (Metal), `MTLCopyAllDevices()` (used by `GGML_METAL_DEVICES=4`, `GGML_METAL_DEVICE_INDEX`, `GGML_METAL_DEVICE_LIST`, and `tools/bellows-gpu-run map`) enumerates `MTL0=0x0000000100000c47` (headless), `MTL1=0x0000000100000c3e` (DISPLAY), `MTL2=0x0000000100000c46` (headless), `MTL3=0x0000000100000c41` (headless). When no `GGML_METAL_DEVICE_*` env var is set, `MTLCreateSystemDefaultDevice()` binds logical `MTL0` to the display die (`0x0000000100000c3e`). Always pin single-die runs via `tools/bellows-gpu-run` or `GGML_METAL_DEVICE_INDEX=3` (`0x0000000100000c41`), and corroborate with `TOSH_LAB_REGISTRY=1`.
+  - In `bellows-train` (`wgpu`), `DiscreteGpu(0)` maps to headless die `0x0000000100000c47` while the display die is `0x0000000100000c3e`. Always corroborate the active die via `IORegistryEntryID` (`bellows-hw` or `tools/bellows-gpu-run map`).
 - Sustained chassis power above `1228 W` DC on MacPro7,1 can latch a chassis SMC 1000 MHz clock clamp requiring a cold power cycle. Monitor multi-die runs carefully.
 - Never run broad scans over `/Volumes/*` (external mounts can hang).
 
