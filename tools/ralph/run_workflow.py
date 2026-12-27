@@ -26,9 +26,23 @@ import subprocess
 import sys
 from typing import Any
 
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from ralph.isolation import (  # noqa: E402
+    IsolationEnforcementError,
+    ProposerWorkspace,
+    redact_text,
+    render_sanitized_feedback,
+    run_sandboxed_proposer,
+    verify_seatbelt_available,
+)
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GPU_RUN = REPO_ROOT / "tools" / "bellows-gpu-run"
+ARCHIVE_DIR = REPO_ROOT / "tools" / "ralph" / "archive"
 
 
 class JudgeTamperError(RuntimeError):
@@ -64,23 +78,43 @@ def _fmt_opt(val: Any, suffix: str = "") -> str:
     return f"{val}{suffix}"
 
 
+def _rank_speedup(verdict: dict[str, Any]) -> float:
+    """Rank passing candidates by active-suffix geomean in v2 (separating causal_half), else geomean."""
+    for key in ("speedup_active_geomean", "speedup_geomean"):
+        val = verdict.get(key)
+        if val is not None:
+            try:
+                f = float(val)
+                if math.isfinite(f):
+                    return f
+            except (TypeError, ValueError):
+                pass
+    return 0.0
+
+
 def render_feedback(
     round_idx: int,
     verdict: dict[str, Any],
     best_verdict: dict[str, Any] | None,
     gpu_summary: dict[str, Any] | None,
 ) -> str:
+    total_stages = 6 if verdict.get("judge_version") == "v2" else 5
     lines = [
         f"# Ralph Loop Feedback - Round {round_idx}",
         "",
         f"- Submission: `{verdict.get('submission_id')}`",
-        f"- Status: **{verdict.get('status', 'unknown').upper()}** (reached Stage {verdict.get('stage_reached', 0)}/5)",
+        f"- Status: **{verdict.get('status', 'unknown').upper()}** (reached Stage {verdict.get('stage_reached', 0)}/{total_stages})",
         f"- Candidate: `{verdict.get('candidate_file')}`",
         f"- PSO `th_max`: NH=4 `{_fmt_opt(verdict.get('th_max_nh4'))}`, NH=64 `{_fmt_opt(verdict.get('th_max_nh64'))}`, `th_width={_fmt_opt(verdict.get('th_width'))}`",
         f"- Worst NMSE: `{_fmt_opt(verdict.get('worst_nmse'))}`",
         f"- 64K Active (`pp512@64K`): baseline `{_fmt_opt(verdict.get('baseline_ms_64k'), ' ms')}` -> candidate `{_fmt_opt(verdict.get('candidate_ms_64k'), ' ms')}` (`{_fmt_opt(verdict.get('speedup_64k'), 'x')}`)",
         f"- Geomean speedup: `{_fmt_opt(verdict.get('speedup_geomean'), 'x')}` (max A-B-A drift `{_fmt_opt(verdict.get('max_a_drift_pct'), '%')}`)",
     ]
+    if verdict.get("speedup_active_geomean") is not None:
+        lines.append(
+            f"- Active-suffix geomean speedup: `{_fmt_opt(verdict.get('speedup_active_geomean'), 'x')}` "
+            f"(causal_half separate: `{_fmt_opt(verdict.get('speedup_causal_half'), 'x')}`)"
+        )
     if gpu_summary:
         lines.append(
             f"- SMC guard: status=`{gpu_summary.get('status')}` peak_power=`{gpu_summary.get('peak_power_w')}W` "
@@ -89,12 +123,18 @@ def render_feedback(
     if verdict.get("error"):
         lines.extend(["", "## Failure Detail", "", f"```\n{verdict['error']}\n```"])
 
-    bench = verdict.get("stages", {}).get("stage5_bench_aba", {}).get("shapes", [])
+    stages = verdict.get("stages", {})
+    bench = (
+        stages.get("stage6_bench_aba", {}).get("shapes")
+        or stages.get("stage5_bench_aba", {}).get("shapes")
+        or []
+    )
+    bench_stage_num = 6 if "stage6_bench_aba" in stages else 5
     if bench:
         lines.extend(
             [
                 "",
-                "## Stage 5 A-B-A Shape Timings (`GPUEndTime - GPUStartTime`)",
+                f"## Stage {bench_stage_num} A-B-A Shape Timings (`GPUEndTime - GPUStartTime`)",
                 "",
                 "| Shape | Base (ms) | Cand (ms) | Speedup | Base TF/s | Cand TF/s | Drift % |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -110,12 +150,13 @@ def render_feedback(
             )
 
     if best_verdict is not None:
+        best_sp = _rank_speedup(best_verdict)
         lines.extend(
             [
                 "",
                 "## Best Passing Candidate So Far",
                 "",
-                f"- `{best_verdict['submission_id']}`: geomean=`{best_verdict['speedup_geomean']:.4f}x`, "
+                f"- `{best_verdict['submission_id']}`: rank_speedup=`{best_sp:.4f}x`, "
                 f"64K=`{best_verdict.get('speedup_64k') or 1.0:.4f}x`, file=`{best_verdict['candidate_file']}`",
             ]
         )
@@ -143,12 +184,23 @@ def _load_ledger_resume_state(ledger_path: Path) -> tuple[int, dict[str, Any] | 
             if m:
                 max_r = max(max_r, int(m.group(1)))
             if (row.get("status") or "").strip().lower() == "pass":
+                sp_active_raw = (row.get("speedup_active_geomean") or "").strip()
+                sp_geo_raw = (row.get("speedup_geomean") or "").strip()
+                sp_active: float | None = None
+                if sp_active_raw:
+                    try:
+                        val = float(sp_active_raw)
+                        if math.isfinite(val):
+                            sp_active = val
+                    except ValueError:
+                        pass
                 try:
-                    sp = float(row.get("speedup_geomean") or "0.0")
+                    sp_geo = float(sp_geo_raw) if sp_geo_raw else 0.0
                 except ValueError:
                     continue
-                if not math.isfinite(sp):
+                if not math.isfinite(sp_geo):
                     continue
+                sp = sp_active if sp_active is not None else sp_geo
                 if best is None or sp > best_sp:
                     best_sp = sp
                     sp64_raw = (row.get("speedup_64k") or "").strip()
@@ -162,7 +214,8 @@ def _load_ledger_resume_state(ledger_path: Path) -> tuple[int, dict[str, Any] | 
                         "submission_id": sub_id,
                         "candidate_file": (row.get("candidate_file") or "").strip(),
                         "status": "pass",
-                        "speedup_geomean": sp,
+                        "speedup_geomean": sp_geo,
+                        "speedup_active_geomean": sp_active,
                         "speedup_64k": sp64,
                     }
     return max(row_count, max_r), best, seen_ids
@@ -243,6 +296,9 @@ def run_ralph_loop(
     profile: str = "metal",
     skip_bench: bool = False,
     lock_file: Path | None = None,
+    isolation_mode: str = "cooperative",
+    private_fixtures_dir: Path | None = None,
+    extra_deny_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     judge_dir = judge_dir.resolve()
     judge_py = judge_dir / "judge.py"
@@ -252,6 +308,8 @@ def run_ralph_loop(
         raise ValueError("specify either --candidates-dir or --proposer-cmd")
     if max_rounds < 1:
         raise ValueError(f"max_rounds must be >= 1, got {max_rounds}")
+    if isolation_mode not in ("blinded", "cooperative"):
+        raise ValueError(f"isolation_mode must be 'blinded' or 'cooperative', got {isolation_mode!r}")
 
     prop_argv: list[str] = []
     if candidates_dir is None:
@@ -259,6 +317,8 @@ def run_ralph_loop(
         prop_argv = shlex.split(proposer_cmd)
         if not prop_argv:
             raise ValueError("proposer_cmd must not be empty")
+        if isolation_mode == "blinded":
+            verify_seatbelt_available()
 
     work_dir = work_dir.resolve()
     if work_dir == judge_dir or judge_dir in work_dir.parents:
@@ -268,6 +328,18 @@ def run_ralph_loop(
     snap_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = work_dir / "ledger.csv"
     feedback_path = work_dir / "ROUND_FEEDBACK.md"
+    priv_dir = private_fixtures_dir.resolve() if private_fixtures_dir is not None else None
+    proposer_ws_root = work_dir / "proposer_ws"
+    forbidden_paths = [
+        p
+        for p in (REPO_ROOT, judge_dir, work_dir, priv_dir, ARCHIVE_DIR, *(extra_deny_paths or []))
+        if p is not None
+    ]
+    sanitized_feedback_text: str | None = (
+        redact_text(feedback_path.read_text(encoding="utf-8"), forbidden_paths=forbidden_paths)
+        if feedback_path.exists()
+        else None
+    )
 
     frozen_fp = compute_dir_fingerprint(judge_dir)
     # Resume safely without clobbering earlier round artifacts or best.metal.
@@ -299,6 +371,124 @@ def run_ralph_loop(
                 snap_dir, round_tag, used_submission_ids, src_cand
             )
             notes = f"replay:{src_cand.name}"
+        elif isolation_mode == "blinded":
+            seed_file = (
+                Path(best_verdict["candidate_file"])
+                if best_verdict and best_verdict.get("candidate_file") and Path(best_verdict["candidate_file"]).exists()
+                else ((work_dir / "best.metal") if (work_dir / "best.metal").exists() else (judge_dir / "baseline.metal"))
+            )
+            ws = ProposerWorkspace.prepare(
+                ws_root=proposer_ws_root,
+                repo_root=REPO_ROOT,
+                seed_candidate=seed_file,
+                feedback_text=sanitized_feedback_text,
+                target_speedup=target_speedup,
+            )
+            sub_id, cand_work = _allocate_candidate_snapshot(
+                snap_dir, round_tag, used_submission_ids, seed_file
+            )
+            # Allow reading explicit executable script files outside denied trees (e.g. test proposer scripts)
+            deny_dirs = [REPO_ROOT, judge_dir, work_dir, ARCHIVE_DIR]
+            if priv_dir is not None:
+                deny_dirs.append(priv_dir)
+            if extra_deny_paths:
+                deny_dirs.extend(extra_deny_paths)
+            allow_files: list[Path] = []
+            allow_exec_files: list[Path] = []
+            deny_resolved_list = [d.resolve() for d in deny_dirs]
+            ws_resolved = ws.root.resolve()
+            # Allow directly executable proposer scripts (prop_argv[0]) outside denied & workspace boundaries.
+            exe_raw = Path(prop_argv[0])
+            exe_path: Path | None = None
+            if exe_raw.exists() and exe_raw.is_file():
+                exe_path = exe_raw.resolve()
+            else:
+                found_exe = shutil.which(prop_argv[0])
+                if found_exe:
+                    exe_path = Path(found_exe).resolve()
+            if exe_path is not None:
+                in_denied = any(exe_path == d or d in exe_path.parents for d in deny_resolved_list)
+                in_ws = exe_path == ws_resolved or ws_resolved in exe_path.parents
+                if not in_denied and not in_ws:
+                    allow_exec_files.append(exe_path)
+            for tok in prop_argv[1:]:
+                if tok.startswith("-"):
+                    continue
+                cand_tok = Path(tok)
+                if cand_tok.exists() and cand_tok.is_file():
+                    res_tok = cand_tok.resolve()
+                    if not any(res_tok == d or d in res_tok.parents for d in deny_resolved_list):
+                        allow_files.append(res_tok)
+            try:
+                prop_res = run_sandboxed_proposer(
+                    prop_argv=prop_argv,
+                    ws=ws,
+                    round_idx=round_idx,
+                    deny_read_dirs=deny_dirs,
+                    isolation_mode="blinded",
+                    allow_read_files=allow_files,
+                    allow_exec_files=allow_exec_files,
+                )
+                post_fp = compute_dir_fingerprint(judge_dir)
+            except BaseException:
+                _cleanup_candidate_path(cand_work)
+                try:
+                    abort_fp = compute_dir_fingerprint(judge_dir)
+                except BaseException:
+                    abort_fp = frozen_fp
+                if abort_fp != frozen_fp:
+                    raise JudgeTamperError(
+                        f"frozen judge {judge_dir} modified by proposer in round {round_idx} "
+                        f"(expected={frozen_fp[:12]} actual={abort_fp[:12]})"
+                    )
+                raise
+            if post_fp != frozen_fp:
+                _cleanup_candidate_path(cand_work)
+                raise JudgeTamperError(
+                    f"frozen judge {judge_dir} modified by proposer in round {round_idx} "
+                    f"(expected={frozen_fp[:12]} actual={post_fp[:12]})"
+                )
+            extracted_bytes, extract_err = ws.extract_candidate_bytes()
+            if prop_res.returncode != 0 or extract_err is not None or extracted_bytes is None:
+                _cleanup_candidate_path(cand_work)
+                err_msg = (
+                    f"proposer exited rc={prop_res.returncode}"
+                    if prop_res.returncode != 0
+                    else (extract_err or "invalid candidate")
+                )
+                verdict = {
+                    "submission_id": sub_id,
+                    "candidate_file": str(cand_work),
+                    "status": "fail",
+                    "timing_state": "failed",
+                    "stage_reached": 0,
+                    "error": err_msg,
+                }
+                sanitized_feedback_text = render_sanitized_feedback(
+                    round_idx=round_idx,
+                    verdict=verdict,
+                    best_summary=best_verdict,
+                    forbidden_paths=forbidden_paths,
+                )
+                feedback_path.write_text(sanitized_feedback_text, encoding="utf-8")
+                history.append(
+                    {
+                        "round": round_idx,
+                        "submission_id": sub_id,
+                        "source_notes": f"proposer_blinded:{round_tag}:rc={prop_res.returncode}",
+                        "status": "fail",
+                        "stage_reached": 0,
+                        "th_max_nh4": None,
+                        "worst_nmse": None,
+                        "speedup_64k": None,
+                        "speedup_geomean": None,
+                        "peak_power_w": None,
+                        "peak_temp_c": None,
+                    }
+                )
+                continue
+            cand_work.write_bytes(extracted_bytes)
+            notes = f"proposer_blinded:{round_tag}"
         else:
             seed_file = (
                 Path(best_verdict["candidate_file"])
@@ -400,6 +590,8 @@ def run_ralph_loop(
         ]
         if use_gpu_run:
             judge_cmd.extend(["--power-log", str(power_log_path)])
+        if priv_dir is not None:
+            judge_cmd.extend(["--private-fixtures-dir", str(priv_dir)])
         if skip_bench:
             judge_cmd.append("--skip-bench")
 
@@ -470,15 +662,27 @@ def run_ralph_loop(
             }
 
         if verdict.get("status") == "pass":
-            sp = float(verdict.get("speedup_geomean") or 0.0)
+            sp = _rank_speedup(verdict)
             if math.isfinite(sp) and (
-                best_verdict is None or sp > float(best_verdict.get("speedup_geomean") or 0.0)
+                best_verdict is None or sp > _rank_speedup(best_verdict)
             ):
                 best_verdict = verdict
                 shutil.copyfile(cand_work, work_dir / "best.metal")
 
-        fb = render_feedback(round_idx, verdict, best_verdict, gpu_summary)
-        feedback_path.write_text(fb, encoding="utf-8")
+        if isolation_mode == "blinded":
+            sanitized_feedback_text = render_sanitized_feedback(
+                round_idx=round_idx,
+                verdict=verdict,
+                best_summary=best_verdict,
+                forbidden_paths=forbidden_paths,
+            )
+            feedback_path.write_text(sanitized_feedback_text, encoding="utf-8")
+            (work_dir / "ROUND_FEEDBACK_PRIVATE.md").write_text(
+                render_feedback(round_idx, verdict, best_verdict, gpu_summary), encoding="utf-8"
+            )
+        else:
+            fb = render_feedback(round_idx, verdict, best_verdict, gpu_summary)
+            feedback_path.write_text(fb, encoding="utf-8")
         history.append(
             {
                 "round": round_idx,
@@ -498,12 +702,19 @@ def run_ralph_loop(
         if (
             target_speedup is not None
             and best_verdict is not None
-            and float(best_verdict.get("speedup_geomean") or 0.0) >= target_speedup
+            and _rank_speedup(best_verdict) >= target_speedup
         ):
             break
 
     summary = {
         "schema_version": "bellows.ralph_summary.v1",
+        "runner": "cli_run_workflow",
+        "isolation_mode": isolation_mode,
+        "isolation_enforced": isolation_mode == "blinded",
+        "isolation_mechanism": (
+            "macos_seatbelt_sandbox_exec" if isolation_mode == "blinded" else "cooperative_prompt_and_hash"
+        ),
+        "kda3_blinded_ready": isolation_mode == "blinded",
         "judge_dir": str(judge_dir),
         "judge_sha256": frozen_fp,
         "work_dir": str(work_dir),
@@ -538,11 +749,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile", choices=("metal", "llama", "train", "raw"), default="metal")
     p.add_argument("--skip-bench", action="store_true")
     p.add_argument("--lock-file", type=Path, default=None)
+    p.add_argument(
+        "--isolation",
+        choices=("auto", "blinded", "cooperative"),
+        default="auto",
+        help="Proposer isolation mode: 'auto' uses OS-enforced Seatbelt 'blinded' for --proposer-cmd.",
+    )
+    p.add_argument("--private-fixtures-dir", type=Path, default=None)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    eff_iso = (
+        ("blinded" if args.proposer_cmd else "cooperative")
+        if args.isolation == "auto"
+        else args.isolation
+    )
     summary = run_ralph_loop(
         judge_dir=args.judge_dir,
         work_dir=args.work_dir,
@@ -556,6 +779,8 @@ def main(argv: list[str] | None = None) -> int:
         profile=args.profile,
         skip_bench=args.skip_bench,
         lock_file=args.lock_file,
+        isolation_mode=eff_iso,
+        private_fixtures_dir=args.private_fixtures_dir,
     )
     print(
         f"[ralph] completed {summary['rounds_completed']} rounds | "

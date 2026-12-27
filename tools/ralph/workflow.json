@@ -74,7 +74,23 @@
       "skip_bench": {
         "type": "boolean",
         "default": false,
-        "description": "Skip Stage 5 A-B-A benchmark (correctness-only dry run)."
+        "description": "Skip Stage 5/6 A-B-A benchmark (correctness-only dry run)."
+      },
+      "isolation_mode": {
+        "type": "string",
+        "enum": ["blinded", "cooperative"],
+        "default": "blinded",
+        "description": "Proposer isolation mode. 'blinded' fails closed because Antigravity agent() lacks an OS-enforced read/IOKit sandbox; pass 'cooperative' explicitly for non-blinded development."
+      },
+      "candidate_only_exchange": {
+        "type": "boolean",
+        "default": true,
+        "description": "Stage only public skills, inline contract, sanitized feedback, and candidate.metal in a candidate-only exchange directory."
+      },
+      "private_fixtures_dir": {
+        "type": ["string", "null"],
+        "default": null,
+        "description": "Optional external directory of private judge fixtures kept outside proposer workspaces."
       }
     },
     "additionalProperties": false

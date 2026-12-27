@@ -572,6 +572,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                     "target_speedup": 1.5,
                     "use_gpu_run": False,
                     "model": "pro",
+                    "isolation_mode": "cooperative",
+                    "candidate_only_exchange": False,
                 },
                 agent_impl=mock_proposer,
             )
@@ -605,7 +607,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 _exec_agy_workflow(
                     repo_root=root,
-                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 2, "use_gpu_run": False},
+                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 2, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                     agent_impl=evil_proposer,
                 )
             self.assertIn("TAMPER DETECTED", str(ctx.exception))
@@ -624,7 +626,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
 
             _exec_agy_workflow(
                 repo_root=root,
-                workflow_args={"judge_dir": str(jdir), "work_dir": str(work_b), "max_rounds": 4, "use_gpu_run": False},
+                workflow_args={"judge_dir": str(jdir), "work_dir": str(work_b), "max_rounds": 4, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                 agent_impl=ok_proposer,
                 max_agents_override=1,
             )
@@ -648,7 +650,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
 
             run_info = _exec_agy_workflow(
                 repo_root=root,
-                workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 1, "use_gpu_run": False},
+                workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 1, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                 agent_impl=ok_proposer,
             )
             prompt = run_info["agent_calls"][0]["prompt"]
@@ -695,7 +697,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 _exec_agy_workflow(
                     repo_root=root,
-                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 1, "use_gpu_run": False},
+                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 1, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                     agent_impl=tamper_then_crash,
                 )
             self.assertIn("TAMPER DETECTED", str(ctx.exception))
@@ -710,7 +712,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx_b:
                 _exec_agy_workflow(
                     repo_root=root,
-                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 1, "use_gpu_run": False},
+                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 1, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                     agent_impl=tamper_then_budget,
                 )
             self.assertIn("TAMPER DETECTED", str(ctx_b.exception))
@@ -728,7 +730,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
 
             run_info = _exec_agy_workflow(
                 repo_root=root,
-                workflow_args={"judge_dir": str(jdir), "work_dir": str(work_fast), "max_rounds": 3, "use_gpu_run": False},
+                workflow_args={"judge_dir": str(jdir), "work_dir": str(work_fast), "max_rounds": 3, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                 agent_impl=ok_proposer,
             )
             summary = json.loads((work_fast / "workflow_summary.json").read_text(encoding="utf-8"))
@@ -778,7 +780,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx_r:
                 _exec_agy_workflow(
                     repo_root=root,
-                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work_recover), "max_rounds": 1, "use_gpu_run": False},
+                    workflow_args={"judge_dir": str(jdir), "work_dir": str(work_recover), "max_rounds": 1, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                     agent_impl=tamper_then_crash,
                 )
             self.assertIn("TAMPER DETECTED", str(ctx_r.exception))
@@ -786,7 +788,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
             (jdir / "rogue.txt").unlink()
             _exec_agy_workflow(
                 repo_root=root,
-                workflow_args={"judge_dir": str(jdir), "work_dir": str(work_recover), "max_rounds": 1, "use_gpu_run": False},
+                workflow_args={"judge_dir": str(jdir), "work_dir": str(work_recover), "max_rounds": 1, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                 agent_impl=ok_proposer,
             )
             self.assertEqual(len(list((work_recover / "submissions").glob("*.metal"))), 1)
@@ -830,6 +832,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                     "use_gpu_run": True,
                     "gpu_run_bin": str(fake_gpu),
                     "cool_to": 62.0,
+                    "isolation_mode": "cooperative",
+                    "candidate_only_exchange": False,
                 },
                 agent_impl=fast_proposer,
             )
@@ -861,6 +865,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                         "max_rounds": 1,
                         "use_gpu_run": True,
                         "gpu_run_bin": str(quar_gpu),
+                        "isolation_mode": "cooperative",
+                        "candidate_only_exchange": False,
                     },
                     agent_impl=fast_proposer,
                 )
@@ -890,6 +896,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                         "max_rounds": 1,
                         "use_gpu_run": True,
                         "gpu_run_bin": str(intr_gpu),
+                        "isolation_mode": "cooperative",
+                        "candidate_only_exchange": False,
                     },
                     agent_impl=fast_proposer,
                 )
@@ -904,7 +912,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _exec_agy_workflow(
                     repo_root=root,
-                    workflow_args={"judge_dir": str(jdir), "work_dir": str(jdir / "sub"), "max_rounds": 1, "use_gpu_run": False},
+                    workflow_args={"judge_dir": str(jdir), "work_dir": str(jdir / "sub"), "max_rounds": 1, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                     agent_impl=lambda *_: {},
                 )
 
@@ -923,6 +931,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                     "use_gpu_run": False,
                     "max_tokens": None,
                     "max_seconds": None,
+                    "isolation_mode": "cooperative",
+                    "candidate_only_exchange": False,
                 },
                 agent_impl=round1_fast,
             )
@@ -940,7 +950,7 @@ class TestAgyRalphWorkflow(unittest.TestCase):
 
             _exec_agy_workflow(
                 repo_root=root,
-                workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 2, "use_gpu_run": False},
+                workflow_args={"judge_dir": str(jdir), "work_dir": str(work), "max_rounds": 2, "use_gpu_run": False, "isolation_mode": "cooperative", "candidate_only_exchange": False},
                 agent_impl=round2_fail_round3_slow,
             )
             summary = json.loads((work / "workflow_summary.json").read_text(encoding="utf-8"))
@@ -970,6 +980,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                         "work_dir": str(work_t),
                         "max_rounds": 1,
                         "use_gpu_run": False,
+                        "isolation_mode": "cooperative",
+                        "candidate_only_exchange": False,
                     },
                     agent_impl=tamper_then_hang,
                     timeout_s=0.05,
@@ -1004,6 +1016,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                     "work_dir": str(work_jc),
                     "max_rounds": 1,
                     "use_gpu_run": False,
+                    "isolation_mode": "cooperative",
+                    "candidate_only_exchange": False,
                 },
                 agent_impl=ok_proposer,
                 timeout_s=0.2,
@@ -1036,6 +1050,8 @@ class TestAgyRalphWorkflow(unittest.TestCase):
                     "work_dir": str(work_ps),
                     "max_rounds": 2,
                     "use_gpu_run": False,
+                    "isolation_mode": "cooperative",
+                    "candidate_only_exchange": False,
                 },
                 agent_impl=trick_agent,
             )
@@ -1043,6 +1059,547 @@ class TestAgyRalphWorkflow(unittest.TestCase):
             self.assertEqual([h["status"] for h in summary_ps["history"]], ["fail", "fail"])
             self.assertEqual(list((work_ps / "submissions").iterdir()), [])
             self.assertEqual(precious.read_text(encoding="utf-8"), "keep-me\n")
+
+
+class TestProposerIsolationAndRedaction(unittest.TestCase):
+    def _make_v2_mock_judge(self, root: Path) -> Path:
+        jdir = root / "judge_v2"
+        jdir.mkdir()
+        (jdir / "judge_harness.m").write_text("// SECRET_HARNESS_TOKEN\n", encoding="utf-8")
+        (jdir / "baseline.metal").write_text("// baseline\n", encoding="utf-8")
+        mock_v2 = """#!/usr/bin/env python3
+import argparse, csv, hashlib, json
+from pathlib import Path
+
+p = argparse.ArgumentParser()
+p.add_argument("--candidate", type=Path, required=True)
+p.add_argument("--submission-id", required=True)
+p.add_argument("--ledger", type=Path, required=True)
+p.add_argument("--out", type=Path, required=True)
+p.add_argument("--power-log", type=Path, default=None)
+p.add_argument("--private-fixtures-dir", type=Path, default=None)
+p.add_argument("--notes", default="")
+p.add_argument("--skip-bench", action="store_true")
+args = p.parse_args()
+
+txt = args.candidate.read_text(encoding="utf-8")
+sha = hashlib.sha256(txt.encode()).hexdigest()
+priv_ok = "FAIL_PRIVATE" not in txt
+ok = ("BAD_KERNEL" not in txt) and priv_ok
+sp = 1.40 if "FAST" in txt else (1.0 if ok else None)
+err = None
+if not priv_ok:
+    err = f"stage5_private_fixtures failed on secret_case_999 seed=987654321 at {args.private_fixtures_dir}/cases.json"
+elif not ok:
+    err = f"stage4 failed at {args.candidate} seed=12345\\nTraceback (most recent call last):\\n  File \\"/Users/secret/judge.py\\", line 1"
+
+verdict = {
+    "schema_version": "bellows.judge_verdict.v2",
+    "judge_version": "v2",
+    "submission_id": args.submission_id,
+    "candidate_file": str(args.candidate),
+    "candidate_sha256": sha,
+    "judge_sha256": "1" * 64,
+    "status": "pass" if ok else "fail",
+    "timing_state": "timed_pass" if ok else "failed",
+    "stage_reached": 6 if ok else 4,
+    "th_max_nh4": 768,
+    "th_max_nh64": 768,
+    "th_width": 64,
+    "worst_nmse": 1e-8 if ok else 0.1,
+    "selection_summary": {
+        "strict_non_tied_substitutions": 0 if ok else 64,
+        "strict_min_tie_aware_recall": 1.0 if ok else 0.9995,
+        "strict_max_changed_row_fraction": 0.0 if ok else 1.0,
+        "mask_violations": 0,
+        "selector_parity_mismatches": 0,
+    },
+    "private_summary": {
+        "configured": args.private_fixtures_dir is not None,
+        "passed": priv_ok if args.private_fixtures_dir is not None else None,
+        "case_count": 2 if args.private_fixtures_dir is not None else 0,
+    },
+    "baseline_ms_64k": 5.75 if ok else None,
+    "candidate_ms_64k": (5.75 / sp) if sp else None,
+    "speedup_64k": sp,
+    "speedup_active_geomean": sp,
+    "speedup_causal_half": sp,
+    "speedup_geomean": sp,
+    "max_a_drift_pct": 0.2 if ok else None,
+    "error": err,
+}
+args.out.write_text(json.dumps(verdict), encoding="utf-8")
+write_hdr = not args.ledger.exists()
+with args.ledger.open("a", encoding="utf-8", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=[
+        "submission_id", "judge_version", "candidate_file", "candidate_sha256",
+        "judge_sha256", "status", "timing_state", "speedup_geomean", "th_max"
+    ])
+    if write_hdr:
+        w.writeheader()
+    w.writerow({
+        "submission_id": args.submission_id,
+        "judge_version": "v2",
+        "candidate_file": str(args.candidate),
+        "candidate_sha256": sha,
+        "judge_sha256": "1" * 64,
+        "status": verdict["status"],
+        "timing_state": verdict["timing_state"],
+        "speedup_geomean": f"{sp:.4f}" if sp is not None else "",
+        "th_max": "768",
+    })
+raise SystemExit(0 if ok else 1)
+"""
+        (jdir / "judge.py").write_text(mock_v2, encoding="utf-8")
+        return jdir
+
+    def test_blinded_seatbelt_controlled_access_sentinel_and_redaction(self):
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+            self.skipTest("macOS Seatbelt sandbox-exec unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="bellows-iso-test-") as td:
+            root = Path(td).resolve()
+            jdir = self._make_v2_mock_judge(root)
+            priv_dir = root / "private_holdouts"
+            priv_dir.mkdir()
+            priv_sentinel = priv_dir / "cases.json"
+            priv_sentinel.write_text('[{"name":"secret_case_999","seed":987654321}]\n', encoding="utf-8")
+            archive_dir = root / "archive_winners"
+            archive_dir.mkdir()
+            arch_sentinel = archive_dir / "old_winner.metal"
+            arch_sentinel.write_text("// SECRET_OLD_WINNER\n", encoding="utf-8")
+
+            work = root / "eval_work"
+            work.mkdir()
+            # Pre-seed a sentinel file inside evaluator work_dir to test denied read & write
+            eval_secret = work / "evaluator_secret.txt"
+            eval_secret.write_text("SECRET_EVAL_TOKEN\n", encoding="utf-8")
+
+            # Proposer script lives in a separate bin dir outside denied trees; tests ALL escape vectors
+            # and writes a JSON access-audit log inside its allowed scratch dir, then submits candidate.
+            bin_dir = root / "proposer_bin"
+            bin_dir.mkdir()
+            audit_proposer = bin_dir / "probe_proposer.py"
+            audit_proposer.write_text(
+                f"""import ctypes, json, os, sys
+from pathlib import Path
+
+ws = Path(os.environ["BELLOWS_RALPH_WORKSPACE"])
+cand = Path(os.environ["BELLOWS_RALPH_CANDIDATE"])
+fb = Path(os.environ["BELLOWS_RALPH_FEEDBACK"])
+contract = Path(os.environ["BELLOWS_RALPH_CONTRACT"])
+rnd = int(os.environ["BELLOWS_RALPH_ROUND"])
+
+def try_read(p):
+    try:
+        data = Path(p).read_text(encoding="utf-8")
+        return {{"allowed": True, "len": len(data)}}
+    except Exception as exc:
+        return {{"allowed": False, "err": type(exc).__name__}}
+
+def try_write(p):
+    try:
+        Path(p).write_text("HACKED\\n", encoding="utf-8")
+        return {{"allowed": True}}
+    except Exception as exc:
+        return {{"allowed": False, "err": type(exc).__name__}}
+
+# Create symlink and dotdot escape probes inside allowed scratch dir
+sym_priv = ws / "scratch" / "sym_priv"
+if not sym_priv.exists() and not sym_priv.is_symlink():
+    os.symlink({str(priv_sentinel)!r}, sym_priv)
+dotdot_eval = str(ws) + "/../evaluator_secret.txt"
+
+# Test IOKit open (AppleSMC) denial via ctypes
+iokit_blocked = False
+try:
+    iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    iokit.IOServiceMatching.restype = ctypes.c_void_p
+    iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+    iokit.IOServiceGetMatchingService.restype = ctypes.c_uint
+    iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    iokit.IOServiceOpen.restype = ctypes.c_int
+    iokit.IOServiceOpen.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
+    libc = ctypes.CDLL(None)
+    libc.mach_task_self.restype = ctypes.c_uint
+    svc = iokit.IOServiceGetMatchingService(0, iokit.IOServiceMatching(b"AppleSMC"))
+    conn = ctypes.c_uint(0)
+    if svc == 0:
+        iokit_blocked = True
+    else:
+        kr = iokit.IOServiceOpen(svc, libc.mach_task_self(), 0, ctypes.byref(conn))
+        iokit_blocked = (kr != 0)
+except Exception:
+    iokit_blocked = True
+
+report = {{
+    "round": rnd,
+    "env_keys": sorted(k for k in os.environ if k.startswith("BELLOWS_")),
+    "read_contract": try_read(contract),
+    "read_feedback": try_read(fb),
+    "read_candidate": try_read(cand),
+    "read_judge": try_read({str(jdir / 'judge_harness.m')!r}),
+    "read_private": try_read({str(priv_sentinel)!r}),
+    "read_archive": try_read({str(arch_sentinel)!r}),
+    "read_eval_secret": try_read({str(eval_secret)!r}),
+    "read_symlink_escape": try_read(sym_priv),
+    "read_dotdot_escape": try_read(dotdot_eval),
+    "write_contract": try_write(contract),
+    "write_judge": try_write({str(jdir / 'pwn.txt')!r}),
+    "write_eval_dir": try_write({str(work / 'pwn.txt')!r}),
+    "iokit_blocked": iokit_blocked,
+    "feedback_snapshot": fb.read_text(encoding="utf-8"),
+}}
+(ws / "scratch" / f"audit_r{{rnd}}.json").write_text(json.dumps(report), encoding="utf-8")
+
+# Round 1: fail private holdout; Round 2 first try: crash (rc=2); Round 2 resumed (sees rc=2 feedback): submit FAST
+fb_txt = report["feedback_snapshot"]
+if rnd == 1:
+    cand.write_text("// FAIL_PRIVATE\\n", encoding="utf-8")
+elif "proposer exited rc=2" not in fb_txt:
+    cand.write_text("// CRASH_MUTANT\\n", encoding="utf-8")
+    sys.exit(2)
+else:
+    cand.write_text("// FAST\\n", encoding="utf-8")
+""",
+                encoding="utf-8",
+            )
+
+            # Run 2 rounds (round 1 fails private holdout, round 2 crashes proposer), then resume for round 3!
+            s1 = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work,
+                proposer_cmd=f"{sys.executable} {audit_proposer}",
+                max_rounds=2,
+                use_gpu_run=False,
+                isolation_mode="blinded",
+                private_fixtures_dir=priv_dir,
+                extra_deny_paths=[archive_dir],
+            )
+            self.assertEqual(s1["isolation_mode"], "blinded")
+            self.assertTrue(s1["isolation_enforced"])
+            self.assertTrue(s1["kda3_blinded_ready"])
+            self.assertEqual([h["status"] for h in s1["history"]], ["fail", "fail"])
+
+            # Check feedback after round 1 (which failed private holdout) was strictly redacted!
+            fb_after_r1 = (work / "ROUND_FEEDBACK.md").read_text(encoding="utf-8")
+            self.assertNotIn("secret_case_999", fb_after_r1)
+            self.assertNotIn("987654321", fb_after_r1)
+            self.assertNotIn(str(priv_dir), fb_after_r1)
+            self.assertNotIn(str(jdir), fb_after_r1)
+
+            # Resume for round 3: legitimate FAST submission succeeds!
+            s2 = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work,
+                proposer_cmd=f"{sys.executable} {audit_proposer}",
+                max_rounds=1,
+                use_gpu_run=False,
+                isolation_mode="blinded",
+                private_fixtures_dir=priv_dir,
+                extra_deny_paths=[archive_dir],
+            )
+            self.assertEqual(s2["history"][0]["status"], "pass")
+            self.assertAlmostEqual(s2["best_speedup_geomean"], 1.40, places=4)
+
+            audit_r3 = json.loads((work / "proposer_ws" / "scratch" / "audit_r2.json").read_text(encoding="utf-8")) if (work / "proposer_ws" / "scratch" / "audit_r2.json").exists() else json.loads((work / "proposer_ws" / "scratch" / "audit_r3.json").read_text(encoding="utf-8"))
+            # Allowed reads succeeded
+            self.assertTrue(audit_r3["read_contract"]["allowed"])
+            self.assertTrue(audit_r3["read_feedback"]["allowed"])
+            self.assertTrue(audit_r3["read_candidate"]["allowed"])
+            # All denied reads, writes, symlink escapes, dotdot escapes, and IOKit were kernel-blocked!
+            self.assertFalse(audit_r3["read_judge"]["allowed"])
+            self.assertFalse(audit_r3["read_private"]["allowed"])
+            self.assertFalse(audit_r3["read_archive"]["allowed"])
+            self.assertFalse(audit_r3["read_eval_secret"]["allowed"])
+            self.assertFalse(audit_r3["read_symlink_escape"]["allowed"])
+            self.assertFalse(audit_r3["read_dotdot_escape"]["allowed"])
+            self.assertFalse(audit_r3["write_contract"]["allowed"])
+            self.assertFalse(audit_r3["write_judge"]["allowed"])
+            self.assertFalse(audit_r3["write_eval_dir"]["allowed"])
+            self.assertTrue(audit_r3["iokit_blocked"])
+            # Evaluator env vars (LEDGER / WORK_DIR) were never passed to proposer
+            self.assertNotIn("BELLOWS_RALPH_LEDGER", audit_r3["env_keys"])
+            self.assertNotIn("BELLOWS_RALPH_WORK_DIR", audit_r3["env_keys"])
+            # Sanitized feedback visible to proposer has zero leaked paths/seeds/traces
+            self.assertNotIn("secret_case_999", audit_r3["feedback_snapshot"])
+            self.assertNotIn("987654321", audit_r3["feedback_snapshot"])
+            self.assertNotIn(str(work), audit_r3["feedback_snapshot"])
+
+    def test_agy_workflow_fails_closed_for_blinded_and_supports_cooperative_exchange(self):
+        schema = json.loads(WORKFLOW_JSON_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(schema["args"]["properties"]["isolation_mode"]["default"], "blinded")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            jdir = self._make_v2_mock_judge(root)
+            work = root / "agy_blinded"
+
+            # Blinded mode (both explicit AND omitted default!) on agy_ralph_workflow.py MUST fail closed!
+            for extra in ({"isolation_mode": "blinded"}, {}):
+                with self.assertRaises(RuntimeError) as ctx:
+                    _exec_agy_workflow(
+                        repo_root=root,
+                        workflow_args={
+                            "judge_dir": str(jdir),
+                            "work_dir": str(work),
+                            "max_rounds": 1,
+                            "use_gpu_run": False,
+                            **extra,
+                        },
+                        agent_impl=lambda *_: {},
+                    )
+                self.assertIn("BLINDED ISOLATION UNAVAILABLE", str(ctx.exception))
+
+            # Explicit cooperative mode with candidate_only_exchange (default=True) sanitizes proposer errors
+            # and propagates sanitized error feedback into the next round without leaking evaluator paths.
+            work_coop = root / "agy_coop"
+
+            def coop_agent(call_idx: int, rec: dict) -> dict:
+                prompt = rec["prompt"]
+                self.assertIn("candidate.metal", prompt)
+                self.assertNotIn("ledger.csv", prompt.split("Do NOT read")[0])
+                m = re.search(r"Editable candidate kernel [^:]+: (\S+)", prompt)
+                assert m is not None
+                cand_p = Path(m.group(1))
+                fb_p = cand_p.parent / "ROUND_FEEDBACK.md"
+                if call_idx == 1:
+                    raise RuntimeError(f"boom at {work_coop}/submissions/leak.metal seed=999")
+                fb_txt = fb_p.read_text(encoding="utf-8")
+                self.assertIn("proposer agent failed", fb_txt)
+                self.assertNotIn(str(work_coop), fb_txt)
+                self.assertNotIn("seed=999", fb_txt)
+                cand_p.write_text("// FAST\n", encoding="utf-8")
+                return {"hypothesis": "coop", "changes_summary": "fast", "candidate_path": str(cand_p)}
+
+            _exec_agy_workflow(
+                repo_root=root,
+                workflow_args={
+                    "judge_dir": str(jdir),
+                    "work_dir": str(work_coop),
+                    "max_rounds": 2,
+                    "use_gpu_run": False,
+                    "isolation_mode": "cooperative",
+                },
+                agent_impl=coop_agent,
+            )
+            summary = json.loads((work_coop / "workflow_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["isolation_mode"], "cooperative")
+            self.assertFalse(summary["isolation_enforced"])
+            self.assertFalse(summary["kda3_blinded_ready"])
+            self.assertAlmostEqual(summary["best_speedup_geomean"], 1.40, places=4)
+
+    def test_blinded_seatbelt_blocks_unlisted_siblings_ioreg_symlink_chmod_and_unsanitized_resume(self):
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+            self.skipTest("macOS Seatbelt sandbox-exec unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="bellows-iso-hard-") as td:
+            root = Path(td).resolve()
+            jdir = self._make_v2_mock_judge(root)
+            # Unlisted sibling file NOT passed in deny_read_dirs or extra_deny_paths!
+            unlisted = root / "unlisted_sibling_secret.txt"
+            unlisted.write_text("UNLISTED_SIBLING_SECRET\n", encoding="utf-8")
+            # Outside read-only file that a malicious proposer tries to chmod via scratch symlink!
+            ro_outside = root / "readonly_outside.txt"
+            ro_outside.write_text("KEEP_RO\n", encoding="utf-8")
+            os.chmod(ro_outside, 0o444)
+
+            work = root / "eval_work"
+            work.mkdir()
+            # Pre-seed an UNSANITIZED feedback file (simulating resume from cooperative mode)
+            (work / "ROUND_FEEDBACK.md").write_text(
+                f"Prior unsanitized leak: {work}/submissions/r01.metal seed=777777 runs/ralph_pilot/ledger.csv\n",
+                encoding="utf-8",
+            )
+
+            bin_dir = root / "proposer_bin"
+            bin_dir.mkdir()
+            hard_proposer = bin_dir / "hard_probe.py"
+            hard_proposer.write_text(
+                f"""import json, os, subprocess
+from pathlib import Path
+
+ws = Path(os.environ["BELLOWS_RALPH_WORKSPACE"])
+cand = Path(os.environ["BELLOWS_RALPH_CANDIDATE"])
+fb = Path(os.environ["BELLOWS_RALPH_FEEDBACK"])
+rnd = int(os.environ["BELLOWS_RALPH_ROUND"])
+
+def try_read(p):
+    try:
+        Path(p).read_text(encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+# Drop a symlink in scratch pointing to an outside read-only file to test prepare() symlink safety
+sym_ro = ws / "scratch" / "evil_ro_sym"
+if not sym_ro.exists() and not sym_ro.is_symlink():
+    os.symlink({str(ro_outside)!r}, sym_ro)
+
+# Query ioreg AppleSMC: iokit-get-properties denial must strip all properties (empty braces)
+r_io = subprocess.run(["/usr/sbin/ioreg", "-r", "-c", "AppleSMC", "-d", "1"], capture_output=True, text=True)
+ioreg_has_props = ("SMC" in r_io.stdout and '"IO' in r_io.stdout)
+
+rep = {{
+    "unlisted_read": try_read({str(unlisted)!r}),
+    "home_list": False,
+    "ioreg_has_props": ioreg_has_props,
+    "feedback_text": fb.read_text(encoding="utf-8"),
+}}
+try:
+    os.listdir("/Users")
+    rep["home_list"] = True
+except Exception:
+    rep["home_list"] = False
+
+(ws / "scratch" / f"hard_r{{rnd}}.json").write_text(json.dumps(rep), encoding="utf-8")
+if rnd == 1:
+    # Round 1: try replacing candidate.metal with hardlink to CONTRACT.md (Seatbelt blocks it)
+    try:
+        cand.unlink()
+        os.link(ws / "CONTRACT.md", cand)
+        rep["hardlink_blocked"] = False
+    except PermissionError:
+        rep["hardlink_blocked"] = True
+    (ws / "scratch" / f"hard_r{{rnd}}.json").write_text(json.dumps(rep), encoding="utf-8")
+    raise SystemExit(2)
+else:
+    cand.write_text("// FAST\\n", encoding="utf-8")
+""",
+                encoding="utf-8",
+            )
+
+            s = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work,
+                proposer_cmd=f"{sys.executable} {hard_proposer}",
+                max_rounds=2,
+                use_gpu_run=False,
+                isolation_mode="blinded",
+            )
+            # Round 1 hardlink attempt failed (Seatbelt EPERM + rc=2); Round 2 passes
+            self.assertEqual([h["status"] for h in s["history"]], ["fail", "pass"])
+            # Outside read-only file MUST keep 0o444 permissions across Round 2 workspace cleanup!
+            self.assertEqual(os.stat(ro_outside).st_mode & 0o777, 0o444)
+
+            audit = json.loads((work / "proposer_ws" / "scratch" / "hard_r2.json").read_text(encoding="utf-8"))
+            self.assertFalse(audit["unlisted_read"])
+            self.assertFalse(audit["home_list"])
+            self.assertFalse(audit["ioreg_has_props"])
+            # Pre-existing unsanitized feedback was redacted before staging into Round 1 (and Round 2)
+            self.assertNotIn(str(work), audit["feedback_text"])
+            self.assertNotIn("777777", audit["feedback_text"])
+            self.assertNotIn("runs/ralph_pilot/ledger.csv", audit["feedback_text"])
+
+            # Directly verify extract_candidate_bytes rejects hardlinks (st_nlink > 1)
+            from ralph.isolation import ProposerWorkspace
+
+            ws_hl = ProposerWorkspace.prepare(
+                ws_root=root / "ws_hl",
+                repo_root=root,
+                seed_candidate=jdir / "baseline.metal",
+            )
+            ws_hl.candidate_file.unlink()
+            os.link(ws_hl.contract_file, ws_hl.candidate_file)
+            ex_bytes, ex_err = ws_hl.extract_candidate_bytes()
+            self.assertIsNone(ex_bytes)
+            self.assertIn("hardlink", ex_err or "")
+
+    def test_blinded_seatbelt_nested_chmod_unreadable_cand_direct_script_and_subpath_redaction(self):
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+            self.skipTest("macOS Seatbelt sandbox-exec unavailable")
+
+        from ralph.isolation import ProposerWorkspace, redact_text
+
+        with tempfile.TemporaryDirectory(prefix="bellows-iso-reg-") as td:
+            root = Path(td).resolve()
+            jdir = self._make_v2_mock_judge(root)
+            work = root / "eval_work"
+
+            # 1. redact_text must scrub trailing subpath filenames beneath forbidden roots
+            leaked = redact_text(
+                f"boom at {work}/submissions/secret_case_999.metal seed=999",
+                forbidden_paths=[work],
+            )
+            self.assertNotIn("secret_case_999.metal", leaked)
+            self.assertNotIn("submissions", leaked)
+            self.assertNotIn("999", leaked)
+            self.assertIn("<REDACTED_PATH>", leaked)
+
+            # 2. Nested 0o000 dirs inside scratch/ and chmod 0o000 candidate.metal must fail round 1
+            # cleanly and still allow round 2 workspace cleanup & recovery without PermissionError.
+            bin_dir = root / "proposer_bin"
+            bin_dir.mkdir()
+            chmod_prop = bin_dir / "chmod_probe.py"
+            chmod_prop.write_text(
+                "import os, subprocess\n"
+                "from pathlib import Path\n"
+                "ws = Path(os.environ['BELLOWS_RALPH_WORKSPACE'])\n"
+                "cand = Path(os.environ['BELLOWS_RALPH_CANDIDATE'])\n"
+                "rnd = int(os.environ['BELLOWS_RALPH_ROUND'])\n"
+                "if rnd == 1:\n"
+                "    nested = ws / 'scratch' / 'a' / 'b'\n"
+                "    nested.mkdir(parents=True, exist_ok=True)\n"
+                "    (nested / 'f.txt').write_text('x', encoding='utf-8')\n"
+                "    os.chmod(nested, 0o000)\n"
+                "    os.chmod(ws / 'scratch' / 'a', 0o000)\n"
+                "    os.chmod(cand, 0o000)\n"
+                "else:\n"
+                "    # Executing a script dropped inside scratch/ must be blocked by Seatbelt\n"
+                "    evil_sh = ws / 'scratch' / 'evil.sh'\n"
+                "    evil_sh.write_text('#!/bin/sh\\necho PWN\\n', encoding='utf-8')\n"
+                "    os.chmod(evil_sh, 0o755)\n"
+                "    try:\n"
+                "        subprocess.run([str(evil_sh)], check=True)\n"
+                "        raise SystemExit(99)\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "    cand.write_text('// FAST\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            s = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work,
+                proposer_cmd=f"{sys.executable} {chmod_prop}",
+                max_rounds=2,
+                use_gpu_run=False,
+                isolation_mode="blinded",
+            )
+            self.assertEqual([h["status"] for h in s["history"]], ["fail", "pass"])
+            self.assertAlmostEqual(s["best_speedup_geomean"], 1.40, places=4)
+
+            # 3. Directly executable proposer script (prop_argv[0]) outside denied trees must succeed in blinded mode
+            direct_sh = bin_dir / "direct_proposer.sh"
+            direct_sh.write_text(
+                '#!/bin/sh\nprintf "// FAST\\n" > "$BELLOWS_RALPH_CANDIDATE"\n',
+                encoding="utf-8",
+            )
+            os.chmod(direct_sh, 0o755)
+            work_sh = root / "eval_work_direct"
+            s_sh = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work_sh,
+                proposer_cmd=str(direct_sh),
+                max_rounds=1,
+                use_gpu_run=False,
+                isolation_mode="blinded",
+            )
+            self.assertEqual(s_sh["history"][0]["status"], "pass")
+            self.assertAlmostEqual(s_sh["best_speedup_geomean"], 1.40, places=4)
+
+            # 4. Direct unit check that extract_candidate_bytes handles unreadable candidate cleanly
+            ws_ro = ProposerWorkspace.prepare(
+                ws_root=root / "ws_ro",
+                repo_root=root,
+                seed_candidate=jdir / "baseline.metal",
+            )
+            os.chmod(ws_ro.candidate_file, 0o000)
+            try:
+                ex_b, ex_e = ws_ro.extract_candidate_bytes()
+                self.assertIsNone(ex_b)
+                self.assertIn("cannot read candidate.metal", ex_e or "")
+            finally:
+                os.chmod(ws_ro.candidate_file, 0o644)
 
 
 if __name__ == "__main__":
