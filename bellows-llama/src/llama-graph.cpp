@@ -3479,7 +3479,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * top_k) const {
     // TurboQuant pre-rotate-queries: WHT-rotate Q so <Q_rot, K_rot> preserves scores.
     // K is stored WHT-rotated by the turbo quantizer; the orthogonal rotation cancels.
     static const bool diag_no_wht = getenv("TOSH_DIAG_NO_WHT") != nullptr;
@@ -3569,6 +3570,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         cparams.amd_fa &&
         kv_rows == nullptr &&
         bias_idxs == nullptr &&
+        top_k == nullptr &&
         decomposed_v_on_device &&
         getenv("TOSH_FA_AMD_PREFILL_DECOMPOSED_DISABLE") == nullptr &&
         getenv("TOSH_FA_AMD_HEAD64_PREFILL_DISABLE") == nullptr &&
@@ -3624,6 +3626,23 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             }
         }
 
+        // direct sparse-index-list FA bypasses TOP_K_MASK when supported by the layer device
+        if (top_k) {
+            if (cparams.training || kv_rows || bias || bias_idxs || (kq_mask && kq_mask->type != GGML_TYPE_F16)) {
+                GGML_ASSERT(kq_mask != nullptr && "top_k fallback requires a base attention mask");
+                cur->src[3] = build_top_k_mask(kq_mask, top_k, il);
+            } else {
+                ggml_flash_attn_ext_set_top_k(cur, top_k);
+                auto * dev = model.dev_layer(il);
+                if ((!cparams.offload_kqv && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) ||
+                    !ggml_backend_dev_supports_op(dev, cur)) {
+                    ggml_flash_attn_ext_set_top_k(cur, nullptr);
+                    GGML_ASSERT(kq_mask != nullptr && "top_k fallback requires a base attention mask");
+                    cur->src[3] = build_top_k_mask(kq_mask, top_k, il);
+                }
+            }
+        }
+
         // TurboQuant: inverse WHT on FA output when V values are WHT-rotated.
         if (!diag_no_wht && (v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0)) {
             if (cur->ne[0] % 128 == 0) {
@@ -3659,6 +3678,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_mul(ctx0, cur, v_scale);
         }
     } else {
+        if (top_k) {
+            GGML_ASSERT(kq_mask != nullptr && "top_k fallback requires a base attention mask");
+            kq_mask = build_top_k_mask(kq_mask, top_k, il);
+        }
         // add the bias to the mask
         if (bias) {
             ggml_tensor * bias_dense = bias;
@@ -3918,7 +3941,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il,
-        ggml_tensor * mask) const {
+        ggml_tensor * mask,
+        ggml_tensor * top_k) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3967,7 +3991,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), top_k);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {

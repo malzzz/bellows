@@ -14655,6 +14655,435 @@ static int run_c7_bk64_w64_cases() {
     return failures;
 }
 
+static int run_fa_prefill_sparse_cases() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        std::printf("FA prefill sparse-list cases       : SKIP (no GPU)\n");
+        return 0;
+    }
+
+    ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) { ggml_backend_free(gpu); }
+        if (cpu) { ggml_backend_free(cpu); }
+        std::printf("FA prefill sparse-list cases       : SKIP (backend init failed)\n");
+        return 0;
+    }
+
+    const char * prev_dis_env = std::getenv("TOSH_FA_PREFILL_SPARSE_DISABLE");
+    const std::string prev_dis = prev_dis_env ? std::string(prev_dis_env) : std::string();
+    const bool had_dis = prev_dis_env != nullptr;
+
+    const char * prev_nwg_env = std::getenv("TOSH_FA_PREFILL_SPARSE_NWG");
+    const std::string prev_nwg = prev_nwg_env ? std::string(prev_nwg_env) : std::string();
+    const bool had_nwg = prev_nwg_env != nullptr;
+
+    auto restore_env = [&]() {
+        if (had_dis) { setenv("TOSH_FA_PREFILL_SPARSE_DISABLE", prev_dis.c_str(), 1); }
+        else         { unsetenv("TOSH_FA_PREFILL_SPARSE_DISABLE"); }
+        if (had_nwg) { setenv("TOSH_FA_PREFILL_SPARSE_NWG", prev_nwg.c_str(), 1); }
+        else         { unsetenv("TOSH_FA_PREFILL_SPARSE_NWG"); }
+    };
+
+    unsetenv("TOSH_FA_PREFILL_SPARSE_DISABLE");
+    unsetenv("TOSH_FA_PREFILL_SPARSE_NWG");
+
+    int passed = 0;
+    int failures = 0;
+
+    auto check_case = [&](const char * label, int64_t nb, int64_t gqa, int64_t kv, int64_t n_top_k,
+                          int64_t mask_heads, bool with_sinks, float softcap, int nwg_override,
+                          int64_t q_pad, size_t view_offs_extra, int64_t k_pad, bool expect_gpu_support) {
+        if (nwg_override > 0) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%d", nwg_override);
+            setenv("TOSH_FA_PREFILL_SPARSE_NWG", buf, 1);
+        } else {
+            unsetenv("TOSH_FA_PREFILL_SPARSE_NWG");
+        }
+
+        const size_t mem = 64 * 1024 * 1024;
+        ggml_init_params p = { mem, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * q_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256 + q_pad, nb, gqa, 1);
+        ggml_tensor * q = (q_pad > 0 || view_offs_extra > 0)
+            ? ggml_view_4d(ctx, q_raw, 256, nb, gqa, 1, q_raw->nb[1], q_raw->nb[2], q_raw->nb[3], view_offs_extra)
+            : q_raw;
+        ggml_tensor * k_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256 + k_pad, kv, 1, 1);
+        ggml_tensor * k = (k_pad > 0)
+            ? ggml_view_4d(ctx, k_raw, 256, kv, 1, 1, k_raw->nb[1], k_raw->nb[2], k_raw->nb[3], 0)
+            : k_raw;
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, kv, 1, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, mask_heads, 1);
+        ggml_tensor * tk = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top_k, nb, 1, 1);
+        ggml_tensor * s = with_sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, gqa) : nullptr;
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / std::sqrt(256.0f), 0.0f, softcap);
+        if (s) {
+            ggml_flash_attn_ext_set_sinks(out, s);
+        }
+        ggml_flash_attn_ext_set_top_k(out, tk);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+
+        const bool supported = ggml_backend_dev_supports_op(dev, out);
+        if (supported != expect_gpu_support) {
+            std::printf("  [FAIL] %s: supports_op=%d expected=%d\n", label, (int) supported, (int) expect_gpu_support);
+            failures++;
+            ggml_free(ctx);
+            return;
+        }
+        if (!expect_gpu_support) {
+            passed++;
+            ggml_free(ctx);
+            return;
+        }
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        auto run_on = [&](ggml_backend_t be, std::vector<float> & res) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            uint32_t st = 0x12345678u;
+            auto next_f = [&]() -> float {
+                st = st * 1664525u + 1013904223u;
+                return (((float) (st >> 8) / 8388608.0f) - 1.0f) * 0.5f;
+            };
+
+            std::vector<float> qd((size_t) ggml_nelements(q_raw));
+            for (auto & x : qd) { x = next_f(); }
+            ggml_backend_tensor_set(q_raw, qd.data(), 0, qd.size() * sizeof(float));
+
+            std::vector<ggml_fp16_t> kd((size_t) ggml_nelements(k));
+            std::vector<ggml_fp16_t> vd((size_t) ggml_nelements(v));
+            for (size_t i = 0; i < kd.size(); ++i) {
+                kd[i] = ggml_fp32_to_fp16(next_f());
+                vd[i] = ggml_fp32_to_fp16(next_f());
+            }
+            // Poison last KV row with NaN; it is always masked to -inf below
+            const uint16_t nan_u16 = 0x7e00u;
+            for (int64_t d = 0; d < 256; ++d) {
+                std::memcpy(&kd[(size_t) ((kv - 1) * 256 + d)], &nan_u16, sizeof(uint16_t));
+                std::memcpy(&vd[(size_t) ((kv - 1) * 256 + d)], &nan_u16, sizeof(uint16_t));
+            }
+            ggml_backend_tensor_set(k, kd.data(), 0, kd.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v, vd.data(), 0, vd.size() * sizeof(ggml_fp16_t));
+
+            std::vector<ggml_fp16_t> md((size_t) ggml_nelements(m));
+            for (int64_t h = 0; h < mask_heads; ++h) {
+                for (int64_t qi = 0; qi < nb; ++qi) {
+                    for (int64_t ki = 0; ki < kv; ++ki) {
+                        const bool is_masked = (qi == 0) || (ki == kv - 1) || ((ki + qi + h) % 5 == 0);
+                        const float mv = is_masked ? -INFINITY : 0.125f * (float) ((ki + qi + h) % 7 - 3);
+                        md[(size_t) ((h * nb + qi) * kv + ki)] = ggml_fp32_to_fp16(mv);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(m, md.data(), 0, md.size() * sizeof(ggml_fp16_t));
+
+            std::vector<int32_t> tkd((size_t) ggml_nelements(tk));
+            for (int64_t qi = 0; qi < nb; ++qi) {
+                for (int64_t j = 0; j < n_top_k; ++j) {
+                    int32_t idx = (int32_t) ((qi * 37 + j * 13) % kv);
+                    if (j % 29 == 0) { idx = -1; }
+                    else if (j % 31 == 0) { idx = (int32_t) kv + 5; }
+                    else if (j % 19 == 0) { idx = (int32_t) (kv - 1); }
+                    tkd[(size_t) (qi * n_top_k + j)] = idx;
+                }
+            }
+            ggml_backend_tensor_set(tk, tkd.data(), 0, tkd.size() * sizeof(int32_t));
+
+            if (s) {
+                std::vector<float> sd((size_t) gqa);
+                for (int64_t i = 0; i < gqa; ++i) { sd[(size_t) i] = -1.5f + 0.7f * (float) i; }
+                ggml_backend_tensor_set(s, sd.data(), 0, sd.size() * sizeof(float));
+            }
+
+            ggml_backend_graph_compute(be, gf);
+            res.resize((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+        };
+
+        std::vector<float> out_gpu;
+        std::vector<float> out_cpu;
+        run_on(gpu, out_gpu);
+        // Reset buffer pointers before re-allocating on CPU
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            t->buffer = nullptr;
+            t->data   = nullptr;
+        }
+        run_on(cpu, out_cpu);
+
+        float md = 0.0f;
+        bool finite_ok = true;
+        for (size_t i = 0; i < out_gpu.size(); ++i) {
+            if (!std::isfinite(out_gpu[i]) || !std::isfinite(out_cpu[i])) {
+                finite_ok = false;
+                break;
+            }
+            md = std::max(md, std::fabs(out_gpu[i] - out_cpu[i]));
+        }
+        if (!finite_ok || md > 2e-5f) {
+            std::printf("  [FAIL] %s: finite=%d max_diff=%.3e\n", label, (int) finite_ok, md);
+            failures++;
+        } else {
+            passed++;
+        }
+        ggml_free(ctx);
+    };
+
+    // Probe whether this device is wave64 AMD (otherwise skip gracefully)
+    bool has_w64_sparse = false;
+    {
+        ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 4, 4, 1);
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 64, 1, 1);
+        ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 64, 1, 1);
+        ggml_tensor * m  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 4, 1, 1);
+        ggml_tensor * tk = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 32, 4, 1, 1);
+        ggml_tensor * o  = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / 16.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_top_k(o, tk);
+        has_w64_sparse = ggml_backend_dev_supports_op(dev, o);
+        ggml_free(ctx);
+    }
+
+    if (!has_w64_sparse) {
+        restore_env();
+        std::printf("FA prefill sparse-list cases       : SKIP (not AMD wave64)\n");
+        ggml_backend_free(cpu);
+        ggml_backend_free(gpu);
+        return 0;
+    }
+
+    // 1. Auto, nwg=1, nwg=2, nwg=8, nwg=65, nwg=128 split-KV sweeps + sinks + softcap + per-head mask
+    check_case("auto nb=64 gqa=4 kv=1024 k=257",        64, 4, 1024, 257, 1, false,  0.0f,   0, 0, 0, 0, true);
+    check_case("nwg=1 nb=17 gqa=4 kv=1024 k=257",       17, 4, 1024, 257, 1, true,  30.0f,   1, 0, 0, 0, true);
+    check_case("nwg=2 nb=17 gqa=5 kv=1024 k=257",       17, 5, 1024, 257, 1, true,   0.0f,   2, 0, 0, 0, true);
+    check_case("nwg=8 nb=64 gqa=4 kv=2048 k=512",       64, 4, 2048, 512, 1, false,  0.0f,   8, 0, 0, 0, true);
+    check_case("nwg=65 nb=2 gqa=4 kv=2048 k=1024",       2, 4, 2048, 1024, 1, true, 20.0f,  65, 0, 0, 0, true);
+    check_case("nwg=65 nosink all-masked nb=2",          2, 4, 2048, 1024, 1, false, 0.0f,  65, 0, 0, 0, true);
+    check_case("nwg=128 nb=2 gqa=4 kv=2048 k=1024",      2, 4, 2048, 1024, 1, true,  0.0f, 128, 0, 0, 0, true);
+    check_case("nwg=128 nosink all-masked nb=2",         2, 4, 2048, 1024, 1, false, 0.0f, 128, 0, 0, 0, true);
+    check_case("nwg=8 empty-splits k=1 nb=4",            4, 4,  128,    1, 1, false, 0.0f,   8, 0, 0, 0, true);
+    check_case("top_k > kv k=128 kv=64 nb=4",            4, 4,   64,  128, 1, false, 0.0f,   4, 0, 0, 0, true);
+    check_case("per-head mask nb=9 gqa=4 kv=1024 k=257", 9, 4, 1024, 257, 2, true,   0.0f,   4, 0, 0, 0, true);
+    check_case("aligned q_pad=4 nb=9 gqa=4",             9, 4,  512, 129, 1, false,  0.0f,   0, 4, 0, 0, true);
+
+    // 1b. Independent non-circular oracle: Metal src[8] vs stock CPU dense FLASH_ATTN_EXT (no src[8])
+    auto check_dense_oracle = [&](const char * label, int64_t nb, int64_t gqa, int64_t kv, int64_t n_top_k,
+                                  int64_t mask_heads, bool with_sinks, float softcap, int nwg_override,
+                                  int64_t tk_pad) {
+        if (nwg_override > 0) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%d", nwg_override);
+            setenv("TOSH_FA_PREFILL_SPARSE_NWG", buf, 1);
+        } else {
+            unsetenv("TOSH_FA_PREFILL_SPARSE_NWG");
+        }
+
+        const size_t mem = 64 * 1024 * 1024;
+        ggml_init_params p = { mem, nullptr, true };
+        ggml_context * ctx_sp = ggml_init(p);
+        ggml_context * ctx_dn = ggml_init(p);
+
+        ggml_tensor * q_sp = ggml_new_tensor_4d(ctx_sp, GGML_TYPE_F32, 256, nb, gqa, 1);
+        ggml_tensor * k_sp = ggml_new_tensor_4d(ctx_sp, GGML_TYPE_F16, 256, kv, 1, 1);
+        ggml_tensor * v_sp = ggml_new_tensor_4d(ctx_sp, GGML_TYPE_F16, 256, kv, 1, 1);
+        ggml_tensor * m_sp = ggml_new_tensor_4d(ctx_sp, GGML_TYPE_F16, kv, nb, mask_heads, 1);
+        ggml_tensor * tk_raw = ggml_new_tensor_4d(ctx_sp, GGML_TYPE_I32, n_top_k + tk_pad, nb, 1, 1);
+        ggml_tensor * tk_sp = (tk_pad > 0)
+            ? ggml_view_4d(ctx_sp, tk_raw, n_top_k, nb, 1, 1, tk_raw->nb[1], tk_raw->nb[2], tk_raw->nb[3], 0)
+            : tk_raw;
+        ggml_tensor * s_sp = with_sinks ? ggml_new_tensor_1d(ctx_sp, GGML_TYPE_F32, gqa) : nullptr;
+        ggml_tensor * o_sp = ggml_flash_attn_ext(ctx_sp, q_sp, k_sp, v_sp, m_sp, 1.0f / 16.0f, 0.0f, softcap);
+        if (s_sp) { ggml_flash_attn_ext_set_sinks(o_sp, s_sp); }
+        ggml_flash_attn_ext_set_top_k(o_sp, tk_sp);
+        ggml_prec_set_acc(o_sp, GGML_PREC_F32);
+
+        ggml_tensor * q_dn = ggml_new_tensor_4d(ctx_dn, GGML_TYPE_F32, 256, nb, gqa, 1);
+        ggml_tensor * k_dn = ggml_new_tensor_4d(ctx_dn, GGML_TYPE_F16, 256, kv, 1, 1);
+        ggml_tensor * v_dn = ggml_new_tensor_4d(ctx_dn, GGML_TYPE_F16, 256, kv, 1, 1);
+        ggml_tensor * m_dn = ggml_new_tensor_4d(ctx_dn, GGML_TYPE_F16, kv, nb, mask_heads, 1);
+        ggml_tensor * s_dn = with_sinks ? ggml_new_tensor_1d(ctx_dn, GGML_TYPE_F32, gqa) : nullptr;
+        ggml_tensor * o_dn = ggml_flash_attn_ext(ctx_dn, q_dn, k_dn, v_dn, m_dn, 1.0f / 16.0f, 0.0f, softcap);
+        if (s_dn) { ggml_flash_attn_ext_set_sinks(o_dn, s_dn); }
+        ggml_prec_set_acc(o_dn, GGML_PREC_F32);
+
+        if (!ggml_backend_dev_supports_op(dev, o_sp)) {
+            std::printf("  [FAIL] %s: expected GPU support\n", label);
+            failures++;
+            ggml_free(ctx_sp);
+            ggml_free(ctx_dn);
+            return;
+        }
+
+        ggml_cgraph * gf_sp = ggml_new_graph(ctx_sp);
+        ggml_build_forward_expand(gf_sp, o_sp);
+        ggml_cgraph * gf_dn = ggml_new_graph(ctx_dn);
+        ggml_build_forward_expand(gf_dn, o_dn);
+
+        ggml_backend_buffer_t buf_sp = ggml_backend_alloc_ctx_tensors(ctx_sp, gpu);
+        ggml_backend_buffer_t buf_dn = ggml_backend_alloc_ctx_tensors(ctx_dn, cpu);
+
+        uint32_t st = 0x9e3779b9u;
+        auto next_f = [&]() -> float {
+            st = st * 1664525u + 1013904223u;
+            return (((float) (st >> 8) / 8388608.0f) - 1.0f) * 0.5f;
+        };
+
+        std::vector<float> qd((size_t) ggml_nelements(q_sp));
+        for (auto & x : qd) { x = next_f(); }
+        std::vector<ggml_fp16_t> kd((size_t) ggml_nelements(k_sp));
+        std::vector<ggml_fp16_t> vd((size_t) ggml_nelements(v_sp));
+        for (size_t i = 0; i < kd.size(); ++i) {
+            kd[i] = ggml_fp32_to_fp16(next_f());
+            vd[i] = ggml_fp32_to_fp16(next_f());
+        }
+        // Distinct keys per query (stride coprime with kv) plus OOB sentinel
+        std::vector<int32_t> tkd((size_t) ggml_nelements(tk_raw), -1);
+        std::vector<uint8_t> sel((size_t) (nb * kv), 0);
+        for (int64_t qi = 0; qi < nb; ++qi) {
+            for (int64_t j = 0; j < n_top_k; ++j) {
+                if (j % 23 == 0) {
+                    tkd[(size_t) (qi * (n_top_k + tk_pad) + j)] = (j % 46 == 0) ? -1 : (int32_t) kv + 2;
+                } else {
+                    const int32_t idx = (int32_t) ((qi * 31 + j * 7) % kv);
+                    tkd[(size_t) (qi * (n_top_k + tk_pad) + j)] = idx;
+                    sel[(size_t) (qi * kv + idx)] = 1;
+                }
+            }
+        }
+        std::vector<ggml_fp16_t> base_md((size_t) ggml_nelements(m_sp));
+        std::vector<ggml_fp16_t> dense_md((size_t) ggml_nelements(m_dn));
+        for (int64_t h = 0; h < mask_heads; ++h) {
+            for (int64_t qi = 0; qi < nb; ++qi) {
+                for (int64_t ki = 0; ki < kv; ++ki) {
+                    const size_t pos = (size_t) ((h * nb + qi) * kv + ki);
+                    const bool base_masked = (qi == 0) || ((ki + qi + h) % 5 == 0);
+                    const float mv = base_masked ? -INFINITY : 0.125f * (float) ((ki + qi + h) % 7 - 3);
+                    base_md[pos] = ggml_fp32_to_fp16(mv);
+                    const bool dense_masked = base_masked || (sel[(size_t) (qi * kv + ki)] == 0);
+                    dense_md[pos] = ggml_fp32_to_fp16(dense_masked ? -INFINITY : mv);
+                }
+            }
+        }
+        ggml_backend_tensor_set(q_sp, qd.data(), 0, qd.size() * sizeof(float));
+        ggml_backend_tensor_set(q_dn, qd.data(), 0, qd.size() * sizeof(float));
+        ggml_backend_tensor_set(k_sp, kd.data(), 0, kd.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(k_dn, kd.data(), 0, kd.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(v_sp, vd.data(), 0, vd.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(v_dn, vd.data(), 0, vd.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(m_sp, base_md.data(), 0, base_md.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(m_dn, dense_md.data(), 0, dense_md.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(tk_raw, tkd.data(), 0, tkd.size() * sizeof(int32_t));
+        if (s_sp) {
+            std::vector<float> sd((size_t) gqa);
+            for (int64_t i = 0; i < gqa; ++i) { sd[(size_t) i] = -1.25f + 0.6f * (float) i; }
+            ggml_backend_tensor_set(s_sp, sd.data(), 0, sd.size() * sizeof(float));
+            ggml_backend_tensor_set(s_dn, sd.data(), 0, sd.size() * sizeof(float));
+        }
+
+        ggml_backend_graph_compute(gpu, gf_sp);
+        ggml_backend_graph_compute(cpu, gf_dn);
+        std::vector<float> out_sp((size_t) ggml_nelements(o_sp));
+        std::vector<float> out_dn((size_t) ggml_nelements(o_dn));
+        ggml_backend_tensor_get(o_sp, out_sp.data(), 0, out_sp.size() * sizeof(float));
+        ggml_backend_tensor_get(o_dn, out_dn.data(), 0, out_dn.size() * sizeof(float));
+
+        float md_err = 0.0f;
+        bool finite_ok = true;
+        for (size_t i = 0; i < out_sp.size(); ++i) {
+            if (!std::isfinite(out_sp[i]) || !std::isfinite(out_dn[i])) {
+                finite_ok = false;
+                break;
+            }
+            md_err = std::max(md_err, std::fabs(out_sp[i] - out_dn[i]));
+        }
+        if (!finite_ok || md_err > 2e-5f) {
+            std::printf("  [FAIL] %s: finite=%d max_diff=%.3e\n", label, (int) finite_ok, md_err);
+            failures++;
+        } else {
+            passed++;
+        }
+
+        ggml_backend_buffer_free(buf_sp);
+        ggml_backend_buffer_free(buf_dn);
+        ggml_free(ctx_sp);
+        ggml_free(ctx_dn);
+    };
+
+    check_dense_oracle("dense-oracle nwg=1 softcap+sinks strided-tk", 13, 4, 512, 129, 1, true,  30.0f,  1, 3);
+    check_dense_oracle("dense-oracle nwg=65 nosink per-head-mask",      2, 4, 512, 129, 2, false,  0.0f, 65, 0);
+
+    // 2. Alignment and contract guards: misaligned strides/views and max_bias != 0 must be refused
+    check_case("misaligned k_pad=1 guard",               9, 4,  512, 129, 1, false,  0.0f,   0, 0, 0, 1, false);
+    check_case("misaligned view_offs=4 guard",           9, 4,  512, 129, 1, false,  0.0f,   0, 4, 4, 0, false);
+    {
+        ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 4, 4, 1);
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 64, 1, 1);
+        ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 64, 1, 1);
+        ggml_tensor * m  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 4, 1, 1);
+        ggml_tensor * tk = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 32, 4, 1, 1);
+
+        // ALiBi (max_bias != 0) must be refused
+        ggml_tensor * o_alibi = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / 16.0f, 8.0f, 0.0f);
+        ggml_flash_attn_ext_set_top_k(o_alibi, tk);
+        if (ggml_backend_dev_supports_op(dev, o_alibi)) {
+            std::printf("  [FAIL] max_bias != 0 guard accepted\n");
+            failures++;
+        } else {
+            passed++;
+        }
+
+        // Misaligned top_k view_offs=2 must be refused
+        ggml_tensor * tk_raw = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, 64 * 4 * 4 + 8);
+        ggml_tensor * tk_bad = ggml_view_4d(ctx, tk_raw, 32, 4, 1, 1, 32 * 4, 32 * 4 * 4, 32 * 4 * 4, 2);
+        tk_bad->type = GGML_TYPE_I32;
+        tk_bad->nb[0] = sizeof(int32_t);
+        ggml_tensor * o_tk = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / 16.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_top_k(o_tk, tk_bad);
+        if (ggml_backend_dev_supports_op(dev, o_tk)) {
+            std::printf("  [FAIL] misaligned top_k view_offs=2 guard accepted\n");
+            failures++;
+        } else {
+            passed++;
+        }
+
+        // Misaligned mask view_offs=1 must be refused
+        ggml_tensor * m_raw = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, 64 * 4 * 2 + 4);
+        ggml_tensor * m_bad = ggml_view_4d(ctx, m_raw, 64, 4, 1, 1, 64 * 2, 64 * 4 * 2, 64 * 4 * 2, 1);
+        m_bad->type = GGML_TYPE_F16;
+        m_bad->nb[0] = sizeof(ggml_fp16_t);
+        ggml_tensor * o_m = ggml_flash_attn_ext(ctx, q, k, v, m_bad, 1.0f / 16.0f, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_top_k(o_m, tk);
+        if (ggml_backend_dev_supports_op(dev, o_m)) {
+            std::printf("  [FAIL] misaligned mask view_offs=1 guard accepted\n");
+            failures++;
+        } else {
+            passed++;
+        }
+
+        ggml_free(ctx);
+    }
+
+    // 3. Reversible toggle: TOSH_FA_PREFILL_SPARSE_DISABLE=1 cleanly disables supports_op
+    setenv("TOSH_FA_PREFILL_SPARSE_DISABLE", "1", 1);
+    check_case("TOSH_FA_PREFILL_SPARSE_DISABLE=1 guard", 9, 4,  512, 129, 1, false,  0.0f,   0, 0, 0, 0, false);
+    unsetenv("TOSH_FA_PREFILL_SPARSE_DISABLE");
+    check_case("re-enabled after toggle",                9, 4,  512, 129, 1, false,  0.0f,   0, 0, 0, 0, true);
+
+    restore_env();
+    std::printf("FA prefill sparse-list cases       : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -14696,7 +15125,8 @@ int main() {
         run_c9_q2k_mxfp4_w64_cases() +
         run_nemochonk_fusion_cases() +
         run_p1_1_add_rms_mul_cases() +
-        run_c7_bk64_w64_cases();
+        run_c7_bk64_w64_cases() +
+        run_fa_prefill_sparse_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

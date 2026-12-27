@@ -2406,6 +2406,15 @@ extern "C" {
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
 
+    // Restrict each query (iq1, iq3) to attend only over K/V row indices listed in
+    // top_k[:, iq1, 0, iq3 % top_k->ne[3]] (I32, contiguous dim 0, shape
+    // [n_top_k, n_batch, 1, nek3] with ne3 % nek3 == 0). Out-of-range (< 0 or >= n_kv)
+    // indices are skipped; when mask is present, mask[idx, iq1, iq2 % ne32, iq3 % ne33]
+    // is still applied. Incompatible with kv_rows and bias.
+    GGML_API void ggml_flash_attn_ext_set_top_k(
+            struct ggml_tensor * a,
+            struct ggml_tensor * top_k);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

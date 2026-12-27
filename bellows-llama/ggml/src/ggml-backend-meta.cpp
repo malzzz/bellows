@@ -1179,6 +1179,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_si
     auto handle_flash_attn_ext = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         GGML_ASSERT(tensor->src[5] == nullptr || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         GGML_ASSERT(tensor->src[7] == nullptr || src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        GGML_ASSERT(tensor->src[8] == nullptr ||
+                src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+                (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_3 && split_states_equal(src_ss[8], src_ss[0])));
 
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);

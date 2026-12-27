@@ -175,6 +175,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_VEC_Q8_0,     fa_vec_q8_0)    \
     X(FA_W64,          fa_w64)         \
     X(FA_DEC_W64,      fa_dec_w64)     \
+    X(FA_PREFILL_SPARSE_W64, fa_prefill_sparse_w64) \
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MV_W64,      mul_mv_w64)     \
@@ -3762,6 +3763,115 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
+            if (ggml_flash_attn_ext_has_top_k(op)) {
+                if (getenv("TOSH_FA_PREFILL_SPARSE_DISABLE") != NULL) {
+                    return false;
+                }
+                const bool fa_amd_w64_ok = dev->props.use_fa_amd &&
+                    !has_simdgroup_mm &&
+                    dev->props.simd_width == 64 &&
+                    wave64_decode;
+                if (!fa_amd_w64_ok) {
+                    return false;
+                }
+                const struct ggml_tensor * q     = op->src[0];
+                const struct ggml_tensor * k     = op->src[1];
+                const struct ggml_tensor * v     = op->src[2];
+                const struct ggml_tensor * mask  = op->src[3];
+                const struct ggml_tensor * sinks = op->src[4];
+                const struct ggml_tensor * top_k = op->src[8];
+
+                float max_bias = 0.0f;
+                memcpy(&max_bias, ((const int32_t *) op->op_params) + 1, sizeof(float));
+
+                if (op->src[5] != NULL || op->src[6] != NULL || op->src[7] != NULL || max_bias != 0.0f) {
+                    return false;
+                }
+                if (!ggml_is_contiguous(op) || op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+                    return false;
+                }
+                if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 || op->ne[0] != 256) {
+                    return false;
+                }
+                if (q->ne[1] <= 0 || q->ne[1] >= 65536 || k->ne[1] <= 0 || k->ne[1] > INT32_MAX || k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2]) {
+                    return false;
+                }
+                if (q->ne[2] <= 0 || q->ne[2] > INT32_MAX || k->ne[2] <= 0 || (q->ne[2] % k->ne[2]) != 0) {
+                    return false;
+                }
+                const int64_t gqa_sp = q->ne[2] / k->ne[2];
+                const int64_t n_q_tiles_sp = (gqa_sp + 3) / 4;
+                if (n_q_tiles_sp > INT32_MAX / q->ne[1]) {
+                    return false;
+                }
+                if (q->ne[3] <= 0 || q->ne[3] > INT32_MAX || k->ne[3] <= 0 || k->ne[3] != v->ne[3] || (q->ne[3] % k->ne[3]) != 0) {
+                    return false;
+                }
+                if (top_k->type != GGML_TYPE_I32 || top_k->nb[0] != sizeof(int32_t) ||
+                    top_k->ne[0] <= 0 || top_k->ne[0] > INT32_MAX - 7 ||
+                    top_k->ne[1] != q->ne[1] || top_k->ne[2] != 1 ||
+                    top_k->ne[3] <= 0 || (q->ne[3] % top_k->ne[3]) != 0) {
+                    return false;
+                }
+                if (mask != NULL) {
+                    if (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(ggml_fp16_t) ||
+                        mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[1] > INT32_MAX ||
+                        mask->ne[2] <= 0 || (q->ne[2] % mask->ne[2]) != 0 ||
+                        mask->ne[3] <= 0 || (q->ne[3] % mask->ne[3]) != 0) {
+                        return false;
+                    }
+                }
+                if (sinks != NULL) {
+                    if (sinks->type != GGML_TYPE_F32 || !ggml_is_contiguous(sinks) || sinks->ne[0] != q->ne[2]) {
+                        return false;
+                    }
+                }
+                size_t q_voffs = 0;
+                for (const struct ggml_tensor * p = q; p != NULL; p = p->view_src) { q_voffs += p->view_offs; }
+                size_t k_voffs = 0;
+                for (const struct ggml_tensor * p = k; p != NULL; p = p->view_src) { k_voffs += p->view_offs; }
+                size_t v_voffs = 0;
+                for (const struct ggml_tensor * p = v; p != NULL; p = p->view_src) { v_voffs += p->view_offs; }
+                size_t tk_voffs = 0;
+                for (const struct ggml_tensor * p = top_k; p != NULL; p = p->view_src) { tk_voffs += p->view_offs; }
+                size_t m_voffs = 0;
+                for (const struct ggml_tensor * p = mask; p != NULL; p = p->view_src) { m_voffs += p->view_offs; }
+                size_t s_voffs = 0;
+                for (const struct ggml_tensor * p = sinks; p != NULL; p = p->view_src) { s_voffs += p->view_offs; }
+                size_t d_voffs = 0;
+                for (const struct ggml_tensor * p = op; p != NULL; p = p->view_src) { d_voffs += p->view_offs; }
+
+                if ((d_voffs % 16) != 0 || (op->data != NULL && ((uintptr_t) op->data % 16) != 0)) {
+                    return false;
+                }
+                if (q->nb[0] != sizeof(float) || (q->nb[1] % 16) != 0 || (q->nb[2] % 16) != 0 || (q->nb[3] % 16) != 0 ||
+                    (q_voffs % 16) != 0 || (q->data != NULL && ((uintptr_t) q->data % 16) != 0)) {
+                    return false;
+                }
+                if (k->nb[0] != sizeof(ggml_fp16_t) || (k->nb[1] % 16) != 0 || (k->nb[2] % 16) != 0 || (k->nb[3] % 16) != 0 ||
+                    (k_voffs % 16) != 0 || (k->data != NULL && ((uintptr_t) k->data % 16) != 0)) {
+                    return false;
+                }
+                if (v->nb[0] != sizeof(ggml_fp16_t) || (v->nb[1] % 16) != 0 || (v->nb[2] % 16) != 0 || (v->nb[3] % 16) != 0 ||
+                    (v_voffs % 16) != 0 || (v->data != NULL && ((uintptr_t) v->data % 16) != 0)) {
+                    return false;
+                }
+                if ((top_k->nb[1] % 4) != 0 || (top_k->nb[3] % 4) != 0 ||
+                    (tk_voffs % 4) != 0 || (top_k->data != NULL && ((uintptr_t) top_k->data % 4) != 0)) {
+                    return false;
+                }
+                if (mask != NULL && ((mask->nb[1] % 2) != 0 || (mask->nb[2] % 2) != 0 || (mask->nb[3] % 2) != 0 ||
+                    (m_voffs % 2) != 0 || (mask->data != NULL && ((uintptr_t) mask->data % 2) != 0))) {
+                    return false;
+                }
+                if (sinks != NULL && ((s_voffs % 4) != 0 || (sinks->data != NULL && ((uintptr_t) sinks->data % 4) != 0))) {
+                    return false;
+                }
+                return true;
+            }
             if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
                 return false;
             }

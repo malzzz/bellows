@@ -11294,6 +11294,193 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with direct sparse top_k index list (src[8])
+struct test_flash_attn_ext_top_k : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t top_k;
+    const int64_t nb;
+    const int64_t n_stream;
+    const int64_t top_k_streams; // 1 (broadcast) or n_stream
+    const bool    mask;
+    const int64_t mask_heads;
+    const bool    mask_padded;
+    const bool    sinks;
+    const float   logit_softcap;
+    const bool    mask_row;      // query 0 sees all -inf
+    const bool    poison_masked; // inject OOB indices and NaN in masked K/V rows
+    const ggml_type type_KV;
+    const std::array<int32_t, 4> permute;
+    const bool    kv_view;
+    const bool    v_is_view_of_k;
+    const int64_t q_head_padding;
+
+    std::string vars() override {
+        return VARS_TO_STR20(hs, nh, gqa, kv, top_k, nb, n_stream, top_k_streams, mask, mask_heads,
+                             mask_padded, sinks, logit_softcap, mask_row, poison_masked, type_KV,
+                             permute, kv_view, v_is_view_of_k, q_head_padding);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_flash_attn_ext_top_k(int64_t hs = 256, int64_t nh = 1, int64_t gqa = 4, int64_t kv = 4096,
+                              int64_t top_k = 2048, int64_t nb = 64, int64_t n_stream = 1,
+                              int64_t top_k_streams = -1, bool mask = true, int64_t mask_heads = 1,
+                              bool mask_padded = false, bool sinks = false, float logit_softcap = 0.0f,
+                              bool mask_row = false, bool poison_masked = true,
+                              ggml_type type_KV = GGML_TYPE_F16,
+                              std::array<int32_t, 4> permute = {0, 1, 2, 3},
+                              bool kv_view = true, bool v_is_view_of_k = false,
+                              int64_t q_head_padding = 0)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), top_k(top_k), nb(nb), n_stream(n_stream),
+          top_k_streams(top_k_streams > 0 ? top_k_streams : n_stream), mask(mask),
+          mask_heads(mask_heads), mask_padded(mask_padded), sinks(sinks),
+          logit_softcap(logit_softcap), mask_row(mask_row), poison_masked(poison_masked),
+          type_KV(type_KV), permute(permute), kv_view(kv_view),
+          v_is_view_of_k(v_is_view_of_k), q_head_padding(q_head_padding) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto create_permuted = [&](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, bool is_view) -> ggml_tensor * {
+            int64_t ne[4] = {ne0, ne1, ne2, ne3};
+            int64_t ne_perm[4];
+            for (int i = 0; i < 4; ++i) {
+                ne_perm[permute[i]] = ne[i];
+            }
+            ggml_tensor * t;
+            if (is_view) {
+                ggml_tensor * t0 = ggml_new_tensor_4d(ctx, type, ne_perm[0], 2*ne_perm[1], ne_perm[2], ne_perm[3]);
+                t = ggml_view_4d(ctx, t0, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3], t0->nb[1], t0->nb[2], t0->nb[3], 0);
+            } else {
+                t = ggml_new_tensor_4d(ctx, type, ne_perm[0], ne_perm[1], ne_perm[2], ne_perm[3]);
+            }
+            if (permute != std::array<int32_t, 4>{0, 1, 2, 3}) {
+                t = ggml_permute(ctx, t, permute[0], permute[1], permute[2], permute[3]);
+            }
+            return t;
+        };
+
+        ggml_tensor * q = create_permuted(GGML_TYPE_F32, hs + q_head_padding, nb, nh*gqa, n_stream, false);
+        if (q_head_padding > 0) {
+            ggml_set_name(q, "q_padded");
+            const size_t q_voffs = (q_head_padding == 4 && !poison_masked) ? sizeof(float) : 0;
+            q = ggml_view_4d(ctx, q, hs, q->ne[1], q->ne[2], q->ne[3], q->nb[1], q->nb[2], q->nb[3], q_voffs);
+        }
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = create_permuted(type_KV, hs, kv, nh, n_stream, kv_view);
+        ggml_set_name(k, "k");
+
+        ggml_tensor * v = nullptr;
+        if (v_is_view_of_k) {
+            v = ggml_view_4d(ctx, k, hs, kv, nh, n_stream, k->nb[1], k->nb[2], k->nb[3], 0);
+        } else {
+            v = create_permuted(type_KV, hs, kv, nh, n_stream, kv_view);
+        }
+        ggml_set_name(v, "v");
+
+        ggml_tensor * m = nullptr;
+        if (mask) {
+            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, mask_padded ? GGML_PAD(nb, 32) : nb, mask_heads, n_stream);
+            ggml_set_name(m, "m");
+        }
+
+        ggml_tensor * tk = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, top_k, nb, 1, top_k_streams);
+        ggml_set_name(tk, "top_k");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) hs), 0.0f, logit_softcap);
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+            ggml_set_name(s, "s");
+            ggml_flash_attn_ext_set_sinks(out, s);
+        }
+        ggml_flash_attn_ext_set_top_k(out, tk);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0xFA57);
+        const int64_t poison_row = kv > 1 ? kv - 1 : -1;
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> idx((size_t) ggml_nelements(t));
+                std::uniform_int_distribution<int32_t> dis(0, (int32_t) kv - 1);
+                for (int64_t st = 0; st < top_k_streams; ++st) {
+                    for (int64_t q = 0; q < nb; ++q) {
+                        for (int64_t j = 0; j < top_k; ++j) {
+                            int32_t v_idx = dis(gen);
+                            if (poison_masked && j % 31 == 0) {
+                                v_idx = (j % 62 == 0) ? -1 : (int32_t) kv + 3;
+                            } else if (poison_masked && mask && poison_row >= 0 && j % 17 == 1) {
+                                v_idx = (int32_t) poison_row;
+                            }
+                            idx[(size_t) ((st * nb + q) * top_k + j)] = v_idx;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> data((size_t) ggml_nelements(t));
+                for (int64_t b = 0; b < t->ne[3]; ++b) {
+                    for (int64_t h = 0; h < t->ne[2]; ++h) {
+                        for (int64_t q = 0; q < t->ne[1]; ++q) {
+                            const int64_t cutoff = std::max<int64_t>(1, kv - (nb - std::min<int64_t>(q, nb - 1)));
+                            for (int64_t k_i = 0; k_i < t->ne[0]; ++k_i) {
+                                const size_t pos = (size_t) (((b*t->ne[2] + h)*t->ne[1] + q)*t->ne[0] + k_i);
+                                bool masked = false;
+                                if (mask_row && q == 0) {
+                                    masked = true;
+                                } else if (poison_masked && k_i == poison_row) {
+                                    masked = true;
+                                } else if (mask_heads > 1) {
+                                    masked = ((k_i + q + h) % 5 == 0) || (k_i >= cutoff);
+                                } else {
+                                    masked = (k_i >= cutoff) || ((k_i + 3*q + b) % 7 == 0);
+                                }
+                                const float bias = 0.125f * (float) ((k_i + 3*q + 5*h + 7*b) % 9 - 4);
+                                data[pos] = ggml_fp32_to_fp16(masked ? -INFINITY : bias);
+                            }
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+
+        // Poison the always-masked KV row with NaN in F16 caches to catch mask-leak bugs.
+        if (poison_masked && mask && poison_row >= 0 && type_KV == GGML_TYPE_F16) {
+            const uint16_t f16_nan = 0x7e00u;
+            std::vector<uint16_t> nan_row((size_t) hs, f16_nan);
+            for (const char * nm : { "k", "v" }) {
+                ggml_tensor * kv_t = ggml_get_tensor(ctx, nm);
+                if (!kv_t) {
+                    continue;
+                }
+                for (int64_t i3 = 0; i3 < kv_t->ne[3]; ++i3) {
+                    for (int64_t i2 = 0; i2 < kv_t->ne[2]; ++i2) {
+                        const size_t offs = (size_t) (i3*kv_t->nb[3] + i2*kv_t->nb[2] + poison_row*kv_t->nb[1]);
+                        ggml_backend_tensor_set(kv_t, nan_row.data(), offs, nan_row.size()*sizeof(uint16_t));
+                    }
+                }
+            }
+        }
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -16173,6 +16360,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 512));
+
+    // direct sparse-index-list FA (src[8] = top_k, wave64 DK=256 F16 K/V + CPU fallback)
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 4096, 2048,  64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 4096, 2048, 512, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 4096, 2048,   1, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1, 16, 4096, 2048,  64, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  1,  512,    1,   7, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  3,  512,   13,   7, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 2,  5, 1024,  257,  17, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 2,  5, 1024,   63,   9, 2, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, false, 1, false, false,  0.0f, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  2, false, false,  0.0f, true,  true));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  1, true,  true,  30.0f, true,  true));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  1, false, false,  0.0f, false, true, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  1, false, false,  0.0f, false, true, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0));
+    // fallback / unsupported guard checks (cleanly refused on Metal, pass on CPU)
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4,  512,   64,   7, 1, 1, true,  1, false, false,  0.0f, false, false, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(128, 1,  4,  512,   64,   7, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4,  512,   64,   7, 1, 1, true,  1, false, false,  0.0f, false, false, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, true,  512));
 

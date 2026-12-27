@@ -153,6 +153,7 @@
 #define FC_MOE_W64                     2800
 #define FC_FLASH_ATTN_EXT_AMD          2900
 #define FC_DENSE_GU_W64                3000
+#define FC_FLASH_ATTN_EXT_PREFILL_SPARSE 3100
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -691,6 +692,47 @@ typedef struct {
     int32_t  dv;
     int32_t  nwg;
 } ggml_metal_kargs_flash_attn_ext_reduce_w64;
+
+typedef struct {
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    uint64_t nbk1;
+    uint64_t nbk3;
+
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    int32_t  nek3;
+    int32_t  n_top_k;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    int32_t  gqa;
+    int32_t  n_kv_batch_div;
+    int32_t  n_q_tiles;
+    int32_t  nwg;
+    int32_t  has_mask;
+    int32_t  has_sinks;
+
+    float    scale;
+    float    logit_softcap;
+} ggml_metal_kargs_flash_attn_ext_prefill_sparse_w64;
 
 typedef struct {
     int32_t  ne00;

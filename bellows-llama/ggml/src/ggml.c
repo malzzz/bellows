@@ -5855,7 +5855,7 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     const struct ggml_tensor * bias      = a->src[6];
     const struct ggml_tensor * bias_idxs = a->src[7];
 
-    if (!q || !k || !a->src[2] || !mask) {
+    if (!q || !k || !a->src[2] || !mask || a->src[8] != NULL) {
         return false;
     }
     if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)) {
@@ -5917,6 +5917,30 @@ void ggml_flash_attn_ext_add_indexed_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
+}
+
+void ggml_flash_attn_ext_set_top_k(
+        struct ggml_tensor * a,
+        struct ggml_tensor * top_k) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    if (!top_k) {
+        a->src[8] = NULL;
+        return;
+    }
+
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * k = a->src[1];
+    GGML_ASSERT(a->src[5] == NULL && "flash_attn_ext top_k is incompatible with kv_rows");
+    GGML_ASSERT(a->src[6] == NULL && a->src[7] == NULL && "flash_attn_ext top_k is incompatible with bias");
+    GGML_ASSERT(a->src[3] == NULL || a->src[3]->ne[0] >= k->ne[1]);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(top_k->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(top_k->ne[0] > 0);
+    GGML_ASSERT(top_k->ne[1] == q->ne[1]);
+    GGML_ASSERT(top_k->ne[2] == 1);
+    GGML_ASSERT(top_k->ne[3] > 0 && q->ne[3] % top_k->ne[3] == 0);
+
+    a->src[8] = top_k;
 }
 
 // ggml_flash_attn_back
@@ -8081,6 +8105,7 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_FLASH_ATTN_EXT: {
             GGML_ASSERT(!tensor->src[4] && "backward pass for flash attention sinks not implemented");
+            GGML_ASSERT(!tensor->src[8] && "backward pass for flash attention top_k not implemented");
             struct ggml_tensor * src3 = tensor->src[3];
             const size_t isrc3 = src3 ? ggml_hash_find(hash_set, src3) : (size_t) -1;
             const bool src3_needs_grads = src3 && isrc3 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc3) && grads_needed[isrc3];
