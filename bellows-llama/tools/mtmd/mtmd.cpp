@@ -275,6 +275,7 @@ enum mtmd_pos_type {
     MTMD_POS_TYPE_HUNYUANVL, // HunyuanVL mrope + BOI/EOI/newline layout with XD-RoPE dim-3
     MTMD_POS_TYPE_SENSENOVA_U1, // U1 uses zero-based H/W and one temporal position per image
     MTMD_POS_TYPE_CANVAS,    // MiniCPM-V 4.7: overview + slices in one chunk, sharing one 2D canvas (see mtmd_image_tokens::canvas_tile_grid)
+    MTMD_POS_TYPE_LING3VL,   // one temporal position per image, H/W centered on it
     MTMD_POS_TYPE_COUNT,     // for validation
 };
 
@@ -1126,7 +1127,6 @@ struct mtmd_context {
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
             case PROJECTOR_TYPE_QWEN25VL:
-            case PROJECTOR_TYPE_LING3VL:
             case PROJECTOR_TYPE_MIMOVL:
             case PROJECTOR_TYPE_MAGEVL:
                 {
@@ -1134,6 +1134,12 @@ struct mtmd_context {
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
+                } break;
+            case PROJECTOR_TYPE_LING3VL:
+                {
+                    img_beg = "<|vision_start|>";
+                    img_end = "<|vision_end|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_ling3vl>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_MINIMAX_M3:
                 {
@@ -1851,9 +1857,14 @@ struct mtmd_tokenizer {
 
         auto merged_bitmaps = mtmd_group_mergeable_bitmaps(parts, n_merge_frames);
 
+        const bool ling = ctx->ctx_v && ctx->proj_type_v() == PROJECTOR_TYPE_LING3VL;
+        bool after_ling_image = false;
         size_t i_bm = 0;
         for (const auto & p : parts) {
             if (p.bitmap != nullptr) {
+                if (after_ling_image) {
+                    add_text("\n", false);
+                }
                 if (i_bm >= merged_bitmaps.size()) {
                     LOG_ERR("%s: error: number of bitmaps (%zu) does not match number of markers (%zu)\n",
                             __func__, merged_bitmaps.size(), parts.size() - 1);
@@ -1864,9 +1875,14 @@ struct mtmd_tokenizer {
                 if (res != 0) {
                     return res;
                 }
-            } else {
-                add_text(p.text, p.parse_special);
+                after_ling_image = ling && !bmps[0]->is_audio && !bmps[0]->is_voice && !bmps[0]->is_video;
+            } else if (!after_ling_image || !p.text.empty()) {
+                add_text(after_ling_image ? "\n" + p.text : p.text, p.parse_special);
+                after_ling_image = false;
             }
+        }
+        if (after_ling_image) {
+            add_text("\n", false);
         }
 
         if (vocab != nullptr) {
@@ -1982,7 +1998,8 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
+                const bool video_frame = bmp->is_video_frame() || (bmp->is_video && ctx->proj_type_v() == PROJECTOR_TYPE_LING3VL);
+                mtmd_image_preproc_out tmp_preproc_out = video_frame
                     ? ctx->image_preproc->preprocess_video_frame(img_u8)
                     : ctx->image_preproc->preprocess(img_u8);
 
@@ -2138,6 +2155,10 @@ struct mtmd_tokenizer {
                 // zero-based and the whole image occupies one temporal position.
                 if (ctx->proj_type_v() == PROJECTOR_TYPE_SENSENOVA_U1) {
                     image_tokens->pos = MTMD_POS_TYPE_SENSENOVA_U1;
+                }
+                // Ling 3 VL: like U1 one temporal position per image, but H/W are centered on it
+                else if (ctx->proj_type_v() == PROJECTOR_TYPE_LING3VL && ctx->pos_type == MTMD_POS_TYPE_MROPE) {
+                    image_tokens->pos = MTMD_POS_TYPE_LING3VL;
                 }
                 // HunyuanVL wraps the image grid with BOI/EOI and adds one newline per row,
                 // and uses XD-RoPE (dim-3 = image index). Override the position type so that
@@ -5270,6 +5291,16 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
             {
                 pos = mtmd_canvas_decoder_pos(image_tokens, pos_0, i);
             } break;
+        case MTMD_POS_TYPE_LING3VL:
+            {
+                // the fields are unsigned, negative positions are read back as llama_pos
+                const llama_pos nx = image_tokens->nx;
+                const llama_pos ny = image_tokens->ny;
+                pos.t = pos_0;
+                pos.x = pos_0 + (llama_pos) i % nx - (nx - 1)/2;
+                pos.y = pos_0 + (llama_pos) i / nx - (ny - 1)/2;
+                pos.z = 0;
+            } break;
         default:
             GGML_ABORT("invalid position type");
     }
@@ -5287,6 +5318,7 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
         case MTMD_POS_TYPE_NORMAL:
             return image_tokens->n_tokens();
         case MTMD_POS_TYPE_SENSENOVA_U1:
+        case MTMD_POS_TYPE_LING3VL:
             return 1;
         case MTMD_POS_TYPE_HUNYUANVL:
             // HunyuanVL: the sequential (dim-0) position advances by the full token count
@@ -5307,6 +5339,20 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
 }
 
 // test function
+
+mtmd_input_chunk * mtmd_test_create_ling3vl_image(uint32_t nx, uint32_t ny) {
+    mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+    image_tokens->nx  = nx;
+    image_tokens->ny  = ny;
+    image_tokens->pos = MTMD_POS_TYPE_LING3VL;
+    image_tokens->batch_f32.entries.resize(1);
+    return new mtmd_input_chunk{
+        MTMD_INPUT_CHUNK_TYPE_IMAGE,
+        {}, // text tokens
+        std::move(image_tokens),
+        nullptr, // audio tokens
+    };
+}
 
 mtmd_input_chunks * mtmd_test_create_input_chunks() {
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
