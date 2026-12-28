@@ -1579,10 +1579,26 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     }
     const bool hold_dst = fuse == 1;
 
-    static int fused_exchange = -1;
-    if (fused_exchange < 0) {
-        const char * s = getenv("TOSH_MGPU_FUSED_EXCHANGE_DISABLE");
-        fused_exchange = (s != NULL && s[0] != '\0' && strcmp(s, "0") != 0) ? 0 : 1;
+    // Hierarchical Phase 2 defaults to acyclic split-CB exchange (avoids cyclic cross-device
+    // SIGNAL+WAIT inside one CB in IOAccelEventMachine2), while flat butterfly keeps fused
+    // exchange + fb_residual enabled unless explicitly disabled.
+    static int hier_fused_exchange = -1;
+    static int flat_fused_exchange = -1;
+    if (hier_fused_exchange < 0) {
+        const char * s_dis = getenv("TOSH_MGPU_FUSED_EXCHANGE_DISABLE");
+        const char * s_en  = getenv("TOSH_MGPU_FUSED_EXCHANGE");
+        if (s_dis != NULL && s_dis[0] != '\0') {
+            const int v = (strcmp(s_dis, "0") == 0) ? 1 : 0;
+            hier_fused_exchange = v;
+            flat_fused_exchange = v;
+        } else if (s_en != NULL && s_en[0] != '\0') {
+            const int v = (strcmp(s_en, "0") != 0) ? 1 : 0;
+            hier_fused_exchange = v;
+            flat_fused_exchange = v;
+        } else {
+            hier_fused_exchange = 0;
+            flat_fused_exchange = 1;
+        }
     }
 
     // Decode batches reduce in one round: every card pushes its partial into every partner's
@@ -1703,7 +1719,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                     view_tmp(comm_ctx->leaders[j], 1);
                 }
             }
-            if (fused_exchange) {
+            if (hier_fused_exchange) {
                 for (size_t j = 0; j < 2; ++j) {
                     const size_t self = comm_ctx->leaders[j];
                     const size_t peer = comm_ctx->leaders[j ^ 1];
@@ -1781,7 +1797,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     // Every exchange of a step must read the partner's tensor before its own add rewrites it,
     // so the copies all go out before any of the adds.
     for (size_t offset = offset_max; offset >= 1; offset /= 2) {
-        if (fused_exchange && prefer_events) {
+        if (flat_fused_exchange && prefer_events) {
             comm_ctx->seq_round++;
             const uint64_t seq_round = comm_ctx->seq_round;
             bool ok = true;
