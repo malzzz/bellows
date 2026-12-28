@@ -385,7 +385,14 @@ llama_context::llama_context(
 
         // draft reads the concatenated target layer features
         if (model.arch == LLM_ARCH_DFLASH && params.ctx_other) {
-            const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
+            const auto & model_tgt = params.ctx_other->get_model();
+            const auto & hparams_tgt = model_tgt.hparams;
+            if (hparams.swa_by_rows &&
+                    (model_tgt.arch != LLM_ARCH_BAILINGMOE3 || !model_tgt.tok_embd || !model_tgt.output ||
+                     model_tgt.vocab.n_tokens() != model.vocab.n_tokens() ||
+                     (hparams_tgt.use_mrope() && hparams_tgt.rope_sections != hparams.rope_sections))) {
+                throw std::runtime_error("Ling DSpark requires a BailingMoE3 target with matching vocabulary and M-RoPE sections");
+            }
 
             for (const auto id : model.target_layer_ids) {
                 if (id < 0 || (uint32_t) id > hparams_tgt.n_layer()) {
@@ -4883,7 +4890,7 @@ private:
 size_t llama_context::state_get_size() {
     llama_io_write_dummy io(false);
     try {
-        return state_write_data(io);
+        return state_write_data(io, /* size_only */ true);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
         return 0;
@@ -4919,7 +4926,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(io, seq_id, flags);
+        return state_seq_write_data(io, seq_id, flags, /* size_only */ true);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
         return 0;
@@ -5119,7 +5126,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     return res;
 }
 
-size_t llama_context::state_write_data(llama_io_write_i & io) {
+size_t llama_context::state_write_data(llama_io_write_i & io, bool size_only) {
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -5132,6 +5139,9 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     }
 
     if (memory != nullptr) {
+        if (!size_only && model.arch == LLM_ARCH_BAILINGMOE3 && memory_update(false)) {
+            synchronize();
+        }
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
     }
@@ -5165,8 +5175,11 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     return io.n_bytes();
 }
 
-size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, bool size_only) {
     if (memory) {
+        if (!size_only && model.arch == LLM_ARCH_BAILINGMOE3 && memory_update(false)) {
+            synchronize();
+        }
         memory->state_write(io, seq_id, flags);
     }
 

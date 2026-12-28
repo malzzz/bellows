@@ -82,7 +82,7 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
-    // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
+    // Whether pools are kpool consecutive cells in sequence order instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
@@ -119,6 +119,8 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    friend class llama_memory_hybrid_idx_context;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
@@ -127,7 +129,13 @@ private:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
 
+    const bool ling_kpool;
     const std::unique_ptr<llama_kv_cache> mem_idx;
+    bool ling_kpool_cache_dirty = false;
+
+    // In Ling's indexer cache, cells with equal positions are sorted by insertion order.
+    std::vector<std::vector<uint64_t>> cell_order;
+    uint64_t last_cell_order = 0;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -210,6 +218,7 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool        () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new    () const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    bool     kpool_overlapping  () const;
     uint32_t get_n_kpool_seq_max() const; // Max complete pools in any sequence present in this ubatch.
     void     set_n_kpool_seq_max(uint32_t n); // Reserve-only override for below-bound graph pre-allocation.
     bool     get_kpool_ub_contiguous() const; // True when every ubatch sequence has strictly contiguous unique positions.

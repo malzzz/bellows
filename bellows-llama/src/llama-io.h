@@ -14,6 +14,8 @@ public:
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
+    virtual bool layout_only() const { return false; }
+
     // rows of an f32 tensor stored as `type`
     virtual void write_tensor_quantized(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type, int64_t n_per_row);
 

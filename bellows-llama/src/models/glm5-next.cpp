@@ -290,6 +290,10 @@ static bool glm5_next_dsa_below_bound(
         set_reason("unsupported_layout");
         return false;
     }
+    if (mctx_hyb->kpool_overlapping()) {
+        set_reason("overlapping");
+        return false;
+    }
     if (mctx_hyb->get_n_kpool_seq_max() > top_pools) {
         set_reason("above_budget");
         return false;
@@ -338,7 +342,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch, new_pool_pos);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -363,15 +367,17 @@ public:
         // The scatter mask shape follows n_kv.
         res &= n_kv  == new_n_kv;
         res &= n_new == std::max(mctx->get_n_kpool_new(), 1u);
+        res &= (new_pool_rep == nullptr) == mctx->kpool_overlapping();
 
         if (below_bound && res) {
             res &= n_kv_max == glm5_next_dsa_n_kv_max(params.model->hparams, new_below, new_dense, new_n_kv, n_sel);
         }
 
         if (!below_bound && res) {
-            res &= pool_cells->ne[0] == mctx->get_n_kpool();
-            res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
-            res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
+            res &= pool_idxs->ne[1] == mctx->get_n_kpool();
+            res &= (pool_cells == nullptr) == mctx->kpool_overlapping();
+            res &= pool_mask->ne[1] == params.ubatch.n_tokens;
+            res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
         }
 
         if (res && glm5_next_c3_stats()) {
@@ -392,6 +398,7 @@ public:
     // n_new is never below 1, see build_inp_kpool
     ggml_tensor * new_pool_idxs = nullptr; // I32     [kpool*n_new]    members of the pools completed this ubatch
     ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into
+    ggml_tensor * new_pool_pos  = nullptr; // I32     [4*n_new]        M-RoPE position of each new pool's first member, only if the pooled keys are rotated
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -406,7 +413,7 @@ public:
 };
 
 llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::build_inp_kpool(
-        const llama_memory_hybrid_idx_context * mctx_hyb, bool is_mtp) {
+        const llama_memory_hybrid_idx_context * mctx_hyb, bool is_mtp, bool rope_pooled) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
@@ -445,16 +452,18 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     inp->n_kv_max = glm5_next_dsa_n_kv_max(hparams, below_bound, dense_fa, n_kv, (uint32_t) n_sel);
 
     if (!below_bound) {
-        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        if (!mctx_hyb->kpool_overlapping()) {
+            inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+            ggml_set_input(inp->pool_cells);
+            ggml_build_forward_expand(gf, inp->pool_cells);
+        }
         inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
         inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-        ggml_set_input(inp->pool_cells);
         ggml_set_input(inp->pool_idxs);
         ggml_set_input(inp->pool_mask);
         ggml_set_input(inp->tail_idxs);
 
-        ggml_build_forward_expand(gf, inp->pool_cells);
         ggml_build_forward_expand(gf, inp->pool_idxs);
         ggml_build_forward_expand(gf, inp->pool_mask);
         ggml_build_forward_expand(gf, inp->tail_idxs);
@@ -471,8 +480,14 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_new);
     ggml_set_input(inp->new_pool_idxs);
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
-    inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
-    ggml_set_input(inp->new_pool_rep);
+    if (!mctx_hyb->kpool_overlapping()) {
+        inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
+        ggml_set_input(inp->new_pool_rep);
+    }
+    if (rope_pooled) {
+        inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_new);
+        ggml_set_input(inp->new_pool_pos);
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -1045,7 +1060,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
 ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
-        const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il) {
+        const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il,
+        ggml_tensor * inp_pos, const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *)> & rope) {
 
     const auto * mctx_lid = mctx_hyb->get_idx();
 
@@ -1053,13 +1069,22 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     const int64_t n_embd_indexer = hparams.indexer_head_size;
     const int64_t kpool          = hparams.indexer_kpool;
     const int64_t n_new          = inp_kpool->n_new;
+    const bool    csa            = inp_kpool->new_pool_pos != nullptr;
+    GGML_ASSERT(!csa || (inp_pos && rope));
 
     // Per-token key and pool gate scores, cached together on every layer even below bound
     ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, cur);
-    ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
+    if (!csa) {
+        ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
+    }
     cb(ik, "indexer_k", il);
 
-    ggml_tensor * ig = build_lora_mm(layer.indexer_kpool_gate, cur);
+    ggml_tensor * ig = layer.indexer_kpool_gate
+        ? build_lora_mm(layer.indexer_kpool_gate, cur)
+        : ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_indexer, n_tokens), 0.0f); // mean pooling
+    if (ig->ne[0] == 1 && n_embd_indexer > 1) {
+        ig = ggml_repeat_4d(ctx0, ig, n_embd_indexer, n_tokens, 1, 1); // one gate for all channels
+    }
     cb(ig, "indexer_gate", il);
 
     // Cache rows store key | gate | pooled; hoist the zero pad per layer device to avoid cross-GPU copies in -sm layer
@@ -1078,45 +1103,82 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    // Pool the entries completed by this ubatch. The last one is a dummy when the ubatch completes none.
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_idxs);
-    rows = ggml_reshape_3d(ctx0, rows, 2*n_embd_indexer, kpool, n_new);
+    auto pool = [&](ggml_tensor * idxs, ggml_tensor * pos, int64_t count) {
+        ggml_tensor * rows = kpool_cache.gather_key_gate(idxs);
+        rows = ggml_reshape_3d(ctx0, rows, 2*n_embd_indexer, kpool, count);
 
-    ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], 0);
-    ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
+        ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, count, rows->nb[1], rows->nb[2], 0);
+        ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, count, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
 
-    ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
-    logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, head_dim, n_new]
-    // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
-    ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*n_new));
-    probs = ggml_reshape_3d(ctx0, probs, kpool, n_embd_indexer, n_new);
+        ggml_tensor * logits = layer.indexer_kpool_ape ? ggml_add(ctx0, pg, layer.indexer_kpool_ape) : pg;
+        logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, head_dim, count]
+        // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
+        ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*count));
+        probs = ggml_reshape_3d(ctx0, probs, kpool, n_embd_indexer, count);
 
-    pk = ggml_cont(ctx0, ggml_permute(ctx0, pk, 1, 0, 2, 3));
-    ggml_tensor * pooled_new = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk)); // [1, head_dim, n_new]
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_embd_indexer, n_new);
-    cb(pooled_new, "indexer_pool_k_new", il);
+        pk = ggml_cont(ctx0, ggml_permute(ctx0, pk, 1, 0, 2, 3));
+        ggml_tensor * pooled_new = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk));
+        if (csa) {
+            pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_embd_indexer, count);
+            pooled_new = build_norm(pooled_new, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
+            pooled_new = rope(ggml_reshape_3d(ctx0, pooled_new, n_embd_indexer, 1, count), pos);
+        }
+        pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_embd_indexer, count);
+        cb(pooled_new, "indexer_pool_k_new", il);
+        return pooled_new;
+    };
 
-    // scatter the fresh pooled keys into their rep rows; below the bound all visible cells are selected
-    // directly by the causal attention mask, so scoring, ranking and mask scatter are omitted
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // The reserve graph can re-pool every cell after a restore. Bound its raw gathers as well as those at decode.
+    const int64_t tile = csa ? 16384 : n_new;
+    ggml_tensor * pooled = nullptr;
+    for (int64_t offset = 0; offset < n_new; offset += tile) {
+        const int64_t count = std::min(tile, n_new - offset);
+        auto * idxs = inp_kpool->new_pool_idxs;
+        auto * pos  = inp_kpool->new_pool_pos;
+        auto * rep  = inp_kpool->new_pool_rep;
+        if (count != n_new) {
+            idxs = ggml_view_1d(ctx0, idxs, kpool*count, kpool*offset*sizeof(int32_t));
+            if (pos) {
+                pos = ggml_view_2d(ctx0, pos, count, 4, n_new*sizeof(int32_t), offset*sizeof(int32_t));
+                pos = ggml_reshape_1d(ctx0, ggml_cont(ctx0, pos), 4*count);
+            }
+            if (rep) {
+                rep = ggml_view_1d(ctx0, rep, count, offset*sizeof(int64_t));
+            }
+        }
+        auto * pooled_new = pool(idxs, pos, count);
+        if (rep) {
+            ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, rep));
+        } else {
+            pooled = pooled ? ggml_concat(ctx0, pooled, pooled_new, 1) : pooled_new;
+            ggml_build_forward_expand(gf, pooled);
+        }
+    }
     if (inp_kpool->below_bound) {
         return nullptr;
     }
 
-    const int64_t n_pool = inp_kpool->pool_cells->ne[0];
+    const int64_t n_pool = inp_kpool->pool_idxs->ne[1];
 
     ggml_tensor * iq = build_lora_mm(layer.indexer_attn_q_b, qr);
     iq = ggml_reshape_3d(ctx0, iq, n_embd_indexer, n_indexer_head, n_tokens);
+    if (csa) {
+        iq = rope(iq, inp_pos);
+    }
     cb(iq, "indexer_q", il);
 
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    if (inp_kpool->pool_cells) {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    }
     pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
     cb(pooled, "indexer_pool_k", il);
 
     ggml_tensor * sel_idx = nullptr;
     {
         ggml_tensor * weights = build_lora_mm(layer.indexer_proj, cur);
-        weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
+        if (!csa) {
+            weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
+        }
         cb(weights, "indexer_weights", il);
 
         ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
@@ -1189,6 +1251,10 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     cb(sel, "indexer_sel", il);
 
     return sel;
+}
+
+int64_t llama_model_glm5_next::graph::kpool_n_sel(const llm_graph_input_kpool * inp_kpool) {
+    return inp_kpool->n_sel;
 }
 
 // Nope MLA layer with sparse attention over the indexer selection
