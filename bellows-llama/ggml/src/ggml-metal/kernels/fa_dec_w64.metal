@@ -86,8 +86,9 @@ kernel void kernel_flash_attn_ext_gqa_w64(
         }
     }
 
-    // 192/128 models without QK-norm can exceed half range in unscaled Q.K; keep Q and dot in f32
-    constexpr bool FP32_QK = (DK == 192 && DV == 128);
+    // 192/128 (no QK-norm) and 640 (WHT-rotated absorbed MLA TurboQuant) can lose precision or
+    // exceed half range in unscaled Q.K; keep Q and dot in f32 (matches fa_prefill_sparse_w64).
+    constexpr bool FP32_QK = (DK == 192 && DV == 128) || (DK == 640);
     using q_vec_t = typename conditional<FP32_QK, float4, half4>::type;
 
     q_vec_t myq[NCK];
@@ -594,6 +595,37 @@ kernel void kernel_flash_attn_ext_reduce_w64(
         }
         d4[lane]      = acc0;
         d4[lane + 64] = acc1;
+    } else if (dv == 640) {
+        device const float4 * po4 = (device const float4 *) part_o;
+        device       float4 * d4  = (device       float4 *) dst_f;
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        float4 acc2 = float4(0.0f);
+        for (int sp = 0; sp < n0; ++sp) {
+            const float w = simd_shuffle(w_lo, (ushort) sp);
+            if (w > 0.0f) {
+                acc0 = fma(w, po4[sp * 160 + lane],      acc0);
+                acc1 = fma(w, po4[sp * 160 + lane + 64], acc1);
+                if (lane < 32) {
+                    acc2 = fma(w, po4[sp * 160 + lane + 128], acc2);
+                }
+            }
+        }
+        for (int sp = 64; sp < nwg; ++sp) {
+            const float w = simd_shuffle(w_hi, (ushort) (sp - 64));
+            if (w > 0.0f) {
+                acc0 = fma(w, po4[sp * 160 + lane],      acc0);
+                acc1 = fma(w, po4[sp * 160 + lane + 64], acc1);
+                if (lane < 32) {
+                    acc2 = fma(w, po4[sp * 160 + lane + 128], acc2);
+                }
+            }
+        }
+        d4[lane]      = acc0;
+        d4[lane + 64] = acc1;
+        if (lane < 32) {
+            d4[lane + 128] = acc2;
+        }
     } else if (dv == 64) {
         float acc = 0.0f;
         for (int sp = 0; sp < n0; ++sp) {

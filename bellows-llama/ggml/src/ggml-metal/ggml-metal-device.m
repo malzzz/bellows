@@ -3795,12 +3795,21 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (!ggml_is_contiguous(op) || op->type != GGML_TYPE_F32) {
                     return false;
                 }
-                if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+                if (q->type != GGML_TYPE_F32 || k->type != v->type) {
+                    return false;
+                }
+                const bool kv_f16    = (k->type == GGML_TYPE_F16);
+                const bool kv_turbo4 = (k->type == GGML_TYPE_TURBO4_0);
+                if (!kv_f16 && !kv_turbo4) {
+                    return false;
+                }
+                if (kv_turbo4 && getenv("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE") != NULL) {
                     return false;
                 }
                 const bool sp_256 = (q->ne[0] == 256 && k->ne[0] == 256 && v->ne[0] == 256 && op->ne[0] == 256);
-                const bool sp_576 = (q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512 && op->ne[0] == 512);
-                if (!sp_256 && !sp_576) {
+                const bool sp_576 = kv_f16 && (q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512 && op->ne[0] == 512);
+                const bool sp_640 = kv_turbo4 && (q->ne[0] == 640 && k->ne[0] == 640 && v->ne[0] == 640 && op->ne[0] == 640);
+                if (!sp_256 && !sp_576 && !sp_640) {
                     return false;
                 }
                 if (q->ne[1] <= 0 || q->ne[1] >= 65536 || k->ne[1] <= 0 || k->ne[1] > INT32_MAX || k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2]) {
@@ -3809,8 +3818,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (q->ne[2] <= 0 || q->ne[2] > INT32_MAX || k->ne[2] <= 0 || (q->ne[2] % k->ne[2]) != 0) {
                     return false;
                 }
-                const int64_t bq_sp        = sp_576 ? 2 : 4;
-                const int64_t bk_sp        = sp_576 ? 4 : 8;
+                const int64_t bq_sp        = (sp_576 || sp_640) ? 2 : 4;
+                const int64_t bk_sp        = (sp_576 || sp_640) ? 4 : 8;
                 const int64_t gqa_sp       = q->ne[2] / k->ne[2];
                 const int64_t n_q_tiles_sp = (gqa_sp + bq_sp - 1) / bq_sp;
                 if (n_q_tiles_sp > INT32_MAX / q->ne[1]) {
@@ -3860,12 +3869,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     (q_voffs % 16) != 0 || (q->data != NULL && ((uintptr_t) q->data % 16) != 0)) {
                     return false;
                 }
-                if (k->nb[0] != sizeof(ggml_fp16_t) || (k->nb[1] % 16) != 0 || (k->nb[2] % 16) != 0 || (k->nb[3] % 16) != 0 ||
-                    (k_voffs % 16) != 0 || (k->data != NULL && ((uintptr_t) k->data % 16) != 0)) {
+                const size_t kv_nb0   = ggml_type_size(k->type);
+                const size_t kv_align = kv_turbo4 ? 4 : 16;
+                if (k->nb[0] != kv_nb0 || (k->nb[1] % kv_align) != 0 || (k->nb[2] % kv_align) != 0 || (k->nb[3] % kv_align) != 0 ||
+                    (k_voffs % kv_align) != 0 || (k->data != NULL && ((uintptr_t) k->data % kv_align) != 0)) {
                     return false;
                 }
-                if (v->nb[0] != sizeof(ggml_fp16_t) || (v->nb[1] % 16) != 0 || (v->nb[2] % 16) != 0 || (v->nb[3] % 16) != 0 ||
-                    (v_voffs % 16) != 0 || (v->data != NULL && ((uintptr_t) v->data % 16) != 0)) {
+                if (v->nb[0] != kv_nb0 || (v->nb[1] % kv_align) != 0 || (v->nb[2] % kv_align) != 0 || (v->nb[3] % kv_align) != 0 ||
+                    (v_voffs % kv_align) != 0 || (v->data != NULL && ((uintptr_t) v->data % kv_align) != 0)) {
                     return false;
                 }
                 if ((top_k->nb[1] % 4) != 0 || (top_k->nb[3] % 4) != 0 ||

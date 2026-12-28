@@ -11463,19 +11463,35 @@ struct test_flash_attn_ext_top_k : public test_case {
             }
         }
 
-        // Poison the always-masked KV row with NaN in F16 caches to catch mask-leak bugs.
-        if (poison_masked && mask && poison_row >= 0 && type_KV == GGML_TYPE_F16) {
+        // Poison the always-masked KV row with NaN in F16 / TURBO4_0 caches to catch mask-leak bugs.
+        if (poison_masked && mask && poison_row >= 0 && (type_KV == GGML_TYPE_F16 || type_KV == GGML_TYPE_TURBO4_0)) {
             const uint16_t f16_nan = 0x7e00u;
             for (const char * nm : { "k", "v" }) {
                 ggml_tensor * kv_t = ggml_get_tensor(ctx, nm);
-                if (!kv_t) {
+                if (!kv_t || kv_t->view_src != nullptr) {
                     continue;
                 }
-                std::vector<uint16_t> nan_row((size_t) kv_t->ne[0], f16_nan);
-                for (int64_t i3 = 0; i3 < kv_t->ne[3]; ++i3) {
-                    for (int64_t i2 = 0; i2 < kv_t->ne[2]; ++i2) {
-                        const size_t offs = (size_t) (i3*kv_t->nb[3] + i2*kv_t->nb[2] + poison_row*kv_t->nb[1]);
-                        ggml_backend_tensor_set(kv_t, nan_row.data(), offs, nan_row.size()*sizeof(uint16_t));
+                if (type_KV == GGML_TYPE_F16) {
+                    std::vector<uint16_t> nan_row((size_t) kv_t->ne[0], f16_nan);
+                    for (int64_t i3 = 0; i3 < kv_t->ne[3]; ++i3) {
+                        for (int64_t i2 = 0; i2 < kv_t->ne[2]; ++i2) {
+                            const size_t offs = (size_t) (i3*kv_t->nb[3] + i2*kv_t->nb[2] + poison_row*kv_t->nb[1]);
+                            ggml_backend_tensor_set(kv_t, nan_row.data(), offs, nan_row.size()*sizeof(uint16_t));
+                        }
+                    }
+                } else {
+                    const size_t blk_sz    = ggml_type_size(GGML_TYPE_TURBO4_0);
+                    const int64_t nblk     = kv_t->ne[0] / ggml_blck_size(GGML_TYPE_TURBO4_0);
+                    const size_t row_bytes = ggml_row_size(GGML_TYPE_TURBO4_0, kv_t->ne[0]);
+                    std::vector<uint8_t> nan_row(row_bytes, 0);
+                    for (int64_t b = 0; b < nblk; ++b) {
+                        std::memcpy(nan_row.data() + (size_t) b * blk_sz, &f16_nan, sizeof(uint16_t));
+                    }
+                    for (int64_t i3 = 0; i3 < kv_t->ne[3]; ++i3) {
+                        for (int64_t i2 = 0; i2 < kv_t->ne[2]; ++i2) {
+                            const size_t offs = (size_t) (i3*kv_t->nb[3] + i2*kv_t->nb[2] + poison_row*kv_t->nb[1]);
+                            ggml_backend_tensor_set(kv_t, nan_row.data(), offs, nan_row.size());
+                        }
                     }
                 }
             }
@@ -16386,6 +16402,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1, 16, 1024,  257,  17, 1, 1, true,  2, false, true,  30.0f, true,  true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0, 512));
     test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 2,  5, 1024,  257,  17, 2, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 512));
     test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1, 16, 1024,  257,  17, 1, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 2, 1, 3}, true, true,  4, 512));
+    // direct sparse-index-list FA (src[8] = top_k, wave64 TURBO4_0 DK=256/DV=256 and DK=640/DV=640 MLA)
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 4096, 2048,  64, 1, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_TURBO4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  2, true,  true,  30.0f, true,  true,  GGML_TYPE_TURBO4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 2,  5, 1024,  257,  17, 2, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_TURBO4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(640, 1, 16, 4096, 2051,  64, 1, 1, false, 1, false, false,  0.0f, false, true,  GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true,  0, 640));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(640, 1, 16, 4096, 2051,   1, 1, 1, false, 1, false, false,  0.0f, false, true,  GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true,  0, 640));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(640, 1, 64, 4096, 2051,   5, 1, 1, false, 1, false, false,  0.0f, false, true,  GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true,  0, 640));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(640, 1,  3,  512,   13,   7, 1, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, false, 0, 640));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(640, 1, 16, 1024,  257,  17, 1, 1, true,  2, false, true,  30.0f, true,  true,  GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true,  0, 640));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(640, 2,  5, 1024,  257,  17, 2, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, false, 0, 640));
+    // dense wave64 fa_dec_w64 DK=640 TURBO4_0 MLA decode/verify (kv >= 512 hits gqa_w64_dk640)
+    test_cases.emplace_back(new test_flash_attn_ext(640, 640, 1, { 8, 1}, 512,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true, 0));
+    test_cases.emplace_back(new test_flash_attn_ext(640, 640, 1, {16, 1}, 512,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, {0, 1, 2, 3}, true, true, 0));
     // fallback / unsupported guard checks (cleanly refused on Metal, pass on CPU)
     test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4,  512,   64,   7, 1, 1, true,  1, false, false,  0.0f, false, false, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 4));
     test_cases.emplace_back(new test_flash_attn_ext_top_k(128, 1,  4,  512,   64,   7, 1));

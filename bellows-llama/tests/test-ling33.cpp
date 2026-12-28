@@ -321,7 +321,7 @@ struct scoped_temp_file {
     scoped_temp_file & operator=(const scoped_temp_file &) = delete;
 };
 
-static std::string write_ling33_main_file(const ling33_dims & d, const char * tag, bool q8_kda = false) {
+static std::string write_ling33_main_file(const ling33_dims & d, const char * tag, ggml_type kda_wt = GGML_TYPE_F16) {
     auto gctx = make_ling33_gguf(d);
     gguf_context_ptr out(gguf_init_empty());
     gguf_set_kv(out.get(), gctx.get());
@@ -344,7 +344,6 @@ static std::string write_ling33_main_file(const ling33_dims & d, const char * ta
     const int64_t n_exp    = d.n_expert;
     const int64_t ff_exp   = d.n_ff_exp;
     const int64_t ff_sh    = d.n_ff_shexp;
-    const ggml_type kda_wt = q8_kda ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
 
     struct tdesc { std::string name; ggml_type type; std::vector<int64_t> ne; };
     std::vector<tdesc> descs = {
@@ -424,14 +423,14 @@ static std::string write_ling33_main_file(const ling33_dims & d, const char * ta
         ggml_set_name(t, td.name.c_str());
         const size_t n = ggml_nelements(t);
         const size_t start = std::hash<std::string>{}(td.name) % g_pool.size();
-        if (td.type == GGML_TYPE_Q8_0) {
+        if (td.type == GGML_TYPE_Q8_0 || td.type == GGML_TYPE_Q5_K) {
             std::vector<float> tmp(n);
             for (size_t k = 0; k < n; ++k) {
                 tmp[k] = g_pool[(start + k) % g_pool.size()];
             }
             const int64_t nrows = ggml_nrows(t);
             const int64_t n_per_row = t->ne[0];
-            ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp.data(), t->data, 0, nrows, n_per_row, nullptr);
+            ggml_quantize_chunk(td.type, tmp.data(), t->data, 0, nrows, n_per_row, nullptr);
         } else {
             for (size_t k = 0; k < n; ++k) {
                 float v = g_pool[(start + k) % g_pool.size()];
@@ -1458,8 +1457,9 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
     d.n_head    = 8;
     d.idx_top_k = 12; // 3 pools of 4
     d.n_ctx     = 256;
-    const scoped_temp_file f_main(write_ling33_main_file(d, "opt45", /* q8_kda */ false));
-    const scoped_temp_file f_q8(write_ling33_main_file(d, "opt45q8", /* q8_kda */ true));
+    const scoped_temp_file f_main(write_ling33_main_file(d, "opt45", GGML_TYPE_F16));
+    const scoped_temp_file f_q8(write_ling33_main_file(d, "opt45q8", GGML_TYPE_Q8_0));
+    const scoped_temp_file f_q5k(write_ling33_main_file(d, "opt45q5k", GGML_TYPE_Q5_K));
 
     const std::vector<ggml_backend_dev_t> cpu_devs = {
         ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)
@@ -1469,7 +1469,7 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
     auto m_cpu  = load_model_file(f_main.path, cpu_devs);
     auto m_gpu1 = load_model_file(f_main.path, gpu1_devs);
 
-    auto make_ctx = [&](llama_model * m, bool unified = false) {
+    auto make_ctx = [&](llama_model * m, bool unified = false, ggml_type kv_type = GGML_TYPE_F16) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = d.n_ctx;
         cp.n_batch         = 64;
@@ -1477,8 +1477,8 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
         cp.n_seq_max       = unified ? 2 : 1;
         cp.kv_unified      = unified;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cp.type_k          = GGML_TYPE_F16;
-        cp.type_v          = GGML_TYPE_F16;
+        cp.type_k          = kv_type;
+        cp.type_v          = kv_type;
         cp.n_threads       = 4;
         cp.n_threads_batch = 4;
         llama_context_ptr c(llama_init_from_model(m, cp));
@@ -1576,8 +1576,8 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
         std::vector<float> t4;
         std::vector<float> tg;
     };
-    auto run_seq = [&](llama_model * m) {
-        auto c = make_ctx(m);
+    auto run_seq = [&](llama_model * m, ggml_type kv_type = GGML_TYPE_F16) {
+        auto c = make_ctx(m, false, kv_type);
         decode_entries(c.get(), long_text);
         seq_out out;
         out.pp.reserve(24 * d.n_vocab);
@@ -1672,6 +1672,60 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
         GGML_ASSERT(q8_raw_t4 < 1e-5 && q8_raw_tg < 1e-5);
     }
 
+    // 7c-t4. 1-die Metal F16 weights + Turbo4 KV direct src[8] vs CPU Turbo4 and vs GPU TOP_K_MASK
+    {
+        const auto cpu_t4 = run_seq(m_cpu.get(), GGML_TYPE_TURBO4_0);
+        seq_out gpu_t4_on, gpu_t4_off;
+        {
+            scoped_env e2("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", nullptr);
+            gpu_t4_on = run_seq(m_gpu1.get(), GGML_TYPE_TURBO4_0);
+        }
+        {
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", "1");
+            gpu_t4_off = run_seq(m_gpu1.get(), GGML_TYPE_TURBO4_0);
+        }
+        const double t4_cpu_pp = calc_nmse(cpu_t4.pp,    gpu_t4_on.pp);
+        const double t4_cpu_t4 = calc_nmse(cpu_t4.t4,    gpu_t4_on.t4);
+        const double t4_cpu_tg = calc_nmse(cpu_t4.tg,    gpu_t4_on.tg);
+        const double t4_sp_pp  = calc_nmse(gpu_t4_off.pp, gpu_t4_on.pp);
+        const double t4_sp_t4  = calc_nmse(gpu_t4_off.t4, gpu_t4_on.t4);
+        const double t4_sp_tg  = calc_nmse(gpu_t4_off.tg, gpu_t4_on.tg);
+        printf("  7c-t4 1-die Metal (F16 + Turbo4 src[8]): vs CPU pp=%.3e t4=%.3e tg=%.3e | src[8] ON/OFF pp=%.3e t4=%.3e tg=%.3e\n",
+                t4_cpu_pp, t4_cpu_t4, t4_cpu_tg, t4_sp_pp, t4_sp_t4, t4_sp_tg);
+        GGML_ASSERT(t4_cpu_pp < 1e-5 && t4_cpu_t4 < 1e-5 && t4_cpu_tg < 1e-5);
+        GGML_ASSERT(t4_sp_pp  < 1e-5 && t4_sp_t4  < 1e-5 && t4_sp_tg  < 1e-5);
+    }
+
+    // 7c-q5k. 1-die Metal with Q5_K KDA projections (exercises Q5_K 4-way MUL_MAT_MULTI + Turbo4 direct src[8])
+    {
+        auto m_gpu1_q5k = load_model_file(f_q5k.path, gpu1_devs);
+        seq_out q5k_on, q5k_nomulti, q5k_t4_on, q5k_t4_off;
+        {
+            scoped_env e1("TOSH_MV_MULTI_Q5K_DISABLE", nullptr);
+            scoped_env e2("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", nullptr);
+            q5k_on    = run_seq(m_gpu1_q5k.get(), GGML_TYPE_F16);
+            q5k_t4_on = run_seq(m_gpu1_q5k.get(), GGML_TYPE_TURBO4_0);
+        }
+        {
+            scoped_env e1("TOSH_MV_MULTI_Q5K_DISABLE", "1");
+            q5k_nomulti = run_seq(m_gpu1_q5k.get(), GGML_TYPE_F16);
+        }
+        {
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", "1");
+            q5k_t4_off = run_seq(m_gpu1_q5k.get(), GGML_TYPE_TURBO4_0);
+        }
+        const double q5k_m_tg  = calc_nmse(q5k_nomulti.tg, q5k_on.tg);
+        const double t4_sp_pp  = calc_nmse(q5k_t4_off.pp,  q5k_t4_on.pp);
+        const double t4_sp_t4  = calc_nmse(q5k_t4_off.t4,  q5k_t4_on.t4);
+        const double t4_sp_tg  = calc_nmse(q5k_t4_off.tg,  q5k_t4_on.tg);
+        printf("  7c-q5k 1-die Metal (Q5_K KDA + Turbo4 src[8]): MUL_MAT_MULTI tg=%.3e | Turbo4 src[8] ON/OFF pp=%.3e t4=%.3e tg=%.3e\n",
+                q5k_m_tg, t4_sp_pp, t4_sp_t4, t4_sp_tg);
+        GGML_ASSERT(q5k_m_tg < 1e-5);
+        GGML_ASSERT(t4_sp_pp < 1e-5 && t4_sp_t4 < 1e-5 && t4_sp_tg < 1e-5);
+    }
+
     // 7d. 4-die TP4 Meta parity for Opt 4 (F16 + Q8_0 KDA ON/OFF, raw_mode=2 ON/OFF, T=24/4/1) and direct src[8] ON/OFF vs CPU
     if (all_gpu_devs.size() >= 2) {
         std::vector<ggml_backend_dev_t> tp_devs = all_gpu_devs;
@@ -1752,20 +1806,47 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
                 all_gpu_devs.size(), tpq8_kda_pp, tpq8_kda_t4, tpq8_kda_tg, tpq8_raw_t4, tpq8_raw_tg);
         GGML_ASSERT(tpq8_kda_pp < 1e-5 && tpq8_kda_t4 < 1e-5 && tpq8_kda_tg < 1e-5);
         GGML_ASSERT(tpq8_raw_t4 < 1e-5 && tpq8_raw_tg < 1e-5);
+
+        // 7d-q5k. 4-die TP4 Meta with Q5_K KDA (4-way MUL_MAT_MULTI) + Turbo4 KV direct src[8]
+        llama_model_ptr m_tp_q5k(llama_model_load_from_file(f_q5k.path.c_str(), mp));
+        GGML_ASSERT(m_tp_q5k != nullptr);
+        seq_out tpq5k_on, tpq5k_nomulti, tpq5k_t4_on, tpq5k_t4_off;
+        {
+            scoped_env e1("TOSH_MV_MULTI_Q5K_DISABLE", nullptr);
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", nullptr);
+            tpq5k_on    = run_seq(m_tp_q5k.get(), GGML_TYPE_F16);
+            tpq5k_t4_on = run_seq(m_tp_q5k.get(), GGML_TYPE_TURBO4_0);
+        }
+        {
+            scoped_env e1("TOSH_MV_MULTI_Q5K_DISABLE", "1");
+            tpq5k_nomulti = run_seq(m_tp_q5k.get(), GGML_TYPE_F16);
+        }
+        {
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", "1");
+            tpq5k_t4_off = run_seq(m_tp_q5k.get(), GGML_TYPE_TURBO4_0);
+        }
+        const double tp_q5k_tg = calc_nmse(tpq5k_nomulti.tg, tpq5k_on.tg);
+        const double tp_t4_pp  = calc_nmse(tpq5k_t4_off.pp,  tpq5k_t4_on.pp);
+        const double tp_t4_t4  = calc_nmse(tpq5k_t4_off.t4,  tpq5k_t4_on.t4);
+        const double tp_t4_tg  = calc_nmse(tpq5k_t4_off.tg,  tpq5k_t4_on.tg);
+        printf("  7d-q5k %zu-die TP Meta (Q5_K KDA + Turbo4 src[8]): MUL_MAT_MULTI tg=%.3e | Turbo4 src[8] ON/OFF pp=%.3e t4=%.3e tg=%.3e\n",
+                all_gpu_devs.size(), tp_q5k_tg, tp_t4_pp, tp_t4_t4, tp_t4_tg);
+        GGML_ASSERT(tp_q5k_tg < 1e-5);
+        GGML_ASSERT(tp_t4_pp  < 1e-5 && tp_t4_t4 < 1e-5 && tp_t4_tg < 1e-5);
     }
 
-    // 7e. Non-unified multi-stream (-np 2, kv_unified=false, n_stream=2) parity for direct src[8] past idx_top_k=12
-    {
-        auto make_ctx_ns2 = [&](llama_model * m) {
+    // 7e. Non-unified multi-stream (-np 2, kv_unified=false, n_stream=2) parity for direct src[8] past idx_top_k=12 (F16 + Turbo4)
+    for (ggml_type kv_t : { GGML_TYPE_F16, GGML_TYPE_TURBO4_0 }) {
+        auto make_ctx_ns2 = [&](llama_model * m, bool unified) {
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx           = d.n_ctx;
             cp.n_batch         = 64;
             cp.n_ubatch        = 64;
             cp.n_seq_max       = 2;
-            cp.kv_unified      = false;
+            cp.kv_unified      = unified;
             cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-            cp.type_k          = GGML_TYPE_F16;
-            cp.type_v          = GGML_TYPE_F16;
+            cp.type_k          = kv_t;
+            cp.type_v          = kv_t;
             cp.n_threads       = 4;
             cp.n_threads_batch = 4;
             llama_context_ptr c(llama_init_from_model(m, cp));
@@ -1779,8 +1860,8 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
                 batch_ns2.push_back({ 10 + ((i + s * 17) % 50), text_pos(i), { s }, i == 15 });
             }
         }
-        auto run_ns2 = [&](llama_model * m) {
-            auto c = make_ctx_ns2(m);
+        auto run_ns2 = [&](llama_model * m, bool unified) {
+            auto c = make_ctx_ns2(m, unified);
             decode_entries(c.get(), batch_ns2);
             auto l0 = get_logits_vec(c.get(), 15, d.n_vocab);
             auto l1 = get_logits_vec(c.get(), 31, d.n_vocab);
@@ -1797,24 +1878,32 @@ static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_
             return std::make_pair(l0, t0);
         };
 
-        const auto [ns2_cpu_pp, ns2_cpu_tg] = run_ns2(m_cpu.get());
-        std::pair<std::vector<float>, std::vector<float>> ns2_on, ns2_off;
-        {
-            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
-            ns2_on = run_ns2(m_gpu1.get());
+        for (bool unified : { false, true }) {
+            if (kv_t == GGML_TYPE_F16 && unified) {
+                continue;
+            }
+            const auto [ns2_cpu_pp, ns2_cpu_tg] = run_ns2(m_cpu.get(), unified);
+            std::pair<std::vector<float>, std::vector<float>> ns2_on, ns2_off;
+            {
+                scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+                scoped_env e4("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", nullptr);
+                ns2_on = run_ns2(m_gpu1.get(), unified);
+            }
+            {
+                scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", kv_t == GGML_TYPE_F16 ? "1" : nullptr);
+                scoped_env e4("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE", kv_t == GGML_TYPE_TURBO4_0 ? "1" : nullptr);
+                ns2_off = run_ns2(m_gpu1.get(), unified);
+            }
+            const double ns2_cpu_p = calc_nmse(ns2_cpu_pp, ns2_on.first);
+            const double ns2_cpu_t = calc_nmse(ns2_cpu_tg, ns2_on.second);
+            const double ns2_sp_p  = calc_nmse(ns2_off.first,  ns2_on.first);
+            const double ns2_sp_t  = calc_nmse(ns2_off.second, ns2_on.second);
+            printf("  7e %s n_stream=%d %s src[8]: vs CPU pp=%.3e tg=%.3e | src[8] ON/OFF pp=%.3e tg=%.3e\n",
+                    unified ? "unified" : "non-unified", unified ? 1 : 2, ggml_type_name(kv_t),
+                    ns2_cpu_p, ns2_cpu_t, ns2_sp_p, ns2_sp_t);
+            GGML_ASSERT(ns2_cpu_p < 1e-5 && ns2_cpu_t < 1e-5);
+            GGML_ASSERT(ns2_sp_p  < 1e-5 && ns2_sp_t  < 1e-5);
         }
-        {
-            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", "1");
-            ns2_off = run_ns2(m_gpu1.get());
-        }
-        const double ns2_cpu_p = calc_nmse(ns2_cpu_pp, ns2_on.first);
-        const double ns2_cpu_t = calc_nmse(ns2_cpu_tg, ns2_on.second);
-        const double ns2_sp_p  = calc_nmse(ns2_off.first,  ns2_on.first);
-        const double ns2_sp_t  = calc_nmse(ns2_off.second, ns2_on.second);
-        printf("  7e non-unified n_stream=2 src[8]: vs CPU pp=%.3e tg=%.3e | src[8] ON/OFF pp=%.3e tg=%.3e\n",
-                ns2_cpu_p, ns2_cpu_t, ns2_sp_p, ns2_sp_t);
-        GGML_ASSERT(ns2_cpu_p < 1e-5 && ns2_cpu_t < 1e-5);
-        GGML_ASSERT(ns2_sp_p  < 1e-5 && ns2_sp_t  < 1e-5);
     }
 
     printf("  [PASS] test_opt4_opt5_parity_and_guards\n");

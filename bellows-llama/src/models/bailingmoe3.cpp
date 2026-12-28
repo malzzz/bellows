@@ -554,15 +554,20 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
 
                 // Direct sparse-index-list FA (src[8]) bypasses dense [n_kv, n_tokens] TOP_K_MASK when supported
                 bool use_direct_sparse_fa = false;
+                const bool direct_f16 =
+                    k_all->type == GGML_TYPE_F16 && v_all->type == GGML_TYPE_F16 &&
+                    q->ne[0] == 576 && k_all->ne[0] == 576 && v_all->ne[0] == 512;
+                const bool direct_turbo4 =
+                    k_all->type == GGML_TYPE_TURBO4_0 && v_all->type == GGML_TYPE_TURBO4_0 &&
+                    q->ne[0] == 576 && k_all->ne[0] == 640 && v_all->ne[0] == 640 &&
+                    getenv("TOSH_FA_PREFILL_SPARSE_TURBO4_DISABLE") == nullptr;
                 if (!below_bound &&
                         cparams.flash_attn &&
                         !cparams.training &&
                         cparams.offload_kqv &&
                         getenv("TOSH_FA_PREFILL_SPARSE_DISABLE") == nullptr &&
-                        k_all->type == GGML_TYPE_F16 &&
-                        v_all->type == GGML_TYPE_F16 &&
+                        (direct_f16 || direct_turbo4) &&
                         k_all->ne[2] <= (1 << 24) &&
-                        q->ne[0] == 576 && k_all->ne[0] == 576 && v_all->ne[0] == 512 &&
                         (n_tokens % n_stream) == 0 && (n_tokens / n_stream) < 65536) {
                     ggml_backend_dev_t dev_il = model.dev_layer(il);
                     if (dev_il != nullptr && ggml_backend_dev_type(dev_il) != GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -576,11 +581,19 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
                         ggml_tensor pfa = {};
 
                         pq.type   = GGML_TYPE_F32;
-                        pq.ne[0]  = q->ne[0]; pq.ne[1] = n_batch_s; pq.ne[2] = q->ne[1]; pq.ne[3] = n_stream;
+                        pq.ne[0]  = k_all->ne[0]; pq.ne[1] = n_batch_s; pq.ne[2] = q->ne[1]; pq.ne[3] = n_stream;
                         pq.nb[0]  = sizeof(float);
-                        pq.nb[1]  = q->nb[2];
-                        pq.nb[2]  = q->nb[1];
-                        pq.nb[3]  = q->nb[2] * n_batch_s;
+                        if (k_all->ne[0] == q->ne[0]) {
+                            pq.nb[1] = q->nb[2];
+                            pq.nb[2] = q->nb[1];
+                            pq.nb[3] = q->nb[2] * n_batch_s;
+                        } else {
+                            // build_attn_mha pads and WHT-rotates Q to contiguous [k_all->ne[0], n_head, n_tokens]
+                            const size_t q_head_bytes = sizeof(float) * (size_t) pq.ne[0];
+                            pq.nb[2] = q_head_bytes;
+                            pq.nb[1] = q_head_bytes * (size_t) pq.ne[2];
+                            pq.nb[3] = pq.nb[1] * (size_t) n_batch_s;
+                        }
 
                         pk.type      = k_all->type;
                         pk.ne[0]     = k_all->ne[0]; pk.ne[1] = k_all->ne[2]; pk.ne[2] = k_all->ne[1]; pk.ne[3] = k_all->ne[3];
