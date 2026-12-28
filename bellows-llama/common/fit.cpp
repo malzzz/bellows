@@ -1,6 +1,7 @@
 #include "fit.h"
 
 #include "common.h"
+#include "gguf.h"
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
@@ -57,6 +58,33 @@ int64_t common_fit_dgpu_margin_mib(ggml_backend_dev_t dev) {
     const int64_t total_mib = (int64_t) (props.memory_total / (1024*1024));
     // 4% of the card, clamped: small dGPUs keep a 320 MiB floor, large eGPUs get up to 768 MiB
     return std::clamp(total_mib / 25, (int64_t) 320, (int64_t) 768);
+}
+
+// Architectures that require ctx_other (the target context) during llama_init_from_model.
+static bool common_fit_extra_needs_ctx_other(const std::vector<std::string> & paths_model) {
+    if (paths_model.empty() || paths_model[0].empty()) {
+        return false;
+    }
+    gguf_init_params gparams = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ nullptr,
+    };
+    gguf_context * gctx = gguf_init_from_file(paths_model[0].c_str(), gparams);
+    if (gctx == nullptr) {
+        return false;
+    }
+    bool needs = false;
+    const int64_t key_id = gguf_find_key(gctx, "general.architecture");
+    if (key_id >= 0 && gguf_get_kv_type(gctx, key_id) == GGUF_TYPE_STRING) {
+        const char * arch = gguf_get_val_str(gctx, key_id);
+        needs = arch != nullptr && (
+            std::strcmp(arch, "dflash") == 0 ||
+            std::strcmp(arch, "eagle3") == 0 ||
+            std::strcmp(arch, "gemma4-assistant") == 0 ||
+            std::strcmp(arch, "qwen4exp") == 0);
+    }
+    gguf_free(gctx);
+    return needs;
 }
 
 // RAII: send llama logs below min_level to the debug log
@@ -330,14 +358,32 @@ static void common_params_fit_impl(
             uint32_t nex_extra = 0;
 
             extra->cparams->n_ctx = cparams->n_ctx;
+            llama_context_params cparams_extra = *extra->cparams;
 
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);
 
+            llama_model_ptr   model_other;
+            llama_context_ptr ctx_other;
+            if (!extra->shares_model && cparams_extra.ctx_other == nullptr &&
+                    common_fit_extra_needs_ctx_other(extra->paths_model)) {
+                common_fit_log_scope log_scope(log_level);
+                llama_model_params mparams_other = *mparams;
+                mparams_other.no_alloc  = true;
+                mparams_other.load_mode = LLAMA_LOAD_MODE_NONE;
+                model_other.reset(common_model_load(paths_model, mparams_other));
+                if (model_other) {
+                    ctx_other.reset(llama_init_from_model(model_other.get(), *cparams));
+                    if (ctx_other) {
+                        cparams_extra.ctx_other = ctx_other.get();
+                    }
+                }
+            }
+
             dmds_t measured;
             try {
                 measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    extra->paths_model, extra->mparams, &cparams_extra, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
