@@ -4,6 +4,7 @@ from pathlib import Path
 import argparse
 import csv
 import json
+import math
 
 from guard import GIB, THERMAL, check, write
 
@@ -27,19 +28,78 @@ def clock(samples):
     return min(c-a for a, b, c in samples)/NS
 
 
-def read_server(file, worker):
+def _env_truthy(val):
+    if val is None or val == "":
+        return False
+    return str(val).strip().lower() not in ("0", "false", "off", "no")
+
+
+def _worker_l34_info(worker):
+    env = worker.get("env", {})
+    if _env_truthy(env.get("TOSH_LAB_L34_DISABLE")):
+        return dict(active=False, budget_ms=0.0, shape_snap=False, isolate_short=False, priority=0)
+    raw_budget = env.get("TOSH_LAB_BUDGET_MS", "")
+    try:
+        budget_ms = float(raw_budget) if raw_budget != "" else 0.0
+    except ValueError:
+        budget_ms = 0.0
+    if not (math.isfinite(budget_ms) and budget_ms > 0.0):
+        budget_ms = 0.0
+    raw_prio = env.get("TOSH_LAB_PRIORITY", "")
+    if raw_prio != "":
+        try:
+            prio = max(0, int(raw_prio))
+        except ValueError:
+            prio = 0
+    else:
+        prio = 2 if budget_ms > 0.0 else 0
+    if env.get("TOSH_LAB_ISOLATE_SHORT", "") != "":
+        isolate = _env_truthy(env["TOSH_LAB_ISOLATE_SHORT"])
+    else:
+        isolate = budget_ms > 0.0 or prio >= 2
+    if env.get("TOSH_LAB_SHAPE_SNAP", "") != "":
+        shape_snap = _env_truthy(env["TOSH_LAB_SHAPE_SNAP"])
+    else:
+        shape_snap = budget_ms > 0.0
+    active = budget_ms > 0.0 or prio >= 2 or isolate
+    return dict(active=active, budget_ms=budget_ms, shape_snap=shape_snap, isolate_short=isolate, priority=prio)
+
+
+def read_server(file, worker, meta_out=None):
     arrivals, tasks, log = {}, {}, defaultdict(list)
     batch = None
     settings = capacity = False
+    n_batch = int(worker.get("n_batch", 1024))
+    n_ubatch = int(worker.get("n_ubatch", 512))
+    share = int(worker["env"]["TOSH_PREFILL_SHARE"])
+    max_chunk = min(n_batch, n_ubatch, share) if share > 0 else min(n_batch, n_ubatch)
+    l34 = _worker_l34_info(worker)
+    l34_init = None
+    cur_rung = None
+    l34_steps = []
+    mixed_prompt_batches = 0
     for row in csv.reader(file):
         raw, event, task, slot, a, b = row
         t, task, slot, a, b = map(int, (raw, task, slot, a, b))
         if event == "settings":
             settings = True
-            check((task, slot, a, b) == (1024, 512, int(worker["env"]["TOSH_PREFILL_SHARE"]), 1), "effective settings")
+            check((task, slot, a, b) == (n_batch, n_ubatch, share, 1), "effective settings")
         elif event == "capacity":
             capacity = True
             check((task, slot, b) == (worker["ctx"], worker["limit"], worker["slots"]) and slot <= a, "capacity")
+        elif event == "l34_init":
+            check(batch is None, "l34_init inside batch")
+            check(l34["active"] and l34_init is None, "unexpected l34_init")
+            expected_budget = int(math.floor(l34["budget_ms"] + 0.5))
+            check(a == expected_budget and 0 < b <= max_chunk, "bad l34_init")
+            l34_init = (t, a, b)
+            cur_rung = b
+        elif event == "l34_step":
+            check(batch is None, "l34_step inside batch")
+            check(l34["active"] and l34["budget_ms"] > 0.0 and l34_init is not None, "unexpected l34_step")
+            check(a >= 0 and 0 < b <= max_chunk, "bad l34_step")
+            l34_steps.append((t, a, b))
+            cur_rung = b
         elif event == "arrival":
             check(a not in arrivals, "duplicate arrival")
             arrivals[a] = t
@@ -52,12 +112,30 @@ def read_server(file, worker):
         elif event in ("prompt", "decode"):
             batch.append((task, event, slot, a, b))
         elif event == "end":
-            check(a == 0 and sum(r[3] for r in batch) == rows <= 1024, "batch failure")
+            check(a == 0 and sum(r[3] for r in batch) == rows <= n_batch, "batch failure")
             kinds = [r[1] for r in batch]
             check(kinds == sorted(kinds), "decode must precede prompt")
+            prompt_rows = [r for r in batch if r[1] == "prompt"]
+            if len({r[0] for r in prompt_rows}) > 1:
+                mixed_prompt_batches += 1
             if len({r[0] for r in batch}) > 1:
-                share = int(worker["env"]["TOSH_PREFILL_SHARE"])
-                check(sum(r[3] for r in batch if r[1] == "prompt") <= share, "shared budget")
+                prompt_sum = sum(r[3] for r in prompt_rows)
+                if l34["active"] and l34["budget_ms"] > 0.0:
+                    check(cur_rung is not None, "missing l34_init")
+                    decode_rows = [r for r in batch if r[1] == "decode"]
+                    n_decode = sum(r[3] for r in decode_rows)
+                    decode_unit_rows = bool(decode_rows) and all(r[3] == 1 for r in decode_rows)
+                    check(cur_rung <= max_chunk, "rung exceeds max_chunk")
+                    room = n_batch - n_decode
+                    if l34["shape_snap"] and 0 < n_decode < n_ubatch:
+                        peel_bound = cur_rung + 1 if decode_unit_rows else cur_rung
+                        bound = peel_bound if cur_rung > n_decode else max(peel_bound, max_chunk - n_decode)
+                        limit = min(room, max(0, bound))
+                    else:
+                        limit = min(room, cur_rung)
+                    check(prompt_sum <= limit, "shared budget")
+                else:
+                    check(prompt_sum <= share, "shared budget")
             for k, kind, s, n, pos in batch:
                 log[tasks[k]].append((kind, start, s, n, pos, t))
             batch = None
@@ -65,6 +143,18 @@ def read_server(file, worker):
             log[tasks[task]].append((event, t, slot, a, b))
     check(settings and capacity, "missing settings")
     check(batch is None, "unfinished batch")
+    if l34["active"]:
+        check(l34_init is not None, "missing l34_init")
+    else:
+        check(l34_init is None and not l34_steps, "unexpected l34 events")
+    if meta_out is not None and l34["active"]:
+        meta_out["l34_init_budget_ms"] = l34_init[1]
+        meta_out["l34_init_rung"] = l34_init[2]
+        meta_out["l34_steps"] = len(l34_steps)
+        meta_out["l34_rungs"] = dict(Counter(r for _, _, r in l34_steps))
+        if l34_steps:
+            meta_out["l34_step_ms_max"] = max(ms for _, ms, _ in l34_steps)
+        meta_out["mixed_prompt_batches"] = mixed_prompt_batches
     return log
 
 
@@ -181,8 +271,11 @@ def audit(folder):
         for wi, w in enumerate(m["workers"]):
             if m["trace"]:
                 result["bracket"] = max(result.get("bracket", 0), clock(w["sync"]), clock(w["after"]))
+                worker_meta = {}
                 with (folder/(w["name"]+".csv")).open() as file:
-                    log[w["name"]] = read_server(file, w)
+                    log[w["name"]] = read_server(file, w, worker_meta)
+                if worker_meta:
+                    result.setdefault("l34", {})[w["name"]] = worker_meta
                 warm = w["warm"] | dict(worker=w["name"])
                 role(log[w["name"]][-wi], warm, lines(folder/f"client{-wi}.jsonl"), m["t0"])
             assigned[w["name"]] = []

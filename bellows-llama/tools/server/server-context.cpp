@@ -1218,7 +1218,10 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
-    server_lab::turns lab_turns;
+    server_lab::config                        lab_cfg;
+    server_lab::turns                         lab_turns;
+    server_lab::step_controller               lab_ctrl;
+    server_lab::step_controller::pending_step lab_step;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1712,6 +1715,82 @@ private:
         if (server_lab::trace()) server_lab::emit("settings", llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt), prefill_share(llama_n_ubatch(ctx_tgt)), params_base.cont_batching);
         server_lab::emit("capacity", llama_n_ctx(ctx_tgt), n_ctx_slot(), llama_model_n_ctx_train(model_tgt), params_base.n_parallel);
 
+        // Initialize opt-in L3+L4 adaptive prefill controller once per model load (no hot-path getenv).
+        lab_cfg  = server_lab::config::from_env();
+        lab_step = {};
+        lab_turns.cancel_promotion();
+        if (lab_cfg.l34_active()) {
+            char arch_buf[64] = {0};
+            if (llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) < 0) {
+                arch_buf[0] = '\0';
+            }
+
+            server_lab::hardware_profile hw;
+            hw.n_batch       = llama_n_batch(ctx_tgt);
+            hw.n_ubatch      = llama_n_ubatch(ctx_tgt);
+            hw.n_embd        = llama_model_n_embd(model_tgt);
+            hw.is_recurrent  = llama_model_is_recurrent(model_tgt);
+            hw.hybrid_or_rec = llama_model_is_hybrid(model_tgt) || hw.is_recurrent ||
+                std::strcmp(arch_buf, "deepseek4") == 0 || std::strcmp(arch_buf, "deepseek41") == 0;
+            hw.kv_unified    = params_base.kv_unified || params_base.n_parallel <= 1 ||
+                std::strcmp(arch_buf, "hy_v4_flash") == 0;
+            hw.n_rs_seq      = (int32_t) llama_n_rs_seq(ctx_tgt);
+            hw.shape_snap    = lab_cfg.shape_snap;
+            const int32_t raw_share = prefill_share(hw.n_ubatch);
+            hw.max_chunk     = raw_share > 0 ? raw_share : hw.n_ubatch;
+
+            if (params_base.split_mode == LLAMA_SPLIT_MODE_TENSOR && params_base.n_gpu_layers != 0) {
+                auto is_gpu_dev = [](ggml_backend_dev_t dev) {
+                    if (!dev) {
+                        return false;
+                    }
+                    const auto t = ggml_backend_dev_type(dev);
+                    return t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                };
+                int32_t n_gpu = 0;
+                if (!params_base.devices.empty()) {
+                    for (auto * dev : params_base.devices) {
+                        if (is_gpu_dev(dev)) {
+                            ++n_gpu;
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                        if (is_gpu_dev(ggml_backend_dev_get(i))) {
+                            ++n_gpu;
+                        }
+                    }
+                }
+                int32_t n_split = 0;
+                bool has_split = false;
+                for (int32_t i = 0; i < n_gpu && i < 128; ++i) {
+                    if (params_base.tensor_split[i] > 0.0f) {
+                        has_split = true;
+                        ++n_split;
+                    }
+                }
+                hw.tp_width = std::max<int32_t>(1, has_split ? n_split : n_gpu);
+            } else {
+                hw.tp_width = 1;
+            }
+
+            server_lab::hardware_profile::apply_collective_env(hw, arch_buf);
+            lab_ctrl.init(hw, lab_cfg.budget_ms);
+
+            const char * split_str =
+                hw.effective_split_kind() == server_lab::hardware_profile::split_kind::simple ? "simple" :
+                hw.effective_split_kind() == server_lab::hardware_profile::split_kind::equal_unified ? "equal_unified" :
+                "equal_seq";
+            SRV_INF("L3+L4 scheduler active: budget_ms = %.1f, priority_mode = %d, isolate_short = %d, shape_snap = %d, tp_width = %d, n_embd = %d, f32_oneshot = %d, split = %s, init_rung = %d\n",
+                    lab_cfg.budget_ms, lab_cfg.priority_mode, lab_cfg.isolate_short ? 1 : 0,
+                    lab_cfg.shape_snap ? 1 : 0, hw.tp_width, hw.n_embd,
+                    hw.f32_oneshot ? 1 : 0, split_str, lab_ctrl.current_rung());
+            if (server_lab::trace()) {
+                server_lab::emit("l34_init", -1, -1, (int) std::llround(lab_cfg.budget_ms), lab_ctrl.current_rung());
+            }
+        } else {
+            lab_ctrl = {};
+        }
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
@@ -3721,6 +3800,9 @@ private:
     }
 
     void abort_all_slots(const std::string & reason) {
+        lab_step = {};
+        lab_ctrl.on_reset();
+        lab_turns.cancel_promotion();
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
@@ -3854,6 +3936,7 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
+                lab_turns.cancel_promotion();
 
                 return; // skip further processing
 
@@ -4264,26 +4347,61 @@ private:
 
         // with two or more requests in flight, prompts advance a share per step, so the slots that generate are not
         // held for a whole n_batch
+        lab_step = {};
+        const int32_t n_decode_rows    = batch.size();
+        const bool    decode_unit_rows = !spec && n_decode_rows > 0 && n_decode_rows == (int32_t) generating.size();
         int n_active = 0;
         for (const auto & slot : slots) {
             n_active += slot.is_processing();
         }
-        const int32_t n_share  = prefill_share(n_ubatch);
-        const bool    sharing  = n_share > 0 && n_active >= 2;
-        const int32_t n_shared = std::min<int32_t>(n_batch, batch.size() + n_share);
+        const int32_t n_share = prefill_share(n_ubatch);
+        const bool    sharing = (n_share > 0 || lab_ctrl.enabled()) && n_active >= 2;
 
         // while sharing, prompts take their turn in the order their requests came in
         std::vector<server_slot *> fill_order;
         for (auto & slot : slots) {
             fill_order.push_back(&slot);
         }
+        bool promoted_short = false;
+        const server_slot * promoted_slot = nullptr;
         if (sharing) {
             std::stable_sort(fill_order.begin(), fill_order.end(), [](const server_slot * a, const server_slot * b) {
                 return (a->task ? a->task->id : INT_MAX) < (b->task ? b->task->id : INT_MAX);
             });
 
-            if (server_lab::priority() && params_base.cont_batching && n_shared > batch.size() &&
-                    !mctx && !spec && params_base.n_ctx_checkpoints == 0) {
+            const bool lab_priority_base = params_base.cont_batching && n_batch > batch.size() && !mctx && !spec;
+            if (lab_priority_base && lab_cfg.priority_mode >= 2) {
+                server_slot * base = slot_batched;
+                promoted_short = lab_turns.order_bounded(fill_order, [&](server_slot * s) {
+                    if (!s->is_processing()) {
+                        return true;
+                    }
+                    if (!base) {
+                        base = s;
+                    }
+                    return s->task->type == SERVER_TASK_TYPE_COMPLETION && !s->task->is_parent() && !s->task->is_child()
+                        && s->can_split() && s->inp_embd.empty() && base->can_batch_with(*s);
+                }, [](server_slot * s) {
+                    return s->state == SLOT_STATE_STARTED || s->state == SLOT_STATE_PROCESSING_PROMPT;
+                }, [&](server_slot * s) {
+                    return s->state == SLOT_STATE_PROCESSING_PROMPT && s->task->n_tokens() > 0
+                        && s->task->n_tokens() <= lab_cfg.short_max_tokens
+                        && s->prompt.n_tokens() < s->task->n_tokens()
+                        && (lab_cfg.deep_ctx_tokens == 0 || (int32_t) s->prompt.n_tokens() < lab_cfg.deep_ctx_tokens);
+                }, [&](server_slot * s) {
+                    return s->state == SLOT_STATE_STARTED && s->task->n_tokens() > 0
+                        && s->task->n_tokens() <= lab_cfg.short_max_tokens;
+                });
+                if (promoted_short) {
+                    for (const server_slot * s : fill_order) {
+                        if (s->state == SLOT_STATE_STARTED || s->state == SLOT_STATE_PROCESSING_PROMPT) {
+                            promoted_slot = s;
+                            break;
+                        }
+                    }
+                }
+            } else if (lab_priority_base && params_base.n_ctx_checkpoints == 0 &&
+                    (lab_cfg.priority_mode == 1 || server_lab::priority())) {
                 server_slot * base = slot_batched;
                 lab_turns.order(fill_order, [&](server_slot * s) {
                     if (!s->is_processing()) {
@@ -4300,9 +4418,80 @@ private:
                     return s->state == SLOT_STATE_STARTED && s->task->n_tokens() > 0 && s->task->n_tokens() <= 128;
                 });
             }
+        } else {
+            lab_turns.cancel_promotion();
         }
 
+        // For split_equal(sequential=true), a prompt slot peels 1 token into a decode ubatch iff a generating
+        // slot has seq_id == prompt_slot.id - 1. Compute this after fill_order is finalized.
+        bool seq_peel = false;
+        if (sharing && lab_ctrl.enabled() && decode_unit_rows && params_base.cont_batching &&
+            lab_ctrl.hw.effective_split_kind() == server_lab::hardware_profile::split_kind::equal_sequential) {
+            const int32_t n_batch_unsplittable = llama_get_causal_attn(ctx_tgt) ? n_batch : std::min(n_batch, n_ubatch);
+            seq_peel = server_lab::has_sequential_peel(
+                fill_order,
+                generating,
+                [&](server_slot * s) {
+                    if (!s->is_processing() || !s->task) {
+                        return false;
+                    }
+                    if (s->task->type == SERVER_TASK_TYPE_TTS ||
+                        s->task->type == SERVER_TASK_TYPE_REALTIME ||
+                        s->task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                        return false;
+                    }
+                    if (s->state != SLOT_STATE_STARTED && s->state != SLOT_STATE_PROCESSING_PROMPT) {
+                        return false;
+                    }
+                    if (slot_batched && !slot_batched->can_batch_with(*s)) {
+                        return false;
+                    }
+                    if (s->task->tokens.empty()) {
+                        return false;
+                    }
+                    if (s->state == SLOT_STATE_PROCESSING_PROMPT && s->prompt.n_tokens() >= s->task->n_tokens()) {
+                        return false;
+                    }
+                    if (s->state == SLOT_STATE_STARTED) {
+                        if (s->task->need_logits() && !llama_get_memory(ctx_tgt) && s->task->type != SERVER_TASK_TYPE_DECISION) {
+                            return false;
+                        }
+                        if (!s->can_split()) {
+                            if (s->task->n_tokens() > n_ubatch || s->task->n_tokens() > s->n_ctx) {
+                                return false;
+                            }
+                        } else {
+                            if (s->task->n_tokens() >= s->n_ctx) {
+                                return false;
+                            }
+                            if (s->task->type == SERVER_TASK_TYPE_DECISION) {
+                                const int32_t n_dec_first = s->task->decision.pos_first();
+                                if (n_dec_first >= 0 && s->task->n_tokens() - n_dec_first > n_batch) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    if (!s->can_split() && batch.size() + s->task->n_tokens() > n_batch_unsplittable) {
+                        return false;
+                    }
+                    return true;
+                },
+                [](const server_slot * s) { return s->id; });
+        }
+        const auto lab_plan = (sharing && lab_ctrl.enabled())
+            ? lab_ctrl.plan_prompt_budget(n_decode_rows, decode_unit_rows, seq_peel)
+            : server_lab::hardware_profile::budget_plan { n_share, 0, n_share };
+        const int32_t n_shared = std::min<int32_t>(n_batch, n_decode_rows + lab_plan.prompt_tokens);
+
         // next, batch any pending prompts without exceeding n_batch
+        bool    batch_has_short_prompt    = false;
+        bool    batch_has_long_prompt     = false;
+        bool    batch_has_deep_prompt     = false;
+        bool    batch_has_unshared_prompt = false;
+        bool    promoted_slot_ran         = false;
+        int32_t max_prompt_pos            = -1;
+        int32_t prompt_tokens_added       = 0;
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
@@ -4336,6 +4525,32 @@ private:
                 // no prompt, the rows come from the audio stream
                 if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
                     return;
+                }
+
+                // L4 short-prompt isolation: avoid mixing shallow short prompts with deep/long prompts
+                // (prevents extra split_equal ubatches and deep-context TTFT contamination).
+                bool slot_is_short_prompt = false;
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    const int32_t effective_pos = slot.state == SLOT_STATE_STARTED ? 0 : (int32_t) slot.prompt.n_tokens();
+                    const int32_t rem_tokens = slot.state == SLOT_STATE_STARTED
+                        ? slot.task->n_tokens()
+                        : std::max<int32_t>(0, slot.task->n_tokens() - (int32_t) slot.prompt.n_tokens());
+                    slot_is_short_prompt = slot.task->n_tokens() > 0
+                        && slot.task->n_tokens() <= lab_cfg.short_max_tokens
+                        && (lab_cfg.deep_ctx_tokens == 0 || effective_pos < lab_cfg.deep_ctx_tokens);
+
+                    if (sharing && lab_cfg.isolate_short && slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                        const bool use_equal = lab_ctrl.hw.uses_split_equal();
+                        if (batch_has_short_prompt && (!slot_is_short_prompt || promoted_short || use_equal)) {
+                            return;
+                        }
+                        if (batch_has_long_prompt && slot_is_short_prompt) {
+                            const int32_t room_left = n_fill - batch.size();
+                            if (use_equal || batch_has_deep_prompt || lab_cfg.deep_ctx_tokens == 0 || rem_tokens > room_left) {
+                                return;
+                            }
+                        }
+                    }
                 }
 
                 // this slot still has a prompt to be processed
@@ -4939,12 +5154,45 @@ private:
                         }
                         common_speculative_set_prompt_end(spec.get(), slot.id, hint);
                     }
+
+                    if (n_tokens_cur > 0) {
+                        prompt_tokens_added += (int32_t) n_tokens_cur;
+                        if (&slot == promoted_slot) {
+                            promoted_slot_ran = true;
+                        }
+                        if (!slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+                            batch_has_unshared_prompt = true;
+                        }
+                        max_prompt_pos = std::max<int32_t>(max_prompt_pos, (int32_t) n_tokens_start);
+                        if ((int32_t) n_tokens_start >= lab_cfg.deep_ctx_tokens) {
+                            batch_has_deep_prompt = true;
+                        }
+                        if (slot_is_short_prompt) {
+                            batch_has_short_prompt = true;
+                        } else {
+                            batch_has_long_prompt = true;
+                        }
+                    }
                 }
 
                 if (!slot_batched) {
                     slot_batched = &slot;
                 }
             });
+        }
+
+        if (promoted_short && !promoted_slot_ran) {
+            lab_turns.cancel_promotion();
+        }
+        if (lab_ctrl.enabled() && sharing && prompt_tokens_added > 0 && !batch_has_unshared_prompt) {
+            lab_step.active          = true;
+            lab_step.rung_idx        = lab_plan.rung_idx;
+            lab_step.target_rung     = lab_plan.target_rung;
+            lab_step.expected_prompt = lab_plan.prompt_tokens;
+            lab_step.n_decode        = n_decode_rows;
+            lab_step.n_prompt        = prompt_tokens_added;
+            lab_step.prompt_pos      = max_prompt_pos;
+            lab_step.isolated        = batch_has_short_prompt && !batch_has_long_prompt;
         }
     }
 
@@ -5060,6 +5308,8 @@ private:
 
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        const bool lab_time = lab_ctrl.enabled();
+        const long long t_lab_start = lab_time ? server_lab::now() : 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
@@ -5067,6 +5317,19 @@ private:
             }
         });
         server_lab::emit("end", -1, -1, ret);
+
+        if (lab_time) {
+            if (ret == 0) {
+                const bool full_batch = off == 0 && batch.view.size() == batch.size();
+                server_lab::step_controller::pending_step obs = full_batch ? lab_step : server_lab::step_controller::pending_step{};
+                const double dt_ms = (double) (server_lab::now() - t_lab_start) / 1e6;
+                const bool observed = lab_ctrl.observe_step(obs, has_output, dt_ms);
+                if (server_lab::trace() && observed) {
+                    server_lab::emit("l34_step", -1, -1, (int) std::llround(dt_ms), lab_ctrl.current_rung());
+                }
+            }
+            lab_step.active = false;
+        }
 
         if (ret != 0) {
             {
@@ -5535,6 +5798,7 @@ private:
 
         llama_synchronize(ctx_tgt);
         metrics_flush_prompt();
+        lab_ctrl.on_sync();
     }
 
     void metrics_on_prediction(const server_slot & slot) {

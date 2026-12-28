@@ -13,6 +13,32 @@ from guard import Guard, ROOT, SERVER, check, lock, now, read, request, sync, wr
 from qualify import models
 
 SEED = 20261224
+L34_ARMS = ("L3", "L34")
+
+
+def l34_env(arm, budget_ms=None, isolate_short=None, shape_snap=None,
+            short_max=None, deep_ctx=None, l34_disable=False):
+    if arm not in L34_ARMS:
+        return {}
+    budget = 450.0 if budget_ms is None else float(budget_ms)
+    check(budget > 0.0 and budget < float("inf"), "budget_ms")
+    iso = (arm == "L34") if isolate_short is None else bool(isolate_short)
+    snap = (arm == "L34") if shape_snap is None else bool(shape_snap)
+    env = {
+        "TOSH_LAB_BUDGET_MS": f"{budget:g}",
+        "TOSH_LAB_PRIORITY": "2",
+        "TOSH_LAB_ISOLATE_SHORT": "1" if iso else "0",
+        "TOSH_LAB_SHAPE_SNAP": "1" if snap else "0",
+    }
+    if short_max is not None:
+        check(int(short_max) > 0, "short_max")
+        env["TOSH_LAB_SHORT_MAX"] = str(int(short_max))
+    if deep_ctx is not None:
+        check(int(deep_ctx) >= 0, "deep_ctx")
+        env["TOSH_LAB_DEEP_CTX"] = str(int(deep_ctx))
+    if l34_disable:
+        env["TOSH_LAB_L34_DISABLE"] = "1"
+    return env
 
 
 def prompt(port, job, n):
@@ -53,11 +79,11 @@ def stream(folder, j, port, payload, target, timeout, triggers=None):
     client = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     with (folder/f"client{j}.jsonl").open("x", buffering=1) as log:
         try:
-            client.connect()
             if triggers and j > 1:
                 check(triggers[j].wait(timeout), "trigger missed")
                 target = now()
             time.sleep(max(0, (target-now())/1e9))
+            client.connect()
             sent = now()
             client.request("POST", f"/completion?lab={j}", payload, {"Content-Type": "application/json"})
             print(json.dumps(dict(schedule=target, sent=sent, posted=now())), file=log)
@@ -82,9 +108,10 @@ def stream(folder, j, port, payload, target, timeout, triggers=None):
 
 
 def select(case, arm, n, mode):
-    source = {"P256": "mid", "S64": "fine", "P64": "partial"}.get(arm, "smoke" if n == 2048 else "arms")
+    lookup_arm = "A" if arm in L34_ARMS else arm
+    source = {"P256": "mid", "S64": "fine", "P64": "partial"}.get(lookup_arm, "smoke" if n == 2048 else "arms")
     rows = [json.loads(s) for s in (ROOT/f"{source}.jsonl").read_text().splitlines()]
-    jobs, = [r["jobs"] for r in rows if r["case"] == case and r["arm"] == arm and r["jobs"][1]["prompt"] == n]
+    jobs, = [r["jobs"] for r in rows if r["case"] == case and r["arm"] == lookup_arm and r["jobs"][1]["prompt"] == n]
     return {i: j for i, j in enumerate(jobs, 1)
             if not (mode == "short" and i == 2 or mode == "long" and i != 2)}
 
@@ -96,7 +123,26 @@ def qualify(w, jobs):
     check(sum((n+255)//256*256 for n in reservations) <= w["ctx"], "pool cap")
 
 
-def run(folder, case, arm, mode, n=131072, block=0, swap=False, trace=True, trigger=False, timeout=3600, short_warm=512):
+def validate_l34_args(arm, budget_ms=None, max_chunk=None, isolate_short=None,
+                      shape_snap=None, short_max=None, deep_ctx=None, l34_disable=False):
+    if arm not in L34_ARMS:
+        has_flag = any(v is not None for v in (budget_ms, max_chunk, isolate_short, shape_snap, short_max, deep_ctx))
+        check(not has_flag and not l34_disable, "l34 flags require L3/L34 arm")
+        return {}, None
+    share = 512 if max_chunk is None else int(max_chunk)
+    check(0 < share <= 512, "max_chunk")
+    env = l34_env(arm, budget_ms=budget_ms, isolate_short=isolate_short, shape_snap=shape_snap,
+                  short_max=short_max, deep_ctx=deep_ctx, l34_disable=l34_disable)
+    return env, share
+
+
+def run(folder, case, arm, mode, n=131072, block=0, swap=False, trace=True, trigger=False,
+        timeout=3600, short_warm=512, budget_ms=None, max_chunk=None, isolate_short=None,
+        shape_snap=None, short_max=None, deep_ctx=None, l34_disable=False):
+    extra_env, l34_share = validate_l34_args(
+        arm, budget_ms=budget_ms, max_chunk=max_chunk, isolate_short=isolate_short,
+        shape_snap=shape_snap, short_max=short_max, deep_ctx=deep_ctx, l34_disable=l34_disable,
+    )
     folder.mkdir()
     meta = dict(arm=arm, case=case, n=n, mode=mode, block=block, swap=swap, trace=trace, trigger=trigger,
                 seed=SEED, short_warm=short_warm, status="running", timeout=timeout, revision=read(["git", "rev-parse", "HEAD"]).strip(),
@@ -105,7 +151,11 @@ def run(folder, case, arm, mode, n=131072, block=0, swap=False, trace=True, trig
         jobs = meta["jobs"] = select(case, arm, n, mode)
         full = select(case, arm, n, "mixed")
         model = models()[int(case == "nemo")]
-        share = {"P256": 256, "S64": 64, "P64": 64, "B": 128, "F": 128}.get(arm, 512)
+        if arm in L34_ARMS:
+            share = l34_share
+            meta["l34_env"] = extra_env
+        else:
+            share = {"P256": 256, "S64": 64, "P64": 64, "B": 128, "F": 128}.get(arm, 512)
         pair, other = ([2, 3], [0, 1]) if swap else ([0, 1], [2, 3])
         layout = [("all", [0, 1, 2, 3], len(full), 262144)]
         # Keep the larger pool on the long worker and allow extra display pressure on Nemo TP2.
@@ -119,7 +169,8 @@ def run(folder, case, arm, mode, n=131072, block=0, swap=False, trace=True, trig
                 if len(dies) == 2:
                     q = json.loads((ROOT/f"pair{dies[0]}"/"manifest.json").read_text())
                     check(q["status"] == "verified" and q["devices"] == g.map, "mapping not qualified")
-                w = g.launch(name, dies, slots, ctx, model, share, arm in ("E", "F", "P256", "P64"), trace, timeout)
+                w = g.launch(name, dies, slots, ctx, model, share, arm in ("E", "F", "P256", "P64"),
+                             trace, timeout, extra_env=extra_env or None)
                 qualify(w, [j for i, j in full.items() if name == "all" or (name == "long") == (i == 2)])
             g.verify()
             workers = meta["workers"]
@@ -171,7 +222,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("name")
     p.add_argument("case", choices=["burst", "nemo"])
-    p.add_argument("arm", choices=[*list("ABCDEF"), "P256", "S64", "P64"])
+    p.add_argument("arm", choices=[*list("ABCDEF"), "P256", "S64", "P64", *L34_ARMS])
     p.add_argument("mode", choices=["mixed", "short", "long"])
     p.add_argument("--n", type=int, choices=[131072, 65536, 4096, 2048], default=131072)
     p.add_argument("--block", type=int, default=0)
@@ -180,8 +231,25 @@ if __name__ == "__main__":
     p.add_argument("--trigger", action="store_true")
     p.add_argument("--cool-to", type=int, default=62)
     p.add_argument("--short-warm", type=int, default=512, choices=[64, 512], help="arm C interactive worker only")
+    p.add_argument("--budget-ms", type=float, default=None, help="opt-in L3/L34 step budget (ms)")
+    p.add_argument("--max-chunk", type=int, default=None, help="opt-in L3/L34 max prompt chunk")
+    p.add_argument("--isolate-short", type=int, choices=[0, 1], default=None, help="opt-in L3/L34 short isolation override")
+    p.add_argument("--shape-snap", type=int, choices=[0, 1], default=None, help="opt-in L3/L34 shape snapping override")
+    p.add_argument("--short-max", type=int, default=None, help="opt-in L3/L34 short prompt token threshold")
+    p.add_argument("--deep-ctx", type=int, default=None, help="opt-in L3/L34 deep context threshold")
+    p.add_argument("--l34-disable", action="store_true", help="opt-in L3/L34 master disable parity toggle")
     args = p.parse_args()
     check(args.arm == "C" or args.short_warm == 512, "short worker only")
+    l34_opts = dict(
+        budget_ms=args.budget_ms,
+        max_chunk=args.max_chunk,
+        isolate_short=None if args.isolate_short is None else bool(args.isolate_short),
+        shape_snap=None if args.shape_snap is None else bool(args.shape_snap),
+        short_max=args.short_max,
+        deep_ctx=args.deep_ctx,
+        l34_disable=args.l34_disable,
+    )
+    validate_l34_args(args.arm, **l34_opts)
     check(Path(args.name).name == args.name and args.name not in (".", ".."), "bad name")
     check(not args.trigger or args.mode == "mixed", "trigger only mixed")
     check(args.arm != "P256" or args.n == 4096, "P256 at 4096 only")
@@ -189,4 +257,4 @@ if __name__ == "__main__":
     from blocks import cell
     with lock():
         cell(args.name, args.case, args.arm, args.mode, args.n, args.block, args.swap, not args.off,
-             args.trigger, args.cool_to, args.short_warm)
+             args.trigger, args.cool_to, args.short_warm, l34_opts=l34_opts if args.arm in L34_ARMS else None)

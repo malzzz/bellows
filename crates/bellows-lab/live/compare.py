@@ -47,23 +47,24 @@ def flatten(result, forecasts):
             if i in result["roles"]:
                 d[f"late{i}"] = result["roles"][i]["ttft"]
         if not d["trigger"]:
-            row = forecasts[d["case"], d["arm"], d["n"]]
-            plan = row["plan"]
-            metrics = plan["metrics"]
-            pred = dict(F=metrics["max_ttft_s"], G=metrics["max_gap_s"], T=metrics["end_s"],
-                        score=plan["score_s"], goodput=plan["output_tps"])
-            for w in plan["workers"]:
-                for e in w["emissions"]:
-                    i = e["job"]
-                    if i > 2:
-                        pred[f"late{i}"] = e["first_s"] - row["jobs"][i-1]["arrival"]
-                    elif i == 1:
-                        pred["gap"] = e["max_gap_s"]
-                    else:
-                        pred["long"] = e["last_s"] - row["jobs"][i-1]["arrival"]
-            for k, v in pred.items():
-                d[k+"_pred"] = v
-                d[k+"_resid"] = d[k] - v
+            row = forecasts.get((d["case"], d["arm"], d["n"]))
+            if row is not None:
+                plan = row["plan"]
+                metrics = plan["metrics"]
+                pred = dict(F=metrics["max_ttft_s"], G=metrics["max_gap_s"], T=metrics["end_s"],
+                            score=plan["score_s"], goodput=plan["output_tps"])
+                for w in plan["workers"]:
+                    for e in w["emissions"]:
+                        i = e["job"]
+                        if i > 2:
+                            pred[f"late{i}"] = e["first_s"] - row["jobs"][i-1]["arrival"]
+                        elif i == 1:
+                            pred["gap"] = e["max_gap_s"]
+                        else:
+                            pred["long"] = e["last_s"] - row["jobs"][i-1]["arrival"]
+                for k, v in pred.items():
+                    d[k+"_pred"] = v
+                    d[k+"_resid"] = d[k] - v
     return d
 
 
@@ -76,7 +77,10 @@ def paired(results):
                 raise ValueError(f"duplicate {key} {r['arm']}")
             by[key][r["arm"]] = r
     for (case, n, trigger, block), arms in by.items():
-        for a, b in ("BA", "CA", "CB", "CD", "DA", "EA", "FB", "FE", "FC", "EC", ("P64", "S64")):
+        for a, b in ("BA", "CA", "CB", "CD", "DA", "EA", "FB", "FE", "FC", "EC",
+                     ("P64", "S64"), ("L34", "A"), ("L34", "B"), ("L34", "E"),
+                     ("L34", "F"), ("L34", "P64"), ("L34", "L3"),
+                     ("L3", "A"), ("L3", "F"), ("L3", "P64")):
             if a in arms and b in arms:
                 x, y = arms[a], arms[b]
                 d = dict(case=case, n=n, trigger=trigger, block=block, effect=f"{a}-{b}", x=x["name"], y=y["name"])

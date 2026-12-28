@@ -3,6 +3,7 @@
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
+#include "../tools/server/server-lab.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
@@ -1270,6 +1271,354 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_server_lab_l34(testing & t) {
+    auto set_env = [](const char * k, const char * v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) {
+            setenv(k, v, 1);
+        } else {
+            unsetenv(k);
+        }
+#endif
+    };
+
+    const char * env_keys[] = {
+        "TOSH_LAB_L34_DISABLE",
+        "TOSH_LAB_BUDGET_MS",
+        "TOSH_LAB_PRIORITY",
+        "TOSH_LAB_ISOLATE_SHORT",
+        "TOSH_LAB_SHAPE_SNAP",
+        "TOSH_LAB_SHORT_MAX",
+        "TOSH_LAB_DEEP_CTX",
+        "TOSH_MGPU_ONESHOT_F32",
+        "TOSH_MGPU_ONESHOT_F16",
+        "TOSH_MGPU_PEER_MIN_ELEMS",
+        "TOSH_MGPU_PEER_MIN_BATCH",
+    };
+
+    struct env_guard {
+        std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved;
+        ~env_guard() {
+            for (const auto & item : saved) {
+#if defined(_WIN32)
+                _putenv_s(item.first.c_str(), item.second.first ? item.second.second.c_str() : "");
+#else
+                if (item.second.first) {
+                    setenv(item.first.c_str(), item.second.second.c_str(), 1);
+                } else {
+                    unsetenv(item.first.c_str());
+                }
+#endif
+            }
+        }
+    } guard;
+
+    for (const char * k : env_keys) {
+        const char * cur = std::getenv(k);
+        guard.saved.push_back({k, {cur != nullptr, cur ? std::string(cur) : std::string()}});
+        set_env(k, nullptr);
+    }
+
+    t.test("config defaults and reversible toggles", [&](testing & t) {
+        const auto def = server_lab::config::from_env();
+        t.assert_true("default inactive", !def.l34_active());
+        t.assert_equal("default priority", (int32_t) 0, def.priority_mode);
+        t.assert_true("default budget off", def.budget_ms == 0.0);
+        t.assert_true("default isolate off", !def.isolate_short);
+        t.assert_true("default shape_snap off", !def.shape_snap);
+
+        set_env("TOSH_LAB_BUDGET_MS", "420");
+        const auto l34 = server_lab::config::from_env();
+        t.assert_true("budget enables l34", l34.l34_active());
+        t.assert_true("budget value", std::abs(l34.budget_ms - 420.0) < 1e-9);
+        t.assert_equal("auto priority 2", (int32_t) 2, l34.priority_mode);
+        t.assert_true("auto isolate on", l34.isolate_short);
+        t.assert_true("auto shape_snap on", l34.shape_snap);
+
+        set_env("TOSH_LAB_ISOLATE_SHORT", "0");
+        set_env("TOSH_LAB_SHAPE_SNAP", "0");
+        set_env("TOSH_LAB_SHORT_MAX", "256");
+        set_env("TOSH_LAB_DEEP_CTX", "2048");
+        const auto ablate = server_lab::config::from_env();
+        t.assert_true("ablate isolate off", !ablate.isolate_short);
+        t.assert_true("ablate shape_snap off", !ablate.shape_snap);
+        t.assert_equal("short_max override", (int32_t) 256, ablate.short_max_tokens);
+        t.assert_equal("deep_ctx override", (int32_t) 2048, ablate.deep_ctx_tokens);
+
+        set_env("TOSH_LAB_L34_DISABLE", "false");
+        const auto not_killed = server_lab::config::from_env();
+        t.assert_true("disable=false keeps l34 active", not_killed.l34_active());
+
+        set_env("TOSH_LAB_ISOLATE_SHORT", "off");
+        set_env("TOSH_LAB_SHAPE_SNAP", "NO");
+        const auto word_falsy = server_lab::config::from_env();
+        t.assert_true("off disables isolate", !word_falsy.isolate_short);
+        t.assert_true("NO disables shape_snap", !word_falsy.shape_snap);
+
+        set_env("TOSH_LAB_L34_DISABLE", "1");
+        const auto killed = server_lab::config::from_env();
+        t.assert_true("master disable kills l34", !killed.l34_active());
+        t.assert_true("master disable clears budget", killed.budget_ms == 0.0);
+        t.assert_equal("master disable clears priority 2", (int32_t) 0, killed.priority_mode);
+
+        // Master L3+L4 disable still preserves explicit L2 TOSH_LAB_PRIORITY=1.
+        set_env("TOSH_LAB_PRIORITY", "1");
+        const auto l2_kept = server_lab::config::from_env();
+        t.assert_equal("l2 priority preserved", (int32_t) 1, l2_kept.priority_mode);
+        t.assert_true("l34 stays inactive", !l2_kept.l34_active());
+
+        // Malformed/non-positive budget values stay disabled.
+        for (const char * k : env_keys) {
+            set_env(k, nullptr);
+        }
+        for (const char * bad : {"-10", "0", "nan", "inf", "abc", "450xyz"}) {
+            set_env("TOSH_LAB_BUDGET_MS", bad);
+            const auto bad_cfg = server_lab::config::from_env();
+            t.assert_true(std::string("reject bad budget ") + bad, !bad_cfg.l34_active() && bad_cfg.budget_ms == 0.0);
+        }
+        set_env("TOSH_LAB_BUDGET_MS", nullptr);
+
+        // Malformed integer overrides must NOT silently overwrite defaults (e.g. deep_ctx -> 0).
+        set_env("TOSH_LAB_DEEP_CTX", "abc");
+        set_env("TOSH_LAB_SHORT_MAX", "96xyz");
+        set_env("TOSH_LAB_PRIORITY", "2x");
+        const auto bad_ints = server_lab::config::from_env();
+        t.assert_equal("reject bad deep_ctx", (int32_t) 1024, bad_ints.deep_ctx_tokens);
+        t.assert_equal("reject bad short_max", (int32_t) 128, bad_ints.short_max_tokens);
+        t.assert_equal("reject bad priority", (int32_t) 0, bad_ints.priority_mode);
+        set_env("TOSH_LAB_DEEP_CTX", "0");
+        t.assert_equal("accept explicit zero deep_ctx", (int32_t) 0, server_lab::config::from_env().deep_ctx_tokens);
+        set_env("TOSH_LAB_DEEP_CTX", nullptr);
+        set_env("TOSH_LAB_SHORT_MAX", nullptr);
+        set_env("TOSH_LAB_PRIORITY", nullptr);
+    });
+
+    t.test("collective env precedence and ladder pruning", [&](testing & t) {
+        server_lab::hardware_profile hw;
+        hw.tp_width      = 4;
+        hw.n_embd        = 3072;
+        hw.hybrid_or_rec = true;
+        hw.shape_snap    = true;
+
+        server_lab::hardware_profile::apply_collective_env(hw, "nemochonk");
+        t.assert_true("nemochonk default f32", hw.f32_oneshot);
+        t.assert_equal("tp4 default elems", (int64_t) 327680, hw.peer_min_elems);
+        t.assert_equal("nemochonk pmr", (int32_t) 107, hw.peer_min_rows());
+        t.assert_true("nemochonk prunes 64", hw.build_ladder() == std::vector<int32_t>({32, 128, 192, 256, 384, 512}));
+
+        set_env("TOSH_MGPU_ONESHOT_F32", "0");
+        server_lab::hardware_profile::apply_collective_env(hw, "nemochonk");
+        t.assert_true("f32=0 opt-out", !hw.f32_oneshot);
+        t.assert_true("opt-out keeps 64", hw.build_ladder() == std::vector<int32_t>({32, 64, 128, 192, 256, 384, 512}));
+
+        set_env("TOSH_MGPU_ONESHOT_F32", "1");
+        set_env("TOSH_MGPU_ONESHOT_F16", "1");
+        hw.n_embd = 2048;
+        server_lab::hardware_profile::apply_collective_env(hw, "qwen4exp");
+        t.assert_true("f32=1 beats f16=1", hw.f32_oneshot);
+        t.assert_equal("qwen4 pmr", (int32_t) 160, hw.peer_min_rows());
+        t.assert_true("qwen4 forced f32 prunes 64 and 128", hw.build_ladder() == std::vector<int32_t>({32, 192, 256, 384, 512}));
+
+        set_env("TOSH_MGPU_ONESHOT_F32", nullptr);
+        set_env("TOSH_MGPU_ONESHOT_F16", nullptr);
+        hw.n_embd = 5120;
+        server_lab::hardware_profile::apply_collective_env(hw, "qwen35");
+        t.assert_true("qwen35 default auto-f16", !hw.f32_oneshot);
+        t.assert_equal("qwen35 pmr", (int32_t) 64, hw.peer_min_rows());
+        t.assert_true("qwen35 keeps 64", hw.build_ladder() == std::vector<int32_t>({32, 64, 128, 192, 256, 384, 512}));
+
+        // Pure-attention vs hybrid vs sequential split_equal prompt_budget alignment.
+        const auto q_ladder = hw.build_ladder();
+        t.assert_equal("hybrid +1 peel at 64", (int32_t) 65, hw.prompt_budget(q_ladder, 64, 1, true));
+        t.assert_equal("hybrid no +1 when non-unit", (int32_t) 64, hw.prompt_budget(q_ladder, 64, 4, false));
+
+        // Hybrid with tight n_batch == n_ubatch steps down to avoid 510 partial tile.
+        auto tight = hw;
+        tight.n_batch  = 512;
+        tight.n_ubatch = 512;
+        const auto tight_plan = tight.plan_prompt_budget(q_ladder, 6, 1, true, false);
+        t.assert_equal("tight hybrid steps down to 384", (int32_t) 384, tight_plan.target_rung);
+        t.assert_equal("tight hybrid budget 385", (int32_t) 385, tight_plan.prompt_tokens);
+
+        // Pure-attention unified KV (split_simple) vs non-unified KV (split_equal sequential).
+        hw.hybrid_or_rec = false;
+        t.assert_equal("attn total-align 512", (int32_t) 511, hw.prompt_budget(q_ladder, 512, 1, true));
+        t.assert_equal("attn total-align 128", (int32_t) 125, hw.prompt_budget(q_ladder, 128, 3, true));
+        const auto snap = hw.plan_prompt_budget(q_ladder, 0, 32, true, false);
+        t.assert_equal("attn snap up prompt", (int32_t) 32, snap.prompt_tokens);
+        t.assert_equal("attn snap up rung_idx", (size_t) 1, snap.rung_idx);
+        t.assert_equal("attn snap up rung", (int32_t) 64, snap.target_rung);
+        t.assert_equal("zero room guard", (int32_t) 0, hw.prompt_budget(q_ladder, 128, 1024, true));
+
+        hw.kv_unified = false;
+        t.assert_true("non-kvu uses split_equal sequential",
+                hw.effective_split_kind() == server_lab::hardware_profile::split_kind::equal_sequential);
+        t.assert_equal("non-kvu seq peel true -> 129", (int32_t) 129,
+                hw.plan_prompt_budget(q_ladder, 2, 2, true, true).prompt_tokens);
+        t.assert_equal("non-kvu seq peel false -> 128", (int32_t) 128,
+                hw.plan_prompt_budget(q_ladder, 2, 2, true, false).prompt_tokens);
+    });
+
+    t.test("bounded continuation fairness and cancellation", [&](testing & t) {
+        struct slot_stub {
+            int id;
+            bool eligible;
+            int done;
+            int total;
+        };
+        server_lab::turns turns;
+        auto step_order = [&](std::vector<slot_stub> & s) {
+            return turns.order_bounded(
+                s,
+                [](const slot_stub & x) { return x.eligible; },
+                [](const slot_stub & x) { return x.done < x.total; },
+                [](const slot_stub & x) { return x.done > 0 && x.done < x.total && x.total <= 128; },
+                [](const slot_stub & x) { return x.done == 0 && x.total <= 128; });
+        };
+
+        std::vector<slot_stub> s = {{0, true, 64, 64}, {1, true, 128, 2048}, {2, true, 64, 96}, {3, true, 0, 64}};
+        t.assert_true("continuing short promoted", step_order(s));
+        t.assert_equal("slot 2 first", 2, s[1].id);
+        t.assert_true("owed set", turns.owed);
+
+        // Cancelling promotion clears owed cleanly.
+        turns.cancel_promotion();
+        t.assert_true("owed cleared", !turns.owed);
+
+        // 100-turn flood of fresh shorts preserves strict 50% floor for oldest background prompt.
+        int bg_turns = 0;
+        for (int k = 0; k < 100; ++k) {
+            std::vector<slot_stub> flood = {{0, true, 10, 10}, {1, true, 64, 8192}, {10 + k, true, 0, 64}};
+            step_order(flood);
+            if (flood[1].id == 1) {
+                ++bg_turns;
+            }
+        }
+        t.assert_equal("strict 50% bg fairness", 50, bg_turns);
+    });
+
+    t.test("step controller convergence, drift, reset, and filters", [&](testing & t) {
+        server_lab::hardware_profile nemo;
+        nemo.n_embd         = 3072;
+        nemo.tp_width       = 4;
+        nemo.peer_min_elems = 327680;
+        nemo.f32_oneshot    = true;
+        nemo.hybrid_or_rec  = true;
+
+        server_lab::step_controller ctrl;
+        ctrl.init(nemo, 450.0);
+        t.assert_equal("initial rung 128", (int32_t) 128, ctrl.current_rung());
+
+        auto mk = [&](int32_t n_prompt, int32_t pos, bool isolated) {
+            server_lab::step_controller::pending_step st;
+            st.active          = true;
+            st.rung_idx        = ctrl.rung_idx;
+            st.target_rung     = ctrl.current_rung();
+            st.expected_prompt = ctrl.current_rung();
+            st.n_decode        = 1;
+            st.n_prompt        = n_prompt;
+            st.prompt_pos      = pos;
+            st.isolated        = isolated;
+            return st;
+        };
+
+        // Async unsynced step and its immediately following drain step must be filtered out.
+        t.assert_true("unsynced not observed", !ctrl.observe_step(mk(128, 0, false), false, 1.5));
+        t.assert_true("unsynced latched", ctrl.had_unsynced_prev);
+        t.assert_true("drain not observed", !ctrl.observe_step(mk(128, 128, false), true, 950.0));
+        t.assert_true("unsynced cleared", !ctrl.had_unsynced_prev);
+        t.assert_equal("rung unchanged on drain", (int32_t) 128, ctrl.current_rung());
+
+        // Isolated short turn and tiny prompt tail do not pollute EWMA or last_prompt_pos.
+        t.assert_true("isolated observed cleanly", ctrl.observe_step(mk(64, 0, true), true, 120.0));
+        t.assert_true("tail observed cleanly", ctrl.observe_step(mk(12, 4999, false), true, 40.0));
+        t.assert_true("ewma still unseen", ctrl.rung_ms[ctrl.rung_idx] == 0.0);
+        t.assert_equal("tail did not touch last_prompt_pos", (int32_t) -1, ctrl.last_prompt_pos);
+
+        // Ramp 128 -> 192 -> 256 and stabilize at 256.
+        for (int i = 0; i < 3; ++i) {
+            ctrl.observe_step(mk(128, i * 128, false), true, 290.0);
+        }
+        t.assert_equal("climbed to 192", (int32_t) 192, ctrl.current_rung());
+        for (int i = 0; i < 3; ++i) {
+            ctrl.observe_step(mk(192, 512 + i * 192, false), true, 350.0);
+        }
+        t.assert_equal("climbed to 256", (int32_t) 256, ctrl.current_rung());
+        for (int i = 0; i < 8; ++i) {
+            ctrl.observe_step(mk(256, 2048 + i * 256, false), true, 415.0);
+        }
+        t.assert_equal("locked at 256", (int32_t) 256, ctrl.current_rung());
+
+        // Depth drift pushes 256 -> 192; stale pos=896 EMA on 192 re-seeds at 96K -> immediate drop to 128.
+        ctrl.observe_step(mk(256, 96000, false), true, 520.0);
+        t.assert_equal("dropped to 192", (int32_t) 192, ctrl.current_rung());
+        ctrl.observe_step(mk(192, 96256, false), true, 470.0);
+        t.assert_equal("stale ema re-seeded drop to 128", (int32_t) 128, ctrl.current_rung());
+        ctrl.observe_step(mk(128, 96512, false), true, 860.0);
+        t.assert_equal("emergency drop to 32", (int32_t) 32, ctrl.current_rung());
+        ctrl.observe_step(mk(32, 0, false), true, 180.0);
+        t.assert_true("depth reset clears all rungs", ctrl.rung_ms[1] == 0.0 && ctrl.rung_ms[2] == 0.0);
+        for (int i = 1; i < 3; ++i) {
+            ctrl.observe_step(mk(32, i * 32, false), true, 180.0);
+        }
+        t.assert_equal("depth reset recovers 128", (int32_t) 128, ctrl.current_rung());
+
+        // High decode concurrency on pure-attention split_simple: expected_prompt=12 (< 32/2=16) still climbs.
+        server_lab::hardware_profile attn;
+        attn.hybrid_or_rec = false;
+        server_lab::step_controller attn_ctrl;
+        attn_ctrl.init(attn, 450.0);
+        attn_ctrl.rung_idx = 0; // rung 32
+        for (int i = 0; i < 3; ++i) {
+            const auto plan = attn_ctrl.plan_prompt_budget(20, true, false);
+            t.assert_equal("high decode expected prompt", (int32_t) 12, plan.prompt_tokens);
+            server_lab::step_controller::pending_step st;
+            st.active          = true;
+            st.rung_idx        = plan.rung_idx;
+            st.target_rung     = plan.target_rung;
+            st.expected_prompt = plan.prompt_tokens;
+            st.n_decode        = 20;
+            st.n_prompt        = 12;
+            st.prompt_pos      = i * 12;
+            attn_ctrl.observe_step(st, true, 90.0);
+        }
+        t.assert_equal("high decode climbs to 64", (int32_t) 64, attn_ctrl.current_rung());
+    });
+
+    t.test("sequential peel lookahead skips ineligible slots", [&](testing & t) {
+        struct fake_slot {
+            int32_t id;
+            bool    eligible_prompt;
+        };
+        const std::vector<fake_slot> gen = { {0, false}, {1, false} };
+        auto is_elig = [](const fake_slot & s) { return s.eligible_prompt; };
+        auto get_id  = [](const fake_slot & s) { return s.id; };
+
+        // Ineligible slot 2 (e.g., TTS/REALTIME/WAIT_OTHER/incompatible) before eligible slot 3 -> false.
+        const std::vector<fake_slot> f1 = { {0, false}, {1, false}, {2, false}, {3, true} };
+        t.assert_true("ineligible id=2 skipped, eligible id=3 has no peel",
+                      !server_lab::has_sequential_peel(f1, gen, is_elig, get_id));
+
+        // Ineligible slot 3 before eligible slot 2 -> true (gen id=1 + 1 == 2).
+        const std::vector<fake_slot> f2 = { {0, false}, {1, false}, {3, false}, {2, true} };
+        t.assert_true("ineligible id=3 skipped, eligible id=2 peels",
+                      server_lab::has_sequential_peel(f2, gen, is_elig, get_id));
+
+        // No eligible prompt slots -> false.
+        const std::vector<fake_slot> f3 = { {0, false}, {2, false} };
+        t.assert_true("no eligible prompt -> false",
+                      !server_lab::has_sequential_peel(f3, gen, is_elig, get_id));
+
+        // Generating id=2, eligible prompt id=0 -> false.
+        const std::vector<fake_slot> gen2 = { {2, false} };
+        const std::vector<fake_slot> f4   = { {0, true}, {2, false} };
+        t.assert_true("prompt id=0 before gen id=2 -> false",
+                      !server_lab::has_sequential_peel(f4, gen2, is_elig, get_id));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1309,6 +1658,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("server_lab_l34",                  test_server_lab_l34);
 
     return t.summary();
 }

@@ -20,13 +20,13 @@ def cooled(max_c=62):
     raise TimeoutError("cooldown")
 
 
-def cell(name, case, arm, mode, n, block=0, swap=False, trace=True, trigger=False, max_c=62, short_warm=512):
+def cell(name, case, arm, mode, n, block=0, swap=False, trace=True, trigger=False, max_c=62, short_warm=512, l34_opts=None):
     folder = ROOT/name
     check(not folder.exists(), "existing run")
     wait = cooled(max_c)
     print(time.asctime(), name, "cooldown", round(wait, 2), flush=True)
     try:
-        run(folder, case, arm, mode, n, block, swap, trace, trigger, short_warm=short_warm)
+        run(folder, case, arm, mode, n, block, swap, trace, trigger, short_warm=short_warm, **(l34_opts or {}))
     finally:
         if (folder/"manifest.json").exists():
             write(folder/"cooldown.json", dict(seconds=wait, target=max_c))

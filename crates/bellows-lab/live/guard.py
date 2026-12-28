@@ -187,7 +187,7 @@ class Guard:
             check(i in self.allowed or diff < .35*GIB, "unexpected mapping")
         self.meta.setdefault("verified", []).append(s)
 
-    def launch(self, name, dies, slots, ctx, model, share, priority, trace, timeout):
+    def launch(self, name, dies, slots, ctx, model, share, priority, trace, timeout, extra_env=None):
         check(dies in ([0, 1], [2, 3], [0, 1, 2, 3]), "unsupported layout")
         check(not self.allowed.intersection(dies), "overlap")
         if self.children:
@@ -199,6 +199,8 @@ class Guard:
             port = sock.getsockname()[1]
         env = dict(TOSH_PREFILL_SHARE=str(share), TOSH_PREFIX_COPY="0", TOSH_LAB_REGISTRY="1",
                    TOSH_LAB_PRIORITY=str(int(priority)), TOSH_MGPU_TRACE="1", TOSH_MOE_PROFILE="1")
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
         if trace:
             env["TOSH_LAB_TRACE"] = str(self.folder / (name + ".csv"))
         if len(dies) == 4:

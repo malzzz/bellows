@@ -1,4 +1,5 @@
 //! Bounded offline planning for warm workers. All predictions are modeled.
+pub mod adaptive;
 mod admission;
 mod input;
 mod planner;
@@ -7,6 +8,10 @@ mod replay;
 pub mod report;
 mod topology;
 
+pub use adaptive::{
+    AdaptiveDiagnostics, AdaptiveReplay, BudgetPlan, CostModel, HardwareProfile, PendingStep,
+    SchedulePolicy, SplitKind, StepController, Turns, replay_adaptive,
+};
 pub use admission::{Admission, Charge, Rejection};
 pub use input::{Case, Config, Job, MAX_BYTES, parse};
 pub use planner::{Attempt, Outcome, Plan, Planner, Policy, Status, Worker, best};

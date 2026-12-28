@@ -87,3 +87,36 @@ the reference snapshot.
 layout and bounded reservation model. Invalid input, work or solver limits
 (60 seconds per MILP), solver errors and invalid witnesses exit nonzero on
 stderr. Discard partial CSV on failure. No fallback plan is substituted.
+
+## L3+L4 adaptive scheduling
+
+CPU-only closed-loop replay and opt-in `llama-server` integration (`server-lab.h`,
+`server-context.cpp`) combining:
+
+1. Per-rung EWMA step-time budgeting with a two-point secant probe predictor over a
+   C7/C12 hardware-aligned discrete chunk ladder (`32, 64, 128, 192, 256, 384, 512, ...`)
+   that prunes TP4 F32 one-shot dead zones below the `327680`-element peer gate (e.g.,
+   `64` on NemoChonk) and aligns prompt budgets to exact ubatch tile boundaries for both
+   pure-attention (`split_simple`) and hybrid/recurrent (`split_equal`) models.
+2. Bounded continuation priority (`order_bounded`) preferring partially serviced short
+   prompts ahead of fresh short prompts with strict 1-for-1 fairness to the oldest pending
+   prompt, plus short-prompt isolation from deep/long prompts.
+
+Run the offline L3+L4 comparison sweep or single-case JSON forecast:
+
+```sh
+cargo run -p bellows-lab --example l34 --release --locked --offline
+target/release/bellows-lab adaptive crates/bellows-lab/fixtures/cases.csv --case nemo --width 4 --budget-ms 450 --cost-model hw
+```
+
+Production `llama-server` defaults are unchanged unless opted in via environment toggles:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `TOSH_LAB_BUDGET_MS` | unset (off) | Target synchronized step budget in ms (enables closed-loop ladder + bounded continuation + short isolation) |
+| `TOSH_LAB_PRIORITY` | unset (0) | `1` = L2 fresh-short only, `2` = L3 bounded continuation (auto `2` when `TOSH_LAB_BUDGET_MS > 0`) |
+| `TOSH_LAB_ISOLATE_SHORT` | auto | `1`/`0` override for short-prompt isolation from deep/long prompts |
+| `TOSH_LAB_SHAPE_SNAP` | auto | `1`/`0` override for dead-zone pruning and exact ubatch alignment |
+| `TOSH_LAB_SHORT_MAX` | `128` | Max original prompt tokens eligible for short-prompt priority/isolation |
+| `TOSH_LAB_DEEP_CTX` | `1024` | Prompt position threshold treated as deep context |
+| `TOSH_LAB_L34_DISABLE` | unset (0) | Set `1` to cleanly disable all L3+L4 features back to stock/L2 path |
