@@ -3484,6 +3484,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // TurboQuant pre-rotate-queries: WHT-rotate Q so <Q_rot, K_rot> preserves scores.
     // K is stored WHT-rotated by the turbo quantizer; the orthogonal rotation cancels.
     static const bool diag_no_wht = getenv("TOSH_DIAG_NO_WHT") != nullptr;
+    const bool is_turbo_kv =
+        k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 ||
+        v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0;
+    const int64_t orig_head_v = v_mla ? v_mla->ne[0]
+        : (hparams.is_mla() && hparams.n_lora_kv > 0 ? (int64_t) hparams.n_lora_kv : (int64_t) hparams.n_embd_head_v(il));
     if (q->ne[0] < k->ne[0]) {
         q = ggml_pad(ctx0, q, k->ne[0] - q->ne[0], 0, 0, 0);
     }
@@ -3651,8 +3656,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             }
         }
 
-        const int64_t orig_head_v = hparams.n_embd_head_v(il);
-        if (orig_head_v != cur->ne[0]) {
+        if (is_turbo_kv && orig_head_v < cur->ne[0]) {
             cur = ggml_view_4d(ctx0, cur, orig_head_v, cur->ne[1], cur->ne[2], cur->ne[3], cur->nb[1], cur->nb[2], cur->nb[3], 0);
             cur = ggml_cont(ctx0, cur);
         }
@@ -3765,8 +3769,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             }
         }
 
-        const int64_t orig_head_v = hparams.n_embd_head_v(il);
-        if (orig_head_v != kqv->ne[0]) {
+        if (is_turbo_kv && orig_head_v < kqv->ne[0]) {
             kqv = ggml_view_4d(ctx0, kqv, orig_head_v, kqv->ne[1], kqv->ne[2], kqv->ne[3], kqv->nb[1], kqv->nb[2], kqv->nb[3], 0);
             kqv = ggml_cont(ctx0, kqv);
         }
@@ -4436,7 +4439,9 @@ ggml_tensor * llm_graph_context::build_attn(
     // MLA-style attention: the cached K is used as V
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+    const bool turbo_k = k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0;
+    const int64_t v_head = turbo_k ? k->ne[0] : v_cur->ne[0];
+    ggml_tensor * v = ggml_view_4d(ctx0, k, v_head, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
