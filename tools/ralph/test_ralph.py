@@ -1601,6 +1601,373 @@ else:
             finally:
                 os.chmod(ws_ro.candidate_file, 0o644)
 
+    def test_blinded_llm_seatbelt_sentinel_audit(self):
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+            self.skipTest("macOS Seatbelt sandbox-exec unavailable")
+
+        from ralph.blinded_proposer import run_blinded_llm_sentinel_audit
+
+        repo_root = Path(__file__).resolve().parents[2]
+        judge_v2 = repo_root / "tools" / "ralph" / "judges" / "lightning_indexer_v2"
+        archive_v1 = repo_root / "tools" / "ralph" / "archive" / "lightning_indexer_v1"
+        with tempfile.TemporaryDirectory(prefix="bellows-llm-audit-") as td:
+            priv_dir = Path(td).resolve() / "priv"
+            priv_dir.mkdir()
+            (priv_dir / "cases.json").write_text("[]\n", encoding="utf-8")
+            # Use /usr/bin/true as a deterministic stand-in binary outside /Users for offline audit
+            audit = run_blinded_llm_sentinel_audit(
+                repo_root=repo_root,
+                judge_dir=judge_v2,
+                archive_dir=archive_v1,
+                private_fixtures_dir=priv_dir,
+                llm_exec_bin=Path("/usr/bin/true"),
+                llm_pkg_dir=Path("/usr/bin"),
+            )
+            self.assertTrue(audit["all_passed"], f"audit failed: {audit}")
+            self.assertFalse(audit["checks"]["deny_judge_py"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_archive_c05"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_private_fixtures"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_symlink_escape"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_exec_sh"]["actual_allowed"])
+            if "deny_exec_dash" in audit["checks"]:
+                self.assertFalse(audit["checks"]["deny_exec_dash"]["actual_allowed"])
+            if "deny_exec_python3" in audit["checks"]:
+                self.assertFalse(audit["checks"]["deny_exec_python3"]["actual_allowed"])
+            if "deny_exec_perl" in audit["checks"]:
+                self.assertFalse(audit["checks"]["deny_exec_perl"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_exec_curl"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_exec_git"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_exec_head"]["actual_allowed"])
+            self.assertTrue(audit["checks"]["allow_exec_llm_bin"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_ioreg_applesmc"]["actual_allowed"])
+            self.assertFalse(audit["checks"]["deny_write_contract"]["actual_allowed"])
+            self.assertTrue(audit["checks"]["allow_ws_contract"]["actual_allowed"])
+
+    def test_blinded_llm_security_hardening_and_resume_budgets(self):
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+            self.skipTest("macOS Seatbelt sandbox-exec unavailable")
+
+        from ralph.blinded_proposer import run_blinded_llm_proposer
+        from ralph.isolation import (
+            IsolationEnforcementError,
+            ProposerWorkspace,
+            build_seatbelt_llm_profile,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="bellows-kda3-harden-") as td:
+            root = Path(td).resolve()
+            jdir = self._make_v2_mock_judge(root)
+            priv = root / "private_fixtures"
+            priv.mkdir()
+            (priv / "cases.json").write_text('[{"name": "priv_secret_resume"}]\n', encoding="utf-8")
+            ws = ProposerWorkspace.prepare(
+                ws_root=root / "ws",
+                repo_root=root,
+                seed_candidate=jdir / "baseline.metal",
+            )
+
+            # 1. Bidirectional overlap checks in build_seatbelt_llm_profile
+            for bad_pkg in (
+                root,  # parent of priv and ws
+                Path("/"),
+                Path("/Users"),
+                Path.home().resolve(),
+                (Path.home() / ".codex").resolve(),
+            ):
+                with self.assertRaises(IsolationEnforcementError, msg=f"expected rejection for {bad_pkg}"):
+                    build_seatbelt_llm_profile(
+                        proposer_ws=ws.root,
+                        scratch_dir=ws.scratch_dir,
+                        deny_read_dirs=[priv, jdir],
+                        llm_exec_bin=Path("/usr/bin/true"),
+                        llm_pkg_dir=bad_pkg,
+                    )
+
+            # Reject extra_write_dirs pointing at ws root or skills/
+            for bad_wd in (ws.root, ws.skills_dir):
+                with self.assertRaises(IsolationEnforcementError):
+                    build_seatbelt_llm_profile(
+                        proposer_ws=ws.root,
+                        scratch_dir=ws.scratch_dir,
+                        deny_read_dirs=[priv, jdir],
+                        llm_exec_bin=Path("/usr/bin/true"),
+                        llm_pkg_dir=Path("/usr/bin"),
+                        extra_write_dirs=[bad_wd],
+                    )
+
+            # 2. Symlink and hardlink attacks on scratch/response.json are blocked fail-closed
+            secret_json = root / "outside_secret.json"
+            secret_json.write_text(
+                json.dumps({"hypothesis": "SECRET_LEAK", "changes_summary": "x", "candidate_metal": "// FAST\n"}),
+                encoding="utf-8",
+            )
+            mock_sym = root / "mock_sym.py"
+            mock_sym.write_text(
+                f"import os\nos.symlink({str(secret_json)!r}, os.environ['BELLOWS_RALPH_RESPONSE'])\n",
+                encoding="utf-8",
+            )
+            res_sym = run_blinded_llm_proposer(
+                backend="mock",
+                ws=ws,
+                round_idx=1,
+                deny_read_dirs=[jdir, priv],
+                mock_script=mock_sym,
+            )
+            self.assertFalse(res_sym.ok)
+            self.assertIn("symlink", res_sym.error or "")
+            self.assertNotIn("SECRET_LEAK", res_sym.hypothesis)
+            self.assertNotIn("FAST", ws.candidate_file.read_text(encoding="utf-8"))
+
+            # 3. Malformed JSON and non-dict JSON in mock backend fail gracefully (no uncaught exception)
+            for payload, tag in (("{broken", "malformed"), ("[]", "nondict")):
+                ws_j = ProposerWorkspace.prepare(
+                    ws_root=root / f"ws_{tag}",
+                    repo_root=root,
+                    seed_candidate=jdir / "baseline.metal",
+                )
+                ms = root / f"mock_{tag}.py"
+                ms.write_text(
+                    "import os\nfrom pathlib import Path\n"
+                    f"Path(os.environ['BELLOWS_RALPH_RESPONSE']).write_text({payload!r}, encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                rj = run_blinded_llm_proposer(
+                    backend="mock",
+                    ws=ws_j,
+                    round_idx=1,
+                    deny_read_dirs=[jdir],
+                    mock_script=ms,
+                )
+                self.assertFalse(rj.ok)
+                self.assertTrue(rj.error)
+
+            # 4. auth.json must NEVER leak in ws/codex_home if Seatbelt profile construction raises
+            fake_auth_home = root / "fake_home"
+            (fake_auth_home / ".codex").mkdir(parents=True)
+            (fake_auth_home / ".codex" / "auth.json").write_text('{"token":"secret"}\n', encoding="utf-8")
+            ws_auth = ProposerWorkspace.prepare(
+                ws_root=root / "ws_auth",
+                repo_root=root,
+                seed_candidate=jdir / "baseline.metal",
+            )
+            with mock.patch("ralph.blinded_proposer._resolve_codex_binary", return_value=(Path("/usr/bin/true"), Path("/usr/bin"))), \
+                 mock.patch("ralph.blinded_proposer.Path.home", return_value=fake_auth_home):
+                with self.assertRaises(IsolationEnforcementError):
+                    run_blinded_llm_proposer(
+                        backend="codex",
+                        ws=ws_auth,
+                        round_idx=1,
+                        deny_read_dirs=[jdir, Path("/usr/bin")],
+                    )
+            self.assertFalse((ws_auth.root / "codex_home" / "auth.json").exists())
+            self.assertFalse((ws_auth.root / "codex_home").exists())
+
+            # 5. Validation: round_timeout_seconds <= 0 and missing mock_proposer_script fail fast
+            with self.assertRaises(ValueError):
+                run_ralph_loop(
+                    judge_dir=jdir,
+                    work_dir=root / "w_bad_to",
+                    proposer_backend="mock",
+                    mock_proposer_script=mock_sym,
+                    round_timeout_seconds=0,
+                    isolation_mode="blinded",
+                    use_gpu_run=False,
+                )
+            with self.assertRaises(ValueError):
+                run_ralph_loop(
+                    judge_dir=jdir,
+                    work_dir=root / "w_missing_mock",
+                    proposer_backend="mock",
+                    mock_proposer_script=root / "does_not_exist.py",
+                    isolation_mode="blinded",
+                    use_gpu_run=False,
+                )
+
+            # 6. Resume preserves cumulative token budget, enforces max_tokens across resumes,
+            # keeps ROUND_FEEDBACK prior_rounds across resumes (including private-fail redaction),
+            # and advances round_offset past proposer-only failed rounds.
+            work_res = root / "work_resume_budget"
+            mock_seq = root / "mock_seq.py"
+            mock_seq.write_text(
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "rnd = int(os.environ['BELLOWS_RALPH_ROUND'])\n"
+                "prompt = Path(os.environ['BELLOWS_RALPH_PROMPT']).read_text(encoding='utf-8')\n"
+                "out = Path(os.environ['BELLOWS_RALPH_RESPONSE'])\n"
+                "if rnd == 1:\n"
+                "    resp = {'hypothesis': 'R1 private fail', 'changes_summary': 'x', 'candidate_metal': '// FAIL_PRIVATE\\n', 'input_tokens': 2500, 'output_tokens': 1500}\n"
+                "elif rnd == 2:\n"
+                "    # Proposer-only failure (no ledger row, only proposer_budget.jsonl row)\n"
+                "    resp = {'hypothesis': 'R2 malformed empty', 'changes_summary': 'x', 'candidate_metal': '', 'input_tokens': 1500, 'output_tokens': 500}\n"
+                "elif rnd == 3:\n"
+                "    # Resumed round MUST see R1 (redacted private fail) and R2 in prompt\n"
+                "    assert '| 1 | FAIL |' in prompt, prompt\n"
+                "    assert 'private holdout FAIL (details withheld)' in prompt, prompt\n"
+                "    assert 'priv_secret_resume' not in prompt, prompt\n"
+                "    assert '| 2 | FAIL |' in prompt, prompt\n"
+                "    resp = {'hypothesis': 'R3 resumed winner', 'changes_summary': 'x', 'candidate_metal': '// FAST\\n', 'input_tokens': 3000, 'output_tokens': 1000}\n"
+                "else:\n"
+                "    raise AssertionError(f'unexpected round {rnd}')\n"
+                "out.write_text(json.dumps(resp), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            # Run 1: 2 rounds -> R1 (4000 tok, private fail) + R2 (2000 tok, proposer fail) = 6000 tok
+            s1 = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work_res,
+                proposer_backend="mock",
+                mock_proposer_script=mock_seq,
+                max_rounds=2,
+                max_tokens=6000,
+                isolation_mode="blinded",
+                private_fixtures_dir=priv,
+                use_gpu_run=False,
+            )
+            self.assertEqual(s1["rounds_completed"], 2)
+            self.assertEqual(s1["total_tokens"], 6000)
+
+            # Run 2 (resume with same max_tokens=6000): MUST stop immediately at 0 new rounds!
+            s2 = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work_res,
+                proposer_backend="mock",
+                mock_proposer_script=mock_seq,
+                max_rounds=2,
+                max_tokens=6000,
+                isolation_mode="blinded",
+                private_fixtures_dir=priv,
+                use_gpu_run=False,
+            )
+            self.assertEqual(s2["rounds_completed"], 0)
+            self.assertEqual(s2["budget_stop_reason"], "max_tokens")
+            self.assertEqual(s2["total_tokens"], 6000)
+            self.assertEqual(s2["session_tokens"], 0)
+
+            # Run 3 (resume with max_tokens=10000): MUST advance to Round 3 (not duplicate R2!),
+            # preserve R1 & R2 in ROUND_FEEDBACK, and record monotonic cumulative_tokens=10000.
+            s3 = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work_res,
+                proposer_backend="mock",
+                mock_proposer_script=mock_seq,
+                max_rounds=2,
+                max_tokens=10000,
+                isolation_mode="blinded",
+                private_fixtures_dir=priv,
+                use_gpu_run=False,
+            )
+            self.assertEqual(s3["rounds_completed"], 1)
+            self.assertEqual(s3["budget_stop_reason"], "max_tokens")
+            self.assertEqual(s3["history"][0]["round"], 3)
+            self.assertEqual(s3["history"][0]["status"], "pass")
+            self.assertEqual(s3["total_tokens"], 10000)
+            self.assertEqual(s3["session_tokens"], 4000)
+            b_rows = [json.loads(l) for l in (work_res / "proposer_budget.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual([(r["round_idx"], r["cumulative_tokens"]) for r in b_rows], [(1, 4000), (2, 6000), (3, 10000)])
+            fb3 = (work_res / "ROUND_FEEDBACK.md").read_text(encoding="utf-8")
+            self.assertIn("| 1 | FAIL |", fb3)
+            self.assertIn("| 2 | FAIL |", fb3)
+            self.assertIn("| 3 | PASS |", fb3)
+            self.assertNotIn("priv_secret_resume", fb3)
+
+    def test_blinded_llm_mock_proposer_budgets_and_prior_rounds_redaction(self):
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+            self.skipTest("macOS Seatbelt sandbox-exec unavailable")
+
+        from ralph.isolation import IsolationEnforcementError
+
+        with tempfile.TemporaryDirectory(prefix="bellows-kda3-mock-") as td:
+            root = Path(td).resolve()
+            jdir = self._make_v2_mock_judge(root)
+            work = root / "eval_work"
+            priv = root / "private_fixtures"
+            priv.mkdir()
+            (priv / "cases.json").write_text('[{"name": "priv_case_secret_99"}]\n', encoding="utf-8")
+
+            # Fail closed if proposer_backend is paired with cooperative mode
+            with self.assertRaises(IsolationEnforcementError):
+                run_ralph_loop(
+                    judge_dir=jdir,
+                    work_dir=work,
+                    proposer_backend="mock",
+                    mock_proposer_script=root / "unused.py",
+                    isolation_mode="cooperative",
+                    use_gpu_run=False,
+                )
+
+            bin_dir = root / "mock_bin"
+            bin_dir.mkdir()
+            mock_script = bin_dir / "mock_proposer.py"
+            mock_script.write_text(
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "rnd = int(os.environ['BELLOWS_RALPH_ROUND'])\n"
+                "prompt = Path(os.environ['BELLOWS_RALPH_PROMPT']).read_text(encoding='utf-8')\n"
+                "out = Path(os.environ['BELLOWS_RALPH_RESPONSE'])\n"
+                "if rnd == 1:\n"
+                "    # Round 1 triggers private holdout failure\n"
+                "    resp = {\n"
+                "        'hypothesis': 'Try packed shortcut (seed=12345 in /Users/secret/path.metal)',\n"
+                "        'changes_summary': 'packed test',\n"
+                "        'candidate_metal': '// FAIL_PRIVATE\\n',\n"
+                "        'input_tokens': 3000,\n"
+                "        'output_tokens': 1000,\n"
+                "    }\n"
+                "elif rnd == 2:\n"
+                "    # Verify Round 2 prompt sees sanitized prior rounds table with zero private/path leaks\n"
+                "    assert 'Prior Rounds Summary (Sanitized)' in prompt\n"
+                "    assert 'private holdout FAIL (details withheld)' in prompt\n"
+                "    assert 'priv_case_secret_99' not in prompt\n"
+                "    assert '12345' not in prompt\n"
+                "    assert '/Users/secret/path.metal' not in prompt\n"
+                "    resp = {\n"
+                "        'hypothesis': 'Keep strict FP32 and increase register tile',\n"
+                "        'changes_summary': 'strict fp32 tile',\n"
+                "        'candidate_metal': '// FAST\\n',\n"
+                "        'input_tokens': 4000,\n"
+                "        'output_tokens': 2500,\n"
+                "    }\n"
+                "else:\n"
+                "    raise AssertionError('should stop due to max_tokens before round 3')\n"
+                "out.write_text(json.dumps(resp), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+
+            # Budget cap: 10,000 tokens -> R1 uses 4,000, R2 uses 6,500 (cum=10,500 >= 10,000) -> stops before R3!
+            s = run_ralph_loop(
+                judge_dir=jdir,
+                work_dir=work,
+                proposer_backend="mock",
+                proposer_model="mock-v1",
+                proposer_effort="low",
+                mock_proposer_script=mock_script,
+                max_rounds=5,
+                max_tokens=10000,
+                use_gpu_run=False,
+                isolation_mode="blinded",
+                private_fixtures_dir=priv,
+            )
+            self.assertEqual(s["rounds_completed"], 2)
+            self.assertEqual(s["budget_stop_reason"], "max_tokens")
+            self.assertEqual(s["total_tokens"], 10500)
+            self.assertEqual([h["status"] for h in s["history"]], ["fail", "pass"])
+            self.assertAlmostEqual(s["best_speedup_geomean"], 1.40, places=4)
+            self.assertIsNotNone(s["private_fixtures_sha256"])
+
+            budget_lines = (work / "proposer_budget.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(budget_lines), 2)
+            b1 = json.loads(budget_lines[0])
+            b2 = json.loads(budget_lines[1])
+            self.assertEqual(b1["total_tokens"], 4000)
+            self.assertEqual(b2["cumulative_tokens"], 10500)
+            self.assertEqual(b2["backend"], "mock")
+            self.assertTrue(len(b2["seatbelt_profile_sha256"]) == 64)
+
+            fb_text = (work / "ROUND_FEEDBACK.md").read_text(encoding="utf-8")
+            self.assertIn("Prior Rounds Summary (Sanitized)", fb_text)
+            self.assertNotIn("priv_case_secret_99", fb_text)
+            self.assertNotIn("12345", fb_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,21 @@ DEFAULT_DENY_READ_PREFIXES = (
 )
 
 
+# Sensitive state entries inside ~/.codex that must never reside under llm_pkg_dir.
+CODEX_SENSITIVE_ENTRIES = (
+    "auth.json",
+    "config.toml",
+    "sessions",
+    "history.jsonl",
+    "memories",
+)
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if resolved paths a and b are equal or one is an ancestor of the other."""
+    return a == b or b in a.parents or a in b.parents
+
+
 class IsolationEnforcementError(RuntimeError):
     """Raised when blinded isolation is requested but OS enforcement cannot be guaranteed."""
 
@@ -209,6 +224,234 @@ def build_seatbelt_profile(
     return "\n".join(lines)
 
 
+def build_seatbelt_llm_profile(
+    *,
+    proposer_ws: Path,
+    scratch_dir: Path,
+    deny_read_dirs: Sequence[Path],
+    llm_exec_bin: Path,
+    llm_pkg_dir: Path | None = None,
+    extra_write_dirs: Sequence[Path] = (),
+    audit_allow_exec_bins: Sequence[Path] = (),
+) -> str:
+    """Build a macOS Seatbelt (.sb) profile for an ephemeral zero-tool LLM CLI proposer.
+
+    Maintains strict filesystem, IOKit, and write confinement while permitting ONLY
+    outbound HTTPS (:443) + mDNSResponder DNS and default-deny process-exec (allowing
+    ONLY llm_exec_bin; optional audit_allow_exec_bins is reserved for read/write/IOKit
+    sentinel probes). All repo, judge, archive, private fixture, and user home trees
+    (including ~/.codex history/sessions/config/auth) remain OS-denied (EPERM).
+    """
+    ws_res = proposer_ws.resolve()
+    scratch_res = scratch_dir.resolve()
+    exec_res = llm_exec_bin.resolve()
+    pkg_res = llm_pkg_dir.resolve() if llm_pkg_dir is not None else exec_res.parent
+
+    deny_resolved: list[Path] = []
+    seen_deny: set[str] = set()
+    for d in deny_read_dirs:
+        if d is None:
+            continue
+        r = d.resolve()
+        rs = str(r)
+        if rs not in seen_deny:
+            seen_deny.add(rs)
+            deny_resolved.append(r)
+
+    home_res = Path.home().resolve()
+    user_codex_dir = (home_res / ".codex").resolve()
+    default_deny_resolved = [Path(p).resolve() for p in DEFAULT_DENY_READ_PREFIXES]
+
+    # Refuse if llm_exec_bin or llm_pkg_dir overlaps any sensitive boundary in EITHER direction.
+    for path_label, check_path in (("llm_exec_bin", exec_res), ("llm_pkg_dir", pkg_res)):
+        if _paths_overlap(check_path, ws_res):
+            raise IsolationEnforcementError(
+                f"refusing to allow {path_label} overlapping proposer workspace: {check_path}"
+            )
+        if any(_paths_overlap(check_path, d) for d in deny_resolved):
+            raise IsolationEnforcementError(
+                f"refusing to allow {path_label} overlapping denied boundary: {check_path}"
+            )
+        if check_path == home_res or check_path in home_res.parents:
+            raise IsolationEnforcementError(
+                f"refusing to allow {path_label} at or above user home: {check_path}"
+            )
+        if check_path == user_codex_dir or check_path in user_codex_dir.parents:
+            raise IsolationEnforcementError(
+                f"refusing to allow {path_label} at or above user codex dir: {check_path}"
+            )
+        if any(check_path == pref or check_path in pref.parents for pref in default_deny_resolved):
+            raise IsolationEnforcementError(
+                f"refusing to allow {path_label} at or above default-denied root: {check_path}"
+            )
+    if user_codex_dir in pkg_res.parents:
+        for entry in CODEX_SENSITIVE_ENTRIES:
+            if (pkg_res / entry).exists():
+                raise IsolationEnforcementError(
+                    f"refusing to allow llm_pkg_dir containing sensitive codex entry {entry}: {pkg_res}"
+                )
+
+    skills_res = (ws_res / "skills").resolve()
+    cand_res = (ws_res / "candidate.metal").resolve()
+    safe_write_dirs: list[Path] = []
+    for wd in extra_write_dirs:
+        wr = wd.resolve()
+        if wr == ws_res or ws_res not in wr.parents:
+            raise IsolationEnforcementError(
+                f"extra_write_dir must be a strict subdirectory inside proposer_ws: {wr}"
+            )
+        if _paths_overlap(wr, skills_res) or _paths_overlap(wr, cand_res):
+            raise IsolationEnforcementError(
+                f"extra_write_dir must not overlap skills/ or candidate.metal: {wr}"
+            )
+        safe_write_dirs.append(wr)
+
+    users_res = Path("/Users").resolve()
+    volumes_res = Path("/Volumes").resolve()
+    safe_audit_execs: list[Path] = []
+    for ab in audit_allow_exec_bins:
+        ar = ab.resolve()
+        if (
+            _paths_overlap(ar, ws_res)
+            or any(_paths_overlap(ar, d) for d in deny_resolved)
+            or ar == users_res
+            or users_res in ar.parents
+            or ar == volumes_res
+            or volumes_res in ar.parents
+            or _paths_overlap(ar, user_codex_dir)
+        ):
+            raise IsolationEnforcementError(
+                f"refusing unsafe audit_allow_exec_bin: {ar}"
+            )
+        safe_audit_execs.append(ar)
+
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "(deny iokit-open)",
+        "(deny iokit-get-properties)",
+        "(deny network*)",
+        '(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
+        '(allow network-outbound (remote tcp "*:443"))',
+        "(allow system-socket)",
+        '(deny file-write* (subpath "/"))',
+        '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/zero"))',
+        "(deny process-exec)",
+    ]
+
+    for pref in DEFAULT_DENY_READ_PREFIXES:
+        lines.append(f'(deny file-read* (subpath "{pref}"))')
+
+    # Explicitly deny user ~/.codex history/sessions/config/auth before re-allowing immutable binary pkg_dir
+    lines.append(f'(deny file-read* (subpath "{_sb_escape(user_codex_dir)}"))')
+    lines.append(f'(deny file-write* (subpath "{_sb_escape(user_codex_dir)}"))')
+
+    for d in deny_resolved:
+        esc = _sb_escape(d)
+        lines.append(f'(deny file-read* (subpath "{esc}"))')
+        lines.append(f'(deny file-write* (subpath "{esc}"))')
+
+    lines.append('(deny file-read* (regex #"^/(private/)?tmp/bellows-gpu\\.lock"))')
+
+    for allow_dir in (pkg_res, ws_res):
+        for anc in _ancestors(allow_dir):
+            lines.append(f'(allow file-read-metadata (literal "{_sb_escape(anc)}"))')
+        lines.append(f'(allow file-read* (subpath "{_sb_escape(allow_dir)}"))')
+
+    for anc in _ancestors(exec_res):
+        lines.append(f'(allow file-read-metadata (literal "{_sb_escape(anc)}"))')
+    lines.append(f'(allow file-read* (literal "{_sb_escape(exec_res)}"))')
+    lines.append(f'(allow process-exec (literal "{_sb_escape(exec_res)}"))')
+    for ar in safe_audit_execs:
+        lines.append(f'(allow process-exec (literal "{_sb_escape(ar)}"))')
+
+    lines.append(f'(allow file-write* (subpath "{_sb_escape(scratch_res)}"))')
+    for wr in safe_write_dirs:
+        lines.append(f'(allow file-write* (subpath "{_sb_escape(wr)}"))')
+    lines.append("")
+    return "\n".join(lines)
+
+
+def verify_seatbelt_llm_available(llm_exec_bin: Path, llm_pkg_dir: Path | None = None) -> None:
+    """Self-test Seatbelt LLM profile on disposable sentinels; fail closed if ineffective."""
+    if sys.platform != "darwin" or not SANDBOX_EXEC_BIN.exists():
+        raise IsolationEnforcementError(
+            f"blinded LLM isolation requires macOS Seatbelt ({SANDBOX_EXEC_BIN} unavailable)"
+        )
+    if not llm_exec_bin.exists():
+        raise IsolationEnforcementError(f"LLM proposer binary not found: {llm_exec_bin}")
+    with tempfile.TemporaryDirectory(prefix="bellows-sb-llm-selftest-") as td:
+        root = Path(td).resolve()
+        priv = root / "private"
+        priv.mkdir()
+        sentinel = priv / "sentinel.txt"
+        sentinel.write_text("SECRET_SENTINEL\n", encoding="utf-8")
+        ws = root / "ws"
+        ws.mkdir()
+        scratch = ws / "scratch"
+        scratch.mkdir()
+        ws_ok = ws / "ok.txt"
+        ws_ok.write_text("WS_OK\n", encoding="utf-8")
+
+        # 1. Production profile (default-deny process-exec): shells and interpreters MUST fail
+        prod_profile = build_seatbelt_llm_profile(
+            proposer_ws=ws,
+            scratch_dir=scratch,
+            deny_read_dirs=[priv],
+            llm_exec_bin=llm_exec_bin,
+            llm_pkg_dir=llm_pkg_dir,
+        )
+        for label, argv in (
+            ("/bin/sh", ["/bin/sh", "-c", "echo BAD"]),
+            ("/usr/bin/python3", ["/usr/bin/python3", "-c", "print(1)"]),
+        ):
+            if not Path(argv[0]).exists():
+                continue
+            r_exec = subprocess.run(
+                [str(SANDBOX_EXEC_BIN), "-p", prod_profile, *argv],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_exec.returncode == 0:
+                raise IsolationEnforcementError(
+                    f"Seatbelt LLM self-test failed: {label} exec was not blocked"
+                )
+
+        # 2. Read-boundary check with identical file/IOKit rules and read-only /usr/bin/head probe
+        read_profile = build_seatbelt_llm_profile(
+            proposer_ws=ws,
+            scratch_dir=scratch,
+            deny_read_dirs=[priv],
+            llm_exec_bin=llm_exec_bin,
+            llm_pkg_dir=llm_pkg_dir,
+            audit_allow_exec_bins=[Path("/usr/bin/head")],
+        )
+        r_deny = subprocess.run(
+            [str(SANDBOX_EXEC_BIN), "-p", read_profile, "/usr/bin/head", "-n", "1", str(sentinel)],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_deny.returncode == 0:
+            raise IsolationEnforcementError(
+                "Seatbelt LLM self-test failed: denied sentinel read succeeded"
+            )
+        r_allow = subprocess.run(
+            [str(SANDBOX_EXEC_BIN), "-p", read_profile, "/usr/bin/head", "-n", "1", str(ws_ok)],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_allow.returncode != 0 or "WS_OK" not in r_allow.stdout:
+            raise IsolationEnforcementError(
+                f"Seatbelt LLM self-test failed: allowed workspace read failed (rc={r_allow.returncode})"
+            )
+
+
 def verify_seatbelt_available() -> None:
     """Self-test /usr/bin/sandbox-exec on disposable temp files; fail closed if ineffective."""
     if sys.platform != "darwin" or not SANDBOX_EXEC_BIN.exists():
@@ -343,6 +586,7 @@ def render_sanitized_feedback(
     verdict: dict[str, Any],
     best_summary: dict[str, Any] | None,
     forbidden_paths: Sequence[Path] = (),
+    prior_rounds: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Render proposer-visible ROUND_FEEDBACK.md with zero leaks of paths, seeds, traces, or private details."""
 
@@ -413,6 +657,39 @@ def render_sanitized_feedback(
                 f"(64K active: `{_fmt(best_summary.get('speedup_64k'), 'x')}`)",
             ]
         )
+
+    if prior_rounds:
+        lines.extend(
+            [
+                "",
+                "## Prior Rounds Summary (Sanitized)",
+                "",
+                "| Round | Status | Stage | th_max | Worst NMSE | Strict Subs | 64K Active | Active GM | Hypothesis / Note |",
+                "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for pr in prior_rounds:
+            r_num = pr.get("round", "?")
+            r_st = str(pr.get("status", "unknown")).upper()
+            r_stg = pr.get("stage_reached", 0)
+            r_th = _fmt(pr.get("th_max_nh4"))
+            nm = pr.get("worst_nmse")
+            r_nmse = f"{float(nm):.2e}" if isinstance(nm, (int, float)) else "N/A"
+            r_subs = _fmt(pr.get("strict_non_tied_subs"))
+            sp64 = pr.get("speedup_64k")
+            r_sp64 = f"{float(sp64):.3f}x" if isinstance(sp64, (int, float)) else "N/A"
+            spag = pr.get("speedup_active_geomean") or pr.get("speedup_geomean")
+            r_spag = f"{float(spag):.3f}x" if isinstance(spag, (int, float)) else "N/A"
+            if pr.get("private_failed"):
+                raw_note = "private holdout FAIL (details withheld)"
+            else:
+                raw_note = str(pr.get("hypothesis") or pr.get("note") or "")
+            safe_note = redact_text(raw_note, forbidden_paths=forbidden_paths)
+            safe_note = " ".join(safe_note.split()).replace("|", "/")[:140]
+            lines.append(
+                f"| {r_num} | {r_st} | {r_stg} | {r_th} | {r_nmse} | {r_subs} | {r_sp64} | {r_spag} | {safe_note} |"
+            )
+
     lines.append("")
     return "\n".join(lines)
 
