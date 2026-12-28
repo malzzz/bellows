@@ -9145,6 +9145,41 @@ DECL_MV_Q5K_SW_W64(fw16r1, 64, 1)
 DECL_MV_Q5K_SW_W64(fw16r2, 64, 2)
 DECL_MV_Q5K_SW_W64(fw16r4, 64, 4)
 
+#define DECL_MV_MULTI_Q5K_SW_W64(SFX, LANES, RPS) \
+[[host_name("kernel_mul_mv_multi_q5_K_f32_" #SFX "_w64")]] \
+kernel void kernel_mul_mv_multi_q5_K_f32_##SFX##_w64( \
+        constant ggml_metal_kargs_mul_mv_multi & args, \
+        device const char * w0, device const char * w1, device const char * w2, device const char * w3, \
+        device const char * src, \
+        device       char * d0, device       char * d1, device       char * d2, device       char * d3, \
+        uint3  tgpig[[threadgroup_position_in_grid]], \
+        ushort tiisg[[thread_index_in_simdgroup]], \
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) { \
+    uint3 local = tgpig; \
+    int sel = 0; \
+    if (local.x < args.nwg[0]) { \
+        sel = 0; \
+    } else if (local.x < args.nwg[1]) { \
+        sel = 1; \
+        local.x -= args.nwg[0]; \
+    } else if (args.n_ops > 2 && local.x < args.nwg[2]) { \
+        sel = 2; \
+        local.x -= args.nwg[1]; \
+    } else if (args.n_ops > 3) { \
+        sel = 3; \
+        local.x -= args.nwg[2]; \
+    } else { \
+        return; \
+    } \
+    device const char * w = (sel == 0) ? w0 : (sel == 1 ? w1 : (sel == 2 ? w2 : w3)); \
+    device       char * d = (sel == 0) ? d0 : (sel == 1 ? d1 : (sel == 2 ? d2 : d3)); \
+    const ggml_metal_kargs_mul_mv m = args.m[sel]; \
+    kernel_mul_mv_q5_K_f32_sw_w64_impl<LANES, RPS, ggml_metal_kargs_mul_mv>(m, w, src, d, nullptr, local, tiisg, sgitg); \
+}
+
+DECL_MV_MULTI_Q5K_SW_W64(sw16,   16, 1)
+DECL_MV_MULTI_Q5K_SW_W64(fw16r2, 64, 2)
+
 template [[host_name("kernel_mul_mv_id_q5_K_f32_sw16_w64")]]   kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_q5_K_f32_sw_w64_impl<16, 1>>>;
 template [[host_name("kernel_mul_mv_id_q5_K_f32_sw16r8_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_q5_K_f32_sw_w64_impl<16, 2>>>;
 template [[host_name("kernel_mul_mv_id_q5_K_f32_fw16r4_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_q5_K_f32_sw_w64_impl<64, 4>>>;

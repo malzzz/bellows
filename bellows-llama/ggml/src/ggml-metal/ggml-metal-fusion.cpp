@@ -27,6 +27,9 @@ enum fusion_env_bit : uint32_t {
     FENV_KDA_RAW_GATE_DISABLE       = 1u << 7,
     FENV_KDA_RAW_GATE_MAX_T         = 1u << 8,
     FENV_SSM_FUSION_DISABLE         = 1u << 9,
+    FENV_MV_MULTI_Q5K_DISABLE       = 1u << 10,
+    FENV_MV_Q5K_SW_DISABLE          = 1u << 11,
+    FENV_MV_Q5K_W64_DISABLE         = 1u << 12,
 };
 
 struct fusion_env_cache {
@@ -4300,7 +4303,7 @@ static bool ggml_metal_fusion_check_concat_rms(
     return true;
 }
 
-// 2..4 adjacent decode MUL_MAT sharing src1 and weight type (Q8_0/F32/F16/BF16)
+// 2..4 adjacent decode MUL_MAT sharing src1 and weight type (Q8_0/Q5_K/F32/F16/BF16)
 static bool ggml_metal_fusion_check_mul_mat_multi(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -4320,7 +4323,13 @@ static bool ggml_metal_fusion_check_mul_mat_multi(
     }
 
     const ggml_type wt = first->src[0]->type;
-    if (wt != GGML_TYPE_Q8_0 && wt != GGML_TYPE_F32 && wt != GGML_TYPE_F16 && wt != GGML_TYPE_BF16) {
+    if (wt != GGML_TYPE_Q8_0 && wt != GGML_TYPE_Q5_K && wt != GGML_TYPE_F32 && wt != GGML_TYPE_F16 && wt != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (wt == GGML_TYPE_Q5_K &&
+        (fenv_get_set(FENV_MV_MULTI_Q5K_DISABLE, "TOSH_MV_MULTI_Q5K_DISABLE") ||
+         fenv_get_set(FENV_MV_Q5K_SW_DISABLE,    "TOSH_MV_Q5K_SW_DISABLE") ||
+         fenv_get_set(FENV_MV_Q5K_W64_DISABLE,   "TOSH_MV_Q5K_W64_DISABLE"))) {
         return false;
     }
 
@@ -4329,12 +4338,17 @@ static bool ggml_metal_fusion_check_mul_mat_multi(
         if (ne00 < 32 || ne00 % 32 != 0) {
             return false;
         }
+    } else if (wt == GGML_TYPE_Q5_K) {
+        if (ne00 < 256 || ne00 % 256 != 0) {
+            return false;
+        }
     } else {
         if (ne00 < 256 || ne00 % 4 != 0) {
             return false;
         }
     }
 
+    const size_t w_align = (wt == GGML_TYPE_Q5_K) ? 16 : (4 * ggml_type_size(wt));
     for (int j = 0; j < n_ops; ++j) {
         const ggml_tensor * mm = nodes[j];
         const ggml_tensor * w  = mm->src[0];
@@ -4344,7 +4358,7 @@ static bool ggml_metal_fusion_check_mul_mat_multi(
             w->nb[0] != ggml_type_size(wt)) {
             return false;
         }
-        if (wt != GGML_TYPE_Q8_0 && (w->nb[1] % (4 * ggml_type_size(wt)) != 0)) {
+        if (wt != GGML_TYPE_Q8_0 && (w->nb[1] % w_align != 0)) {
             return false;
         }
         for (int k = 0; k < j; ++k) {
@@ -4354,8 +4368,8 @@ static bool ggml_metal_fusion_check_mul_mat_multi(
         }
     }
 
-    // do not preempt dense gate+up+GLU fusion when a Q8_0 2-op pair feeds GLU
-    if (n_ops == 2 && wt == GGML_TYPE_Q8_0) {
+    // do not preempt dense gate+up+GLU fusion when a Q8_0 or Q5_K 2-op pair feeds GLU
+    if (n_ops == 2 && (wt == GGML_TYPE_Q8_0 || wt == GGML_TYPE_Q5_K)) {
         const int next_raw = node_idxs[idx + 1] + 1;
         for (int r = next_raw; r < gf->n_nodes; ++r) {
             const ggml_tensor * nxt = gf->nodes[r];
@@ -4384,7 +4398,7 @@ static bool ggml_metal_fusion_check_mul_mat_multi(
         for (int j = 0; j < n_ops; ++j) {
             if (wt != GGML_TYPE_Q8_0) {
                 const ggml_metal_buffer_id bid_w = ggml_metal_fusion_buffer_id(nodes[j]->src[0]);
-                if (!bid_w.metal || bid_w.offs % (4 * ggml_type_size(wt)) != 0) {
+                if (!bid_w.metal || bid_w.offs % w_align != 0) {
                     return false;
                 }
             }

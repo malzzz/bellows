@@ -449,7 +449,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
             ggml_tensor * out_gate = nullptr;
 
             if (kda_opt) {
-                // Pre-emit KDA projections adjacently: on Q8_0 weights Metal packs 4-way MUL_MAT_MULTI
+                // Pre-emit KDA projections adjacently: on Q8_0/Q5_K weights Metal packs 4-way MUL_MAT_MULTI
                 // (wq/wk/wv/ssm_f_a) + ssm_g_a + ssm_beta; pre-emitting g_a also enables NORM_MUL_GATED fusion.
                 ggml_tensor * q_proj = build_lora_mm(layer.wq, cur);
                 ggml_tensor * k_proj = build_lora_mm(layer.wk, cur);

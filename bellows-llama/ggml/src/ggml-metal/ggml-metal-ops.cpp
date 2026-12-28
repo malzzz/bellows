@@ -6915,15 +6915,22 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             const ggml_tensor * m0 = ctx->node(idx);
             const ggml_tensor * x  = m0->src[1];
             const ggml_type     wt = m0->src[0]->type;
-            const char * tname =
-                wt == GGML_TYPE_Q8_0 ? "q8_0" :
-                wt == GGML_TYPE_F32  ? "f32"  :
-                wt == GGML_TYPE_F16  ? "f16"  :
-                (ggml_metal_library_bf16_manual(lib) ? "bf16e" : "bf16");
             const bool align = props_dev->needs_aligned_loads;
+            const bool q5k_sw16 = (wt == GGML_TYPE_Q5_K && m0->src[0]->ne[0] < 1024);
+            const int  nr0_m    = (wt == GGML_TYPE_Q5_K && q5k_sw16) ? 4 : 2;
 
             char base[96], name[128];
-            snprintf(base, sizeof(base), "kernel_mul_mv_multi_%s_f32_w64", tname);
+            if (wt == GGML_TYPE_Q5_K) {
+                snprintf(base, sizeof(base), "kernel_mul_mv_multi_q5_K_f32_%s_w64",
+                         q5k_sw16 ? "sw16" : "fw16r2");
+            } else {
+                const char * tname =
+                    wt == GGML_TYPE_Q8_0 ? "q8_0" :
+                    wt == GGML_TYPE_F32  ? "f32"  :
+                    wt == GGML_TYPE_F16  ? "f16"  :
+                    (ggml_metal_library_bf16_manual(lib) ? "bf16e" : "bf16");
+                snprintf(base, sizeof(base), "kernel_mul_mv_multi_%s_f32_w64", tname);
+            }
             snprintf(name, sizeof(name), "%s_nsg=1_ne12=1_r2=1_r3=1_nw=64_al=%d", base, align ? 1 : 0);
             auto pipeline = ggml_metal_library_get_pipeline(lib, name);
             if (!pipeline.pipeline) {
@@ -6965,11 +6972,11 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                         /*.nb13 =*/ x->nb[3],
                         /*.ne0  =*/ (int32_t) mj->ne[0],
                         /*.ne1  =*/ 1,
-                        /*.nr0  =*/ 2,
+                        /*.nr0  =*/ nr0_m,
                         /*.r2   =*/ 1,
                         /*.r3   =*/ 1,
                     };
-                    acc_nwg += (uint32_t) ((w->ne[1] + 1) / 2);
+                    acc_nwg += (uint32_t) ((w->ne[1] + nr0_m - 1) / nr0_m);
                     margs.nwg[j] = acc_nwg;
                 }
 
