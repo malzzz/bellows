@@ -5772,16 +5772,29 @@ struct ggml_metal_gdn_plan ggml_metal_gdn_analyze(const struct ggml_cgraph * gf,
             if (g_top->op == GGML_OP_SCALE && gdn_use_count(gf, g_top) == top_uses &&
                 !(g_top->flags & GGML_TENSOR_FLAG_OUTPUT) && g_top->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(g_top) && !g_top->src[1] && ggml_get_op_params_f32(g_top, 1) == 0.0f) {
-                // Mode 1: lower_bound -> scale(sigmoid(scale(mul(reshape(add(alpha, dt)), a), -1)), lb)
+                // Mode 1 (glm5-next):   scale(sigmoid(scale(mul(reshape(add(alpha, dt)), a), -1)), lb)
+                // Mode 2 (bailingmoe3): scale(sigmoid(mul(reshape(add(alpha, dt)), a)), lb)
                 const ggml_tensor * sc2  = g_top;
                 const ggml_tensor * gsig = sc2->src[0];
-                const ggml_tensor * sc1  = (gsig && gsig->op == GGML_OP_UNARY && ggml_get_unary_op(gsig) == GGML_UNARY_OP_SIGMOID &&
+                const ggml_tensor * sc1  = nullptr;
+                const ggml_tensor * mul  = nullptr;
+                int raw_mode = 0;
+                if (gsig && gsig->op == GGML_OP_UNARY && ggml_get_unary_op(gsig) == GGML_UNARY_OP_SIGMOID &&
                     !gsig->src[1] && gdn_use_count(gf, gsig) == 1 && !(gsig->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                    gsig->type == GGML_TYPE_F32 && ggml_is_contiguous(gsig)) ? gsig->src[0] : nullptr;
-                const ggml_tensor * mul  = (sc1 && sc1->op == GGML_OP_SCALE && !sc1->src[1] &&
-                    gdn_use_count(gf, sc1) == 1 && !(sc1->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                    sc1->type == GGML_TYPE_F32 && ggml_is_contiguous(sc1) &&
-                    ggml_get_op_params_f32(sc1, 0) == -1.0f && ggml_get_op_params_f32(sc1, 1) == 0.0f) ? sc1->src[0] : nullptr;
+                    gsig->type == GGML_TYPE_F32 && ggml_is_contiguous(gsig)) {
+                    const ggml_tensor * gsig_in = gsig->src[0];
+                    if (gsig_in && gsig_in->op == GGML_OP_SCALE && !gsig_in->src[1] &&
+                        gdn_use_count(gf, gsig_in) == 1 && !(gsig_in->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        gsig_in->type == GGML_TYPE_F32 && ggml_is_contiguous(gsig_in) &&
+                        ggml_get_op_params_f32(gsig_in, 0) == -1.0f && ggml_get_op_params_f32(gsig_in, 1) == 0.0f) {
+                        sc1      = gsig_in;
+                        mul      = sc1->src[0];
+                        raw_mode = 1;
+                    } else if (gsig_in && gsig_in->op == GGML_OP_MUL) {
+                        mul      = gsig_in;
+                        raw_mode = 2;
+                    }
+                }
                 if (mul && mul->op == GGML_OP_MUL && gdn_use_count(gf, mul) == 1 &&
                     !(mul->flags & GGML_TENSOR_FLAG_OUTPUT) && mul->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(mul) && mul->ne[0] == S_v && mul->ne[1] == H &&
@@ -5813,7 +5826,7 @@ struct ggml_metal_gdn_plan ggml_metal_gdn_analyze(const struct ggml_cgraph * gf,
                             sig_idx = gdn_find_node(gf, sig,  gidx - 128, gidx);
                             add_idx = gdn_find_node(gf, add,  gidx - 128, gidx);
                             mul_idx = gdn_find_node(gf, mul,  gidx - 128, gidx);
-                            const int sc1_idx  = gdn_find_node(gf, sc1,  gidx - 128, gidx);
+                            const int sc1_idx  = sc1 ? gdn_find_node(gf, sc1,  gidx - 128, gidx) : 0;
                             const int gsig_idx = gdn_find_node(gf, gsig, gidx - 128, gidx);
                             const int sc2_idx  = gdn_find_node(gf, sc2,  gidx - 128, gidx);
                             if (sig_idx >= 0 && add_idx >= 0 && mul_idx >= 0 &&
@@ -5829,7 +5842,7 @@ struct ggml_metal_gdn_plan ggml_metal_gdn_analyze(const struct ggml_cgraph * gf,
                                 p.raw_dt       = dt;
                                 p.raw_a        = a;
                                 p.raw_lb       = ggml_get_op_params_f32(sc2, 0);
-                                p.raw_mode     = 1;
+                                p.raw_mode     = raw_mode;
                                 p.use_raw_fuse = true;
                             }
                         }

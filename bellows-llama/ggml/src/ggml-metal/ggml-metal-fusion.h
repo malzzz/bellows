@@ -132,7 +132,7 @@ typedef struct ggml_metal_gdn_plan {
     const struct ggml_tensor * raw_dt;
     const struct ggml_tensor * raw_a;
     float                      raw_lb;
-    int                        raw_mode; // 0: a * softplus(x + dt), 1: raw_lb / (1 + exp((x + dt) * a))
+    int                        raw_mode; // 0: a * softplus(x + dt), 1: raw_lb / (1 + exp((x + dt) * a)), 2: raw_lb / (1 + exp(-(x + dt) * a))
     bool                       use_raw_fuse;
 
     int                        last_idx;

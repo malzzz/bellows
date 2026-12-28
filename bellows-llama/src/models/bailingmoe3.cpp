@@ -435,32 +435,80 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
 
         if (hparams.is_recr(il)) {
             const auto * mctx_cur = inp_rs->mctx;
+            const char * kda_opt_dis = getenv("TOSH_BAILINGMOE3_KDA_OPT_DISABLE");
+            const bool kda_opt = !(kda_opt_dis != nullptr && kda_opt_dis[0] != '\0' && atoi(kda_opt_dis) != 0);
+
             ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
             ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
 
-            ggml_tensor * q = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
-            ggml_tensor * k = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
-            ggml_tensor * v = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            ggml_tensor * gate = nullptr;
+            ggml_tensor * beta = nullptr;
+            ggml_tensor * out_gate = nullptr;
 
-            ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
-            gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
-            gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
-            ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
-            gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
-            gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
-            cb(gate, "kda_gate", il);
+            if (kda_opt) {
+                // Pre-emit KDA projections adjacently: on Q8_0 weights Metal packs 4-way MUL_MAT_MULTI
+                // (wq/wk/wv/ssm_f_a) + ssm_g_a + ssm_beta; pre-emitting g_a also enables NORM_MUL_GATED fusion.
+                ggml_tensor * q_proj = build_lora_mm(layer.wq, cur);
+                ggml_tensor * k_proj = build_lora_mm(layer.wk, cur);
+                ggml_tensor * v_proj = build_lora_mm(layer.wv, cur);
+                ggml_build_forward_expand(gf, q_proj);
+                ggml_build_forward_expand(gf, k_proj);
+                ggml_build_forward_expand(gf, v_proj);
 
-            ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
-            beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
+                ggml_tensor * f_a      = build_lora_mm(layer.ssm_f_a,  cur);
+                ggml_tensor * g_a      = build_lora_mm(layer.ssm_g_a,  cur);
+                ggml_tensor * beta_raw = build_lora_mm(layer.ssm_beta, cur);
+                ggml_build_forward_expand(gf, f_a);
+                ggml_build_forward_expand(gf, g_a);
+                ggml_build_forward_expand(gf, beta_raw);
 
-            q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
-            k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+                q = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, q_proj, layer.ssm_q_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+                k = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, k_proj, layer.ssm_k_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+                v = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 2, v_proj, layer.ssm_v_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+
+                q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
+                k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+
+                gate = ggml_add(ctx0, f_a, layer.ssm_dt_b);
+                gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
+                ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
+                gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
+                gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
+                cb(gate, "kda_gate", il);
+
+                beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta_raw, 1, n_head, n_seq_tokens, n_seqs));
+                out_gate = ggml_reshape_3d(ctx0, g_a, head_dim, n_head, n_tokens);
+            } else {
+                q = build_causal_conv1d(
+                        inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+                k = build_causal_conv1d(
+                        inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+                v = build_causal_conv1d(
+                        inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+
+                gate = build_lora_mm(layer.ssm_f_a, cur);
+                gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
+                gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
+                ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
+                gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
+                gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
+                cb(gate, "kda_gate", il);
+
+                beta = build_lora_mm(layer.ssm_beta, cur);
+                beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
+
+                q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
+                k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+            }
 
             ggml_tensor * states_all = mctx_cur->get_s_l(il);
             ggml_tensor * state = build_rs(inp_rs, states_all, hparams.n_embd_s(), n_seqs);
@@ -469,8 +517,10 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
             ggml_tensor * out = build_recurrent_attn(
                     inp_rs, states_all, q, k, v, gate, beta, state, il);
 
-            ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
-            out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
+            if (!kda_opt) {
+                out_gate = build_lora_mm(layer.ssm_g_a, cur);
+                out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
+            }
             out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
             out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
             out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));

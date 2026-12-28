@@ -217,7 +217,8 @@ kernel void kernel_gated_delta_net_impl(
                 float gv = g_ptr[is];
                 if (FC_gated_delta_net_raw) {
                     const float x = gv + dt_h[is];
-                    gv = args.raw_mode ? ((1.0f / (1.0f + exp(x * g_a))) * args.raw_lb) : (g_a * gdn_softplus(x));
+                    const float sgn = args.raw_mode == 2 ? -1.0f : 1.0f;
+                    gv = args.raw_mode ? ((1.0f / (1.0f + exp(sgn * x * g_a))) * args.raw_lb) : (g_a * gdn_softplus(x));
                 }
                 ls[j] *= exp(gv);
 
@@ -459,7 +460,8 @@ kernel void kernel_gated_delta_net_lpr(
                 if (FC_gated_delta_net_raw) {
                     const float4 x = gv + dt4[j];
                     if (args.raw_mode) {
-                        gv = (1.0f / (1.0f + exp(x * g_a))) * args.raw_lb;
+                        const float sgn = args.raw_mode == 2 ? -1.0f : 1.0f;
+                        gv = (1.0f / (1.0f + exp(sgn * x * g_a))) * args.raw_lb;
                     } else {
                         gv = float4(g_a * gdn_softplus(x.x), g_a * gdn_softplus(x.y), g_a * gdn_softplus(x.z), g_a * gdn_softplus(x.w));
                     }
@@ -601,7 +603,8 @@ kernel void kernel_gdn_store_pending(
                 device const float * dt_h = (device const float *) gdt + (ulong) h * (ulong) args.g0;
                 for (int i = tiitg; i < args.g0; i += nt) {
                     const float x = sg[i] + dt_h[i];
-                    dg[i] = args.raw_mode ? ((1.0f / (1.0f + exp(x * a_h))) * args.raw_lb) : (a_h * gdn_softplus(x));
+                    const float sgn = args.raw_mode == 2 ? -1.0f : 1.0f;
+                    dg[i] = args.raw_mode ? ((1.0f / (1.0f + exp(sgn * x * a_h))) * args.raw_lb) : (a_h * gdn_softplus(x));
                 }
             }
         } else {
