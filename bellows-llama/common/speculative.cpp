@@ -217,8 +217,9 @@ struct common_speculative_impl {
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
-    virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
-    virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    virtual size_t state_size() const { return 0; }
+    virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) { return false; }
+    virtual bool set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & data) { return data.empty(); }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -947,7 +948,11 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+    size_t state_size() const override {
+        return need_boundary_stash() ? (sizeof(llama_pos) + (size_t) n_embd_dec * sizeof(float)) : 0;
+    }
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) override {
         if (!need_boundary_stash()) {
             return false;
         }
@@ -964,15 +969,19 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return true;
     }
 
-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (!need_boundary_stash()) {
-            return;
+            return data.empty();
         }
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
-            return;
+            return false;
+        }
+        if (data.empty()) {
+            pending_pos_last[seq_id] = -1;
+            return true;
         }
         if (data.size() != sizeof(llama_pos) + (size_t) n_embd_dec * sizeof(float)) {
-            return;
+            return false;
         }
 
         llama_pos pos = -1;
@@ -981,6 +990,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         pending_pos_last[seq_id] = pos;
         pending_g_last[seq_id].resize(n_embd_dec);
         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
+        return true;
     }
 };
 
@@ -1189,6 +1199,31 @@ protected:
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
     virtual void flush_context_features() {}
+
+    void reset_backoff(llama_seq_id seq_id) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        seq_prompt_end[seq_id] = -1;
+        if ((int) acc_ewma.size() == (int) n_seq) {
+            static const int probe_base = getenv("TOSH_DFLASH_PROBE") ? atoi(getenv("TOSH_DFLASH_PROBE")) : 8;
+            acc_ewma[seq_id]     = 1.0f;
+            n_last_draft[seq_id] = 0;
+            steps_cold[seq_id]   = 0;
+            probe_gap[seq_id]    = probe_base;
+        }
+    }
+
+    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        if (!data.empty()) {
+            return false;
+        }
+        reset_backoff(seq_id);
+        return true;
+    }
 
     // false while seq_id is backed off and not due for a probe: it skips this draft
     bool backoff_allows(llama_seq_id seq_id) {
@@ -1819,6 +1854,63 @@ public:
                 result.clear();
             }
         }
+    }
+
+    size_t state_size() const override {
+        if (!has_markov_context) {
+            return 0;
+        }
+        return ctx_rows * sizeof(llama_pos) + ctx_rows * (size_t) n_embd_dec * sizeof(float);
+    }
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) override {
+        if (!has_markov_context || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        flush_context_features();
+        const size_t pos_bytes  = ctx_rows * sizeof(llama_pos);
+        const size_t embd_bytes = ctx_rows * (size_t) n_embd_dec * sizeof(float);
+        data.resize(pos_bytes + embd_bytes);
+        std::memcpy(data.data(), ctx_pos.data() + (size_t) seq_id * ctx_rows, pos_bytes);
+        std::memcpy(data.data() + pos_bytes,
+                    ctx_embd.data() + (size_t) seq_id * ctx_rows * (size_t) n_embd_dec,
+                    embd_bytes);
+        return true;
+    }
+
+    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        if (!has_markov_context) {
+            if (!data.empty()) {
+                return false;
+            }
+            reset_backoff(seq_id);
+            return true;
+        }
+        const size_t pos_bytes  = ctx_rows * sizeof(llama_pos);
+        const size_t embd_bytes = ctx_rows * (size_t) n_embd_dec * sizeof(float);
+        if (!data.empty() && data.size() != pos_bytes + embd_bytes) {
+            return false;
+        }
+        if (pending_seq == seq_id) {
+            pending_rows.clear();
+            pending_seq = -1;
+        }
+        reset_backoff(seq_id);
+        if (data.empty()) {
+            std::fill_n(ctx_pos.data() + (size_t) seq_id * ctx_rows, ctx_rows, -1);
+            std::fill_n(ctx_embd.data() + (size_t) seq_id * ctx_rows * (size_t) n_embd_dec,
+                        ctx_rows * (size_t) n_embd_dec, 0.0f);
+            draw_seed[seq_id] = -1;
+            return true;
+        }
+        std::memcpy(ctx_pos.data() + (size_t) seq_id * ctx_rows, data.data(), pos_bytes);
+        std::memcpy(ctx_embd.data() + (size_t) seq_id * ctx_rows * (size_t) n_embd_dec,
+                    data.data() + pos_bytes, embd_bytes);
+        draw_seed[seq_id] = -1;
+        return true;
     }
 };
 
@@ -3169,9 +3261,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+    size_t state_size() const override {
+        return (size_t) n_embd * sizeof(float);
+    }
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
+        }
+
+        // Flush any deferred cold MTP rows into ctx_dft before external state capture snapshots it.
+        if (!cold_rows[seq_id].empty() && !is_mem_shared && !chain_heads) {
+            cold_flush(seq_id);
         }
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
@@ -3180,14 +3281,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
-            return;
+            return false;
         }
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        if (data.empty()) {
+            verify_h_rows[seq_id] = 0;
+            verify_row0[seq_id]   = -1;
+            cold_rows[seq_id].clear();
+            cold_h[seq_id].clear();
+            reset_backoff(seq_id);
+            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            return true;
+        }
         if (data.size() != row_bytes) {
-            return;
+            return false;
         }
         verify_h_rows[seq_id] = 0;
         verify_row0[seq_id]   = -1;
@@ -3195,6 +3305,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         cold_h[seq_id].clear();
         reset_backoff(seq_id);
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        return true;
     }
 };
 
@@ -4478,14 +4589,52 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
     return false;
 }
 
-void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
+bool common_speculative_can_set_state(const common_speculative * spec, llama_seq_id seq_id, size_t data_size) {
     if (spec == nullptr) {
-        return;
+        return data_size == 0;
     }
+    if (seq_id < 0) {
+        return false;
+    }
+    if (data_size == 0) {
+        for (const auto & impl : spec->impls) {
+            if (seq_id >= (llama_seq_id) impl->n_seq) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (const auto & impl : spec->impls) {
+        const size_t expected = impl->state_size();
+        if (expected > 0) {
+            return seq_id < (llama_seq_id) impl->n_seq && data_size == expected;
+        }
+    }
+    return false;
+}
 
-    for (auto & impl : spec->impls) {
-        impl->set_state(seq_id, data);
+bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
+    if (!common_speculative_can_set_state(spec, seq_id, data.size())) {
+        return false;
     }
+    if (spec == nullptr) {
+        return true;
+    }
+    if (data.empty()) {
+        bool ok = true;
+        for (auto & impl : spec->impls) {
+            if (!impl->set_state(seq_id, data)) {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+    for (auto & impl : spec->impls) {
+        if (impl->state_size() > 0) {
+            return impl->set_state(seq_id, data);
+        }
+    }
+    return false;
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {

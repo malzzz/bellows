@@ -85,6 +85,7 @@ struct task_params {
     bool return_progress = false;
 
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
+    int64_t s1_rng_step       = 0;  // opt-in S1 dist RNG draw-step alignment for per-step scheduler ticks
 
     int32_t n_keep    =  0; // number of tokens to keep from initial prompt
     int32_t n_discard =  0; // number of tokens after n_keep that may be discarded when shifting context, 0 defaults to half
@@ -201,6 +202,36 @@ struct server_task {
         int id_slot;
         std::string filename;
         std::string filepath;
+
+        // opt-in S1 self-describing state envelope fields
+        bool                 use_s1                 = false;
+        bool                 to_ram                 = false;
+        bool                 to_bytes               = false;
+        std::string          envelope_id;
+        std::vector<uint8_t> raw_bytes;
+        uint64_t    session_id             = 0;
+        uint64_t    branch_id              = 0;
+        std::string parent_envelope_sha256;
+        int32_t     n_prompt_tokens        = -1;
+        bool        has_y0                 = false;
+        int32_t     y0                     = -1;
+        bool        finished               = false;
+        uint32_t    stop_reason            = 0;
+        bool        has_rng_seed           = false;
+        uint32_t    rng_seed               = 0;
+        bool        has_rng_step           = false;
+        uint64_t    rng_step               = 0;
+        std::string sampler_config_sha256;
+        bool        allow_compact          = false;
+        bool        allow_partial_only     = false;
+        bool        allow_drop_draft       = false;
+        bool        allow_finished         = true;
+        bool        require_same_backend   = true;
+        bool        require_same_tp_width  = false;
+        std::string expected_prompt_digest;
+        bool        has_expected_rng_seed  = false;
+        uint32_t    expected_rng_seed      = 0;
+        std::string expected_sampler_config;
     };
     slot_action slot_action;
 
@@ -654,6 +685,10 @@ struct server_task_result_slot_save_load : server_task_result {
     size_t n_tokens;
     size_t n_bytes;
     double t_ms;
+
+    // populated only for opt-in S1 envelope save/restore
+    json                 s1_meta = nullptr;
+    std::vector<uint8_t> raw_bytes;
 
     virtual json to_json() override;
 };

@@ -653,6 +653,134 @@ int main() {
             GGML_ASSERT(pos3[0 * stride3 + 0] == 5 && pos3[1 * stride3 + 0] == 30 &&
                         pos3[2 * stride3 + 0] == 40 && pos3[3 * stride3 + 0] == 5);
         }
+
+        // 5) Cross-n_stream single-sequence state_write / state_read (heterogeneous -np / kv_unified)
+        {
+            std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+            init_model(*model, 1);
+
+            const uint32_t kv_size = 16;
+            // Non-unified 2-stream source (e.g. -np 2 without -kvu)
+            llama_kv_cache kv_src(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, kv_size, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            // Unified 1-stream target (e.g. -np 1 or -kvu)
+            llama_kv_cache kv_dst1(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, kv_size, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            // Non-unified 3-stream target (e.g. -np 3 without -kvu)
+            llama_kv_cache kv_dst3(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, kv_size, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            add_tokens(kv_src, 0, 0, 4);
+            add_tokens(kv_src, 1, 0, 6);
+
+            // Export seq 1 from n_stream=2 -> restore into seq 0 of n_stream=1 (unified)
+            mem_io_write w_seq1;
+            kv_src.state_write(w_seq1, 1);
+            mem_io_read r_seq1(w_seq1.data, w_seq1.data.size());
+            kv_dst1.state_read(r_seq1, 0);
+            GGML_ASSERT(kv_dst1.seq_pos_max(0) == 5);
+
+            // Export seq 0 from n_stream=1 -> restore into seq 2 of n_stream=3 (non-unified)
+            mem_io_write w_uni;
+            kv_dst1.state_write(w_uni, 0);
+            mem_io_read r_uni(w_uni.data, w_uni.data.size());
+            kv_dst3.state_read(r_uni, 2);
+            GGML_ASSERT(kv_dst3.seq_pos_max(2) == 5);
+            GGML_ASSERT(kv_dst3.seq_pos_max(0) == -1);
+
+            // Whole-context restore (-1) across mismatched n_stream MUST still fail closed
+            mem_io_write w_full;
+            kv_src.state_write(w_full, -1);
+            bool full_threw = false;
+            try {
+                mem_io_read r_full(w_full.data, w_full.data.size());
+                kv_dst1.state_read(r_full, -1);
+            } catch (const std::runtime_error &) {
+                full_threw = true;
+            }
+            GGML_ASSERT(full_threw);
+
+            // Single-sequence restore of a multi-stream whole-context dump MUST fail closed & clear dest
+            bool multi_threw = false;
+            try {
+                mem_io_read r_multi(w_full.data, w_full.data.size());
+                kv_dst1.state_read(r_multi, 0);
+            } catch (const std::runtime_error &) {
+                multi_threw = true;
+            }
+            GGML_ASSERT(multi_threw);
+            GGML_ASSERT(kv_dst1.seq_pos_max(0) == -1);
+
+            // 6) Mirrored sinfos_out/sinfos_in (llama_memory_hybrid_idx pattern) across mismatched n_stream
+            llama_kv_cache idx_src(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, kv_size, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            llama_kv_cache idx_dst1(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, kv_size, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            llama_kv_cache idx_dst3(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, kv_size, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            add_tokens(idx_src, 0, 0, 4);
+            add_tokens(idx_src, 1, 0, 6);
+
+            // Restore seq 1 from 2-stream source -> seq 0 of 1-stream unified target via sinfos_out -> sinfos_in
+            mem_io_write w_attn_s1;
+            mem_io_write w_idx_s1;
+            kv_src.state_write(w_attn_s1, 1);
+            idx_src.state_write(w_idx_s1, 1);
+
+            llama_kv_cache::slot_info_vec_t sinfos_attn;
+            mem_io_read r_attn_s1(w_attn_s1.data, w_attn_s1.data.size());
+            kv_dst1.state_read_sinfo(r_attn_s1, 0, 0, &sinfos_attn, nullptr);
+            GGML_ASSERT(sinfos_attn.size() == 1 && !sinfos_attn[0].empty());
+            mem_io_read r_idx_s1(w_idx_s1.data, w_idx_s1.data.size());
+            idx_dst1.state_read_sinfo(r_idx_s1, 0, 0, nullptr, &sinfos_attn);
+            GGML_ASSERT(kv_dst1.seq_pos_max(0) == 5);
+            GGML_ASSERT(idx_dst1.seq_pos_max(0) == 5);
+
+            // Restore seq 0 from 1-stream unified -> seq 2 of 3-stream non-unified via sinfos_out -> sinfos_in
+            mem_io_write w_attn_u;
+            mem_io_write w_idx_u;
+            kv_dst1.state_write(w_attn_u, 0);
+            idx_dst1.state_write(w_idx_u, 0);
+
+            llama_kv_cache::slot_info_vec_t sinfos_attn3;
+            mem_io_read r_attn_u(w_attn_u.data, w_attn_u.data.size());
+            kv_dst3.state_read_sinfo(r_attn_u, 2, 0, &sinfos_attn3, nullptr);
+            GGML_ASSERT(sinfos_attn3.size() == 3 && sinfos_attn3[0].empty() && !sinfos_attn3[2].empty());
+            mem_io_read r_idx_u(w_idx_u.data, w_idx_u.data.size());
+            idx_dst3.state_read_sinfo(r_idx_u, 2, 0, nullptr, &sinfos_attn3);
+            GGML_ASSERT(kv_dst3.seq_pos_max(2) == 5);
+            GGML_ASSERT(idx_dst3.seq_pos_max(2) == 5);
+
+            // Empty mirrored indexer dump when attention has cells MUST fail closed!
+            llama_kv_cache idx_empty(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, false, kv_size, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            mem_io_write w_idx_empty;
+            idx_empty.state_write(w_idx_empty, 1);
+            bool mirrored_empty_threw = false;
+            try {
+                mem_io_read r_idx_empty(w_idx_empty.data, w_idx_empty.data.size());
+                idx_dst3.state_read_sinfo(r_idx_empty, 2, 0, nullptr, &sinfos_attn3);
+            } catch (const std::runtime_error &) {
+                mirrored_empty_threw = true;
+            }
+            GGML_ASSERT(mirrored_empty_threw);
+
+            // Truncated trailing stream count after active stream (seq 0 in 2-stream dump) MUST roll back!
+            mem_io_write w_seq0_trunc;
+            kv_src.state_write(w_seq0_trunc, 0);
+            GGML_ASSERT(w_seq0_trunc.data.size() > 4);
+            w_seq0_trunc.data.resize(w_seq0_trunc.data.size() - 2); // truncate trailing cell_count for stream 1
+            bool trunc_threw = false;
+            try {
+                mem_io_read r_trunc(w_seq0_trunc.data, w_seq0_trunc.data.size());
+                kv_dst1.state_read_sinfo(r_trunc, 0, 0, nullptr, nullptr);
+            } catch (const std::runtime_error &) {
+                trunc_threw = true;
+            }
+            GGML_ASSERT(trunc_threw);
+            GGML_ASSERT(kv_dst1.seq_pos_max(0) == -1);
+        }
     }
 
     llama_backend_free();

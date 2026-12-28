@@ -2837,26 +2837,48 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
-    if (n_stream_cur != n_stream) {
-        throw std::runtime_error("n_stream mismatch");
-    }
-
-    // a whole-context restore replaces every stream, so the cache is emptied once here
-    // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
+        if (n_stream_cur != n_stream) {
+            throw std::runtime_error("n_stream mismatch");
+        }
+        // a whole-context restore replaces every stream, so the cache is emptied once here
+        // clear() resets all streams at once, so doing it per stream below would keep only the last one
         clear(true);
+    } else {
+        // Single-sequence state carries at most one non-empty stream regardless of source
+        // n_parallel/kv_unified, so allow restoring across different n_stream layouts.
+        if (n_stream_cur == 0 || n_stream_cur > LLAMA_MAX_SEQ) {
+            throw std::runtime_error("n_stream mismatch");
+        }
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        uint32_t cell_count;
-        io.read(&cell_count, sizeof(cell_count));
+    bool found_seq_stream = false;
+
+    for (uint32_t s = 0; s < n_stream_cur; ++s) {
+        uint32_t cell_count = 0;
+        try {
+            io.read(&cell_count, sizeof(cell_count));
+        } catch (...) {
+            if (seq_id != -1 && found_seq_stream) {
+                state_clear(seq_id);
+            } else if (seq_id == -1) {
+                clear(true);
+            }
+            throw;
+        }
 
         if (cell_count == 0) {
             // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
-            if (sinfos_in && !(*sinfos_in)[s].empty()) {
+            if (seq_id == -1 && sinfos_in && !(*sinfos_in)[s].empty()) {
+                clear(true);
                 throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
             }
             continue;
+        }
+
+        if (seq_id != -1 && found_seq_stream) {
+            state_clear(seq_id);
+            throw std::runtime_error("failed to restore kv cache: single-sequence state spans multiple streams");
         }
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
@@ -2865,7 +2887,7 @@ const slot_info_vec_t *   sinfos_in) {
 
         bool res = true;
         try {
-            res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+            res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[strm] : nullptr);
             res = res && state_read_data(io, strm, cell_count, sinfo);
         } catch (...) {
             res = false;
@@ -2876,9 +2898,15 @@ const slot_info_vec_t *   sinfos_in) {
             throw std::runtime_error("failed to restore kv cache");
         }
 
+        found_seq_stream = true;
+
         if (sinfos_out) {
-            (*sinfos_out)[s] = sinfo;
+            (*sinfos_out)[strm] = sinfo;
         }
+    }
+
+    if (seq_id != -1 && !found_seq_stream && sinfos_in && !(*sinfos_in)[seq_to_stream[seq_id]].empty()) {
+        throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
     }
 
     kpool_cache_invalidate();

@@ -1839,6 +1839,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    if (const char * env_rs = std::getenv("TOSH_N_RS_SEQ"); env_rs && env_rs[0] >= '0' && env_rs[0] <= '9') {
+        char * end = nullptr;
+        const unsigned long parsed = std::strtoul(env_rs, &end, 10);
+        if (end != env_rs && *end == '\0' && parsed <= 64) {
+            cparams.n_rs_seq = std::max<uint32_t>(cparams.n_rs_seq, (uint32_t) parsed);
+        }
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;

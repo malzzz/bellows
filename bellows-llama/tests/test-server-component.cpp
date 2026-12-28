@@ -4,6 +4,7 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-lab.h"
+#include "../tools/server/server-state-envelope.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
 #include "../tools/server/server-schema.h"
@@ -1619,6 +1620,413 @@ static void test_server_lab_l34(testing & t) {
     });
 }
 
+static void test_server_state_envelope_s1(testing & t) {
+    using namespace bellows_state;
+
+    auto make_fixture = []() {
+        expected_target tgt;
+        tgt.checkpoint_sha256        = sha256_bytes("ckpt-nemochonk-v1", 17);
+        tgt.tokenizer_sha256         = sha256_bytes("tok-nemochonk-v1", 16);
+        tgt.geometry.arch            = "nemochonk";
+        tgt.geometry.backend_kind    = "metal";
+        tgt.geometry.n_layer         = 40;
+        tgt.geometry.n_embd          = 3072;
+        tgt.geometry.n_head          = 24;
+        tgt.geometry.n_head_kv       = 4;
+        tgt.geometry.n_embd_k_gqa    = 512;
+        tgt.geometry.n_embd_v_gqa    = 512;
+        tgt.geometry.n_ctx_train     = 131072;
+        tgt.geometry.n_ctx_slot      = 16384;
+        tgt.geometry.type_k          = 1;
+        tgt.geometry.type_v          = 1;
+        tgt.geometry.n_swa           = 0;
+        tgt.geometry.n_state_cells   = 5;
+        tgt.geometry.source_tp_width = 4;
+        tgt.geometry.state_flags     = LLAMA_STATE_SEQ_FLAGS_NONE;
+        tgt.is_recurrent             = false;
+        tgt.is_hybrid                = true;
+        tgt.kv_unified               = true;
+        tgt.has_draft                = false;
+        tgt.n_vocab                  = 131072;
+
+        envelope env;
+        env.tokens               = { 10, 20, 30, 40, 50 };
+        env.target_state         = { 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04 };
+        env.header.version       = ENVELOPE_VERSION;
+        env.header.flags         = FLAG_HAS_Y0 | FLAG_HYBRID | FLAG_KV_UNIFIED;
+        env.header.checkpoint_sha256 = tgt.checkpoint_sha256;
+        env.header.tokenizer_sha256  = tgt.tokenizer_sha256;
+        env.header.geometry          = tgt.geometry;
+        env.header.receipt.session_id       = 77;
+        env.header.receipt.branch_id        = 1;
+        env.header.receipt.n_prompt_tokens  = 4;
+        env.header.receipt.n_decoded_tokens = 2; // 1 decoded token in KV (50) + pending y0 (60)
+        env.header.receipt.pos_next         = 5;
+        env.header.receipt.y0               = 60;
+        env.header.receipt.stop_reason      = (uint32_t) stop_reason_code::none;
+        env.header.receipt.rng_seed         = 20261227u;
+        env.header.receipt.rng_step         = 2;
+        env.header.receipt.sampler_config_sha256 = sha256_bytes("temp=0.7,top_k=40", 17);
+        return std::make_pair(tgt, env);
+    };
+
+    t.test("sha256 NIST known answers and token digest", [&](testing & t) {
+        t.assert_equal("empty sha256",
+            std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            digest_to_hex(sha256_bytes("", 0)));
+        t.assert_equal("abc sha256",
+            std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            digest_to_hex(sha256_bytes("abc", 3)));
+        const std::string two_blk = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        t.assert_equal("two-block sha256",
+            std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+            digest_to_hex(sha256_bytes(two_blk.data(), two_blk.size())));
+
+        sha256_digest parsed{};
+        t.assert_true("digest_from_hex valid",
+            digest_from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", parsed));
+        t.assert_equal("digest_from_hex roundtrip",
+            std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            digest_to_hex(parsed));
+        t.assert_true("digest_from_hex rejects short", !digest_from_hex("abcd", parsed));
+        t.assert_true("digest_from_hex rejects non-hex", !digest_from_hex(std::string(64, 'z'), parsed));
+
+        const std::vector<llama_token> toks = { 10, 20, 30, 40 };
+        const auto d1 = compute_token_digest(toks, 4);
+        const auto d2 = compute_token_digest(toks, 3);
+        t.assert_true("prompt token digest sensitive to length", d1 != d2);
+    });
+
+    t.test("canonical binary roundtrip and fail-closed corruption checks", [&](testing & t) {
+        auto [tgt, env] = make_fixture();
+        std::vector<uint8_t> bytes;
+        std::string err;
+        t.assert_true("serialize ok", serialize(env, bytes, err));
+        t.assert_true("starts with BLLWST01", bytes.size() > 8 && std::memcmp(bytes.data(), "BLLWST01", 8) == 0);
+
+        envelope dec;
+        t.assert_true("deserialize ok", deserialize(bytes, dec, err));
+        t.assert_true("tokens match", dec.tokens == env.tokens);
+        t.assert_true("target_state match", dec.target_state == env.target_state);
+        t.assert_equal("receipt y0", (int32_t) 60, dec.header.receipt.y0);
+        t.assert_equal("receipt rng_step", (uint64_t) 2, dec.header.receipt.rng_step);
+
+        restore_policy pol;
+        pol.has_expected_prompt_digest = true;
+        pol.expected_prompt_digest     = env.header.prompt_token_digest;
+        pol.has_expected_rng_seed      = true;
+        pol.expected_rng_seed          = 20261227u;
+        pol.has_expected_sampler_config = true;
+        pol.expected_sampler_config    = env.header.receipt.sampler_config_sha256;
+        t.assert_true("validate exact target ok", validate_envelope(dec, tgt, pol, err));
+
+        // Cross-TP width allowed by default (ggml_backend_meta gathers/scatters unsharded KV).
+        expected_target tp2_tgt = tgt;
+        tp2_tgt.geometry.source_tp_width = 2;
+        t.assert_true("cross-TP allowed by default", validate_envelope(dec, tp2_tgt, pol, err));
+        restore_policy strict_tp = pol;
+        strict_tp.require_same_tp_width = true;
+        t.assert_true("cross-TP rejected when strict", !validate_envelope(dec, tp2_tgt, strict_tp, err));
+
+        // Bad magic
+        auto bad = bytes;
+        bad[0] = 'X';
+        t.assert_true("bad magic rejected", !deserialize(bad, dec, err));
+
+        // Bad version
+        bad = bytes;
+        bad[8] = 2;
+        t.assert_true("unsupported version rejected", !deserialize(bad, dec, err));
+
+        // Unknown flag bit
+        bad = bytes;
+        bad[15] = 0x80;
+        t.assert_true("unknown flags rejected", !deserialize(bad, dec, err));
+
+        // Truncated buffer
+        for (size_t cut : { (size_t) 0, (size_t) 7, (size_t) 64, bytes.size() - 1 }) {
+            t.assert_true("truncated rejected", !deserialize(bytes.data(), cut, dec, err));
+        }
+
+        // Trailing garbage byte
+        bad = bytes;
+        bad.push_back(0x00);
+        t.assert_true("trailing byte rejected", !deserialize(bad, dec, err));
+
+        // Flipped payload byte caught by payload_sha256
+        bad = bytes;
+        bad[bad.size() - 3] ^= 0x01;
+        t.assert_true("flipped payload byte rejected", !deserialize(bad, dec, err));
+    });
+
+    t.test("fail-closed validation matrix", [&](testing & t) {
+        auto [tgt, env] = make_fixture();
+        std::vector<uint8_t> bytes;
+        std::string err;
+        t.assert_true("serialize", serialize(env, bytes, err));
+
+        restore_policy pol;
+
+        // Checkpoint hash mismatch
+        {
+            expected_target bad_tgt = tgt;
+            bad_tgt.checkpoint_sha256[0] ^= 0xff;
+            t.assert_true("checkpoint mismatch rejected", !validate_envelope(env, bad_tgt, pol, err));
+        }
+        // Tokenizer hash mismatch
+        {
+            expected_target bad_tgt = tgt;
+            bad_tgt.tokenizer_sha256[31] ^= 0xff;
+            t.assert_true("tokenizer mismatch rejected", !validate_envelope(env, bad_tgt, pol, err));
+        }
+        // Geometry mismatch (n_layer, type_k, n_swa, arch)
+        {
+            expected_target bad_tgt = tgt;
+            bad_tgt.geometry.n_layer = 32;
+            t.assert_true("n_layer mismatch rejected", !validate_envelope(env, bad_tgt, pol, err));
+            bad_tgt = tgt;
+            bad_tgt.geometry.type_k = 8; // Q8_0 vs F16
+            t.assert_true("type_k mismatch rejected", !validate_envelope(env, bad_tgt, pol, err));
+            bad_tgt = tgt;
+            bad_tgt.geometry.n_swa = 4096;
+            t.assert_true("n_swa mismatch rejected", !validate_envelope(env, bad_tgt, pol, err));
+            bad_tgt = tgt;
+            bad_tgt.geometry.n_rs_seq = 5;
+            t.assert_true("n_rs_seq mismatch rejected on hybrid", !validate_envelope(env, bad_tgt, pol, err));
+            bad_tgt = tgt;
+            bad_tgt.geometry.arch = "qwen35moe";
+            t.assert_true("arch mismatch rejected", !validate_envelope(env, bad_tgt, pol, err));
+        }
+        // Memory family mismatch
+        {
+            expected_target bad_tgt = tgt;
+            bad_tgt.is_hybrid = false;
+            t.assert_true("hybrid mismatch rejected", !validate_envelope(env, bad_tgt, pol, err));
+        }
+        // Slot capacity overflow
+        {
+            expected_target small_tgt = tgt;
+            small_tgt.geometry.n_ctx_slot = 4;
+            t.assert_true("slot overflow rejected", !validate_envelope(env, small_tgt, pol, err));
+        }
+        // Backend mismatch under default same-backend policy
+        {
+            expected_target cpu_tgt = tgt;
+            cpu_tgt.geometry.backend_kind = "cpu";
+            t.assert_true("different backend rejected by default", !validate_envelope(env, cpu_tgt, pol, err));
+            restore_policy cross_be = pol;
+            cross_be.require_same_backend = false;
+            t.assert_true("different backend allowed if opted in", validate_envelope(env, cpu_tgt, cross_be, err));
+        }
+        // Compact / partial rejected by default
+        {
+            envelope compact_env = env;
+            compact_env.header.flags |= FLAG_COMPACT;
+            compact_env.header.geometry.state_flags |= LLAMA_STATE_SEQ_FLAGS_COMPACT;
+            t.assert_true("compact rejected by default", !validate_envelope(compact_env, tgt, pol, err));
+            restore_policy allow_c = pol;
+            allow_c.allow_compact = true;
+            t.assert_true("compact allowed when policy opts in", validate_envelope(compact_env, tgt, allow_c, err));
+        }
+        // Caller prompt_token_digest mismatch
+        {
+            restore_policy bad_pd = pol;
+            bad_pd.has_expected_prompt_digest = true;
+            bad_pd.expected_prompt_digest = sha256_bytes("wrong-prompt", 12);
+            t.assert_true("prompt_token_digest mismatch rejected", !validate_envelope(env, tgt, bad_pd, err));
+        }
+        // Draft present without destination draft context
+        {
+            envelope dft_env = env;
+            dft_env.header.flags |= FLAG_HAS_DRAFT;
+            dft_env.draft_state = { 1, 2, 3, 4 };
+            std::vector<uint8_t> dft_bytes;
+            t.assert_true("serialize draft env", serialize(dft_env, dft_bytes, err));
+            t.assert_true("draft rejected when destination has no draft", !validate_envelope(dft_env, tgt, pol, err));
+            expected_target dft_tgt = tgt;
+            dft_tgt.has_draft = true;
+            t.assert_true("draft accepted when destination has draft", validate_envelope(dft_env, dft_tgt, pol, err));
+        }
+        // Spec state present without draft or destination draft context
+        {
+            envelope spec_env = env;
+            spec_env.header.flags |= FLAG_HAS_SPEC;
+            spec_env.spec_state = { 9, 8, 7, 6 };
+            std::vector<uint8_t> spec_bytes;
+            t.assert_true("serialize spec-only env", serialize(spec_env, spec_bytes, err));
+            t.assert_true("spec-only rejected when destination has no draft and allow_drop_draft=false",
+                !validate_envelope(spec_env, tgt, pol, err));
+            restore_policy drop_pol = pol;
+            drop_pol.allow_drop_draft = true;
+            t.assert_true("spec-only allowed when allow_drop_draft=true",
+                validate_envelope(spec_env, tgt, drop_pol, err));
+        }
+        // Invalid receipt invariants (y0 without count match, finished without stop_reason)
+        {
+            envelope bad_r = env;
+            bad_r.header.receipt.n_decoded_tokens = 1; // expects 2 with HAS_Y0
+            t.assert_true("bad n_decoded_tokens rejected", !validate_self_consistent(bad_r, err));
+
+            bad_r = env;
+            bad_r.header.flags |= FLAG_FINISHED;
+            t.assert_true("finished without stop_reason rejected", !validate_self_consistent(bad_r, err));
+            bad_r.header.receipt.stop_reason = (uint32_t) stop_reason_code::eos;
+            t.assert_true("finished with eos stop_reason accepted", validate_self_consistent(bad_r, err));
+        }
+    });
+
+    t.test("branching lineage and bounded RAM store eviction", [&](testing & t) {
+        auto [tgt, env] = make_fixture();
+        std::vector<uint8_t> parent_bytes;
+        std::string err;
+        t.assert_true("serialize parent", serialize(env, parent_bytes, err));
+
+        envelope branch;
+        t.assert_true("make_branch_envelope", make_branch_envelope(env, parent_bytes, 42, branch, err));
+        t.assert_equal("branch_id updated", (uint64_t) 42, branch.header.receipt.branch_id);
+        t.assert_equal("parent_envelope_sha256 matches parent bytes",
+            digest_to_hex(sha256_bytes(parent_bytes.data(), parent_bytes.size())),
+            digest_to_hex(branch.header.parent_envelope_sha256));
+
+        std::vector<uint8_t> branch_bytes;
+        t.assert_true("serialize branch", serialize(branch, branch_bytes, err));
+
+        ram_envelope_store store;
+        store.max_bytes = parent_bytes.size() + branch_bytes.size() - 1; // fits only 1 at a time
+        sha256_digest s1{}, s2{};
+        t.assert_true("put parent", store.put("env-a", parent_bytes, s1, err));
+        t.assert_equal("count=1", (size_t) 1, store.count());
+        t.assert_true("put branch evicts LRU", store.put("env-b", branch_bytes, s2, err));
+        t.assert_equal("count=1 after eviction", (size_t) 1, store.count());
+        t.assert_true("env-a evicted", store.get("env-a") == nullptr);
+        t.assert_true("env-b present", store.get("env-b") != nullptr);
+
+        store.max_bytes = 8; // too small
+        t.assert_true("oversized put rejected", !store.put("env-c", branch_bytes, s2, err));
+    });
+
+    t.test("deterministic dist sampler RNG alignment across suspend/resume", [&](testing & t) {
+        const uint32_t seed = 133742u;
+        llama_sampler * continuous = llama_sampler_init_dist(seed);
+        std::vector<llama_token> ref_seq;
+
+        auto sample_one = [](llama_sampler * s, int step) -> llama_token {
+            std::vector<llama_token_data> cands(16);
+            for (int i = 0; i < 16; ++i) {
+                const float logit = 0.25f * (float) ((i * 7 + step * 3) % 11) - 1.0f;
+                cands[i] = { (llama_token) i, logit, 0.0f };
+            }
+            llama_token_data_array arr = { cands.data(), cands.size(), -1, false };
+            llama_sampler_apply(s, &arr);
+            return cands[(size_t) arr.selected].id;
+        };
+
+        for (int step = 0; step < 12; ++step) {
+            ref_seq.push_back(sample_one(continuous, step));
+        }
+
+        // Simulate suspend after 5 draws (y0..y4), then fresh sampler aligned to rng_step = 5.
+        llama_sampler * resumed = llama_sampler_init_dist(seed);
+        std::string err;
+        t.assert_true("wrong seed rejected", !align_dist_sampler_rng(resumed, seed + 1, 5, err));
+        t.assert_true("align to rng_step=5 ok", align_dist_sampler_rng(resumed, seed, 5, err));
+
+        for (int step = 5; step < 12; ++step) {
+            const llama_token got = sample_one(resumed, step);
+            t.assert_equal("resumed token matches continuous", ref_seq[(size_t) step], got);
+        }
+
+        llama_sampler_free(continuous);
+        llama_sampler_free(resumed);
+
+        // Full sampler chain (temp + top_k + top_p + dist) must align only the dist leaf.
+        auto make_chain = []() {
+            auto sparams = llama_sampler_chain_default_params();
+            llama_sampler * chain = llama_sampler_chain_init(sparams);
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(8));
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.95f, 1));
+            llama_sampler_chain_add(chain, llama_sampler_init_temp(0.8f));
+            llama_sampler_chain_add(chain, llama_sampler_init_dist(seed));
+            return chain;
+        };
+        llama_sampler * cont_chain = make_chain();
+        std::vector<llama_token> chain_ref;
+        for (int step = 0; step < 10; ++step) {
+            chain_ref.push_back(sample_one(cont_chain, step));
+        }
+        llama_sampler * res_chain = make_chain();
+        t.assert_true("chain huge rng_step rejected", !align_dist_sampler_rng(res_chain, seed, (uint64_t) MAX_TOKENS_CAP + 1, err));
+        t.assert_true("chain align to step=4 ok", align_dist_sampler_rng(res_chain, seed, 4, err));
+        for (int step = 4; step < 10; ++step) {
+            t.assert_equal("resumed chain matches continuous", chain_ref[(size_t) step], sample_one(res_chain, step));
+        }
+        llama_sampler_free(cont_chain);
+        llama_sampler_free(res_chain);
+
+        // Greedy chain (no dist leaf) must fail closed.
+        llama_sampler * greedy_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(greedy_chain, llama_sampler_init_greedy());
+        t.assert_true("greedy chain rejected for RNG align", !align_dist_sampler_rng(greedy_chain, LLAMA_DEFAULT_SEED, 3, err));
+        llama_sampler_free(greedy_chain);
+    });
+
+    t.test("adversarial S1 state_flags, huge lengths, and RAM store overflow safety", [&](testing & t) {
+        auto [tgt, env] = make_fixture();
+        std::string err;
+
+        // ON_DEVICE and unknown state_flags must fail closed on both serialize and deserialize.
+        {
+            envelope bad = env;
+            bad.header.geometry.state_flags = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+            t.assert_true("ON_DEVICE state_flags rejected", !validate_self_consistent(bad, err));
+            bad.header.geometry.state_flags = 0x80000000u;
+            t.assert_true("unknown state_flags bits rejected", !validate_self_consistent(bad, err));
+        }
+
+        // Non-ASCII arch rejected on serialize/validate.
+        {
+            envelope bad = env;
+            bad.header.geometry.arch = "nemo\xff";
+            t.assert_true("non-ASCII arch rejected", !validate_self_consistent(bad, err));
+        }
+
+        // Crafted wire buffer with huge n_tokens (u64::MAX) and matching payload_sha256 fails closed without OOM.
+        {
+            std::vector<uint8_t> raw;
+            t.assert_true("serialize base", serialize(env, raw, err));
+            // Locate payload start: rebuild a synthetic payload starting with n_tokens = UINT64_MAX.
+            const size_t payload_sz = detail::payload_encoded_size(env);
+            const size_t header_sz  = raw.size() - payload_sz;
+            std::vector<uint8_t> crafted(raw.begin(), raw.begin() + (ptrdiff_t) header_sz);
+            std::vector<uint8_t> fake_payload(40, 0xff); // n_tokens = UINT64_MAX, plus blob headers
+            const sha256_digest fake_sha = sha256_bytes(fake_payload.data(), fake_payload.size());
+            std::memcpy(crafted.data() + header_sz - 32, fake_sha.data(), 32);
+            crafted.insert(crafted.end(), fake_payload.begin(), fake_payload.end());
+            envelope out;
+            t.assert_true("u64::MAX n_tokens rejected safely", !deserialize(crafted, out, err));
+
+            // Crafted valid n_tokens=0 followed by target_state blob len = UINT64_MAX.
+            std::vector<uint8_t> fake_payload2(16, 0x00);
+            for (size_t i = 8; i < 16; ++i) fake_payload2[i] = 0xff;
+            std::vector<uint8_t> crafted2(raw.begin(), raw.begin() + (ptrdiff_t) header_sz);
+            const sha256_digest fake_sha2 = sha256_bytes(fake_payload2.data(), fake_payload2.size());
+            std::memcpy(crafted2.data() + header_sz - 32, fake_sha2.data(), 32);
+            crafted2.insert(crafted2.end(), fake_payload2.begin(), fake_payload2.end());
+            t.assert_true("u64::MAX blob len rejected safely", !deserialize(crafted2, out, err));
+        }
+
+        // RAM store overflow safety with max_bytes = SIZE_MAX and non-printable id rejection.
+        {
+            ram_envelope_store store;
+            store.max_bytes = std::numeric_limits<size_t>::max();
+            sha256_digest sha{};
+            t.assert_true("non-printable RAM id rejected", !store.put("bad\nid", { 1, 2, 3 }, sha, err));
+            t.assert_true("SIZE_MAX budget put ok", store.put("ok-id", { 1, 2, 3, 4 }, sha, err));
+            t.assert_equal("used_bytes=4", (size_t) 4, store.used_bytes);
+        }
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1659,6 +2067,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
     t.test("server_lab_l34",                  test_server_lab_l34);
+    t.test("server_state_envelope_s1",        test_server_state_envelope_s1);
 
     return t.summary();
 }

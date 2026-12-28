@@ -59,6 +59,9 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // opt-in S1 envelope target identity (null when TOSH_S1_DISABLE=1)
+    json s1_target = nullptr;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;

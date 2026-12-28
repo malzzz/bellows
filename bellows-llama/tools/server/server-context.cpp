@@ -12,6 +12,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-lab.h"
+#include "server-state-envelope.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -355,7 +356,8 @@ struct server_slot {
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
-    size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
+    size_t n_sent_text   = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
+    size_t n_sent_tokens = 0; // number of generated_tokens already emitted on streaming
 
     std::vector<completion_token_output> generated_token_probs;
 
@@ -465,13 +467,43 @@ struct server_slot {
         return res;
     }
 
+    void clear_s1_rng_state() {
+        s1_has_rng_align    = false;
+        s1_align_rng_seed   = 0;
+        s1_align_rng_step   = 0;
+        s1_align_has_y0     = false;
+        s1_align_y0         = LLAMA_TOKEN_NULL;
+        s1_align_n_tokens   = 0;
+        s1_align_tokens_digest = bellows_state::zero_digest();
+        s1_active_align_seed   = 0;
+        s1_active_align_step   = 0;
+        s1_track_rng        = false;
+        s1_last_rng_seed    = 0;
+        s1_last_rng_step    = 0;
+    }
+
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        clear_s1_rng_state();
     }
+
+    // opt-in S1 RNG resume alignment & draw-step tracking (zero overhead when unused)
+    bool                         s1_has_rng_align       = false;
+    uint32_t                     s1_align_rng_seed      = 0;
+    uint64_t                     s1_align_rng_step      = 0;
+    bool                         s1_align_has_y0        = false;
+    llama_token                  s1_align_y0            = LLAMA_TOKEN_NULL;
+    size_t                       s1_align_n_tokens      = 0;
+    bellows_state::sha256_digest s1_align_tokens_digest = bellows_state::zero_digest();
+    uint32_t                     s1_active_align_seed   = 0;
+    uint64_t                     s1_active_align_step   = 0;
+    bool                         s1_track_rng           = false;
+    uint32_t                     s1_last_rng_seed       = 0;
+    uint64_t                     s1_last_rng_step       = 0;
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -521,6 +553,7 @@ struct server_slot {
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
+        n_sent_tokens  = 0;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -555,12 +588,19 @@ struct server_slot {
         audio_commit_rows.clear();
         inp_embd.clear();
         rt.reset();
+
+        s1_active_align_seed = 0;
+        s1_active_align_step = 0;
     }
 
-    void init_sampler() const {
+    void init_sampler() {
         common_sampler_reset(smpl.get());
 
         if (!task->need_sampling()) {
+            s1_active_align_seed = 0;
+            s1_active_align_step = 0;
+            s1_track_rng         = false;
+            s1_last_rng_step     = 0;
             return;
         }
 
@@ -574,6 +614,35 @@ struct server_slot {
             if (id != LLAMA_TOKEN_NULL) {
                 common_sampler_accept(smpl.get(), id, false);
                 n_text++;
+            }
+        }
+
+        if (s1_active_align_step > 0) {
+            std::string align_err;
+            if (bellows_state::align_dist_sampler_rng(
+                    common_sampler_get(smpl.get()), s1_active_align_seed, s1_active_align_step, align_err)) {
+                s1_track_rng     = true;
+                s1_last_rng_seed = s1_active_align_seed;
+                s1_last_rng_step = s1_active_align_step;
+                SLT_DBG(*this, "S1 aligned dist RNG: seed = %u, step = %" PRIu64 "\n",
+                        s1_active_align_seed, s1_active_align_step);
+            } else {
+                SLT_WRN(*this, "S1 RNG alignment skipped: %s\n", align_err.c_str());
+                s1_track_rng     = false;
+                s1_last_rng_step = 0;
+            }
+            s1_active_align_seed = 0;
+            s1_active_align_step = 0;
+        } else {
+            const uint32_t seed = llama_sampler_get_seed(common_sampler_get(smpl.get()));
+            if (seed != LLAMA_DEFAULT_SEED) {
+                s1_track_rng     = true;
+                s1_last_rng_seed = seed;
+                s1_last_rng_step = 0;
+            } else {
+                s1_track_rng     = false;
+                s1_last_rng_seed = 0;
+                s1_last_rng_step = 0;
             }
         }
 
@@ -1223,6 +1292,10 @@ private:
     server_lab::step_controller               lab_ctrl;
     server_lab::step_controller::pending_step lab_step;
 
+    bool                              s1_enabled = true;
+    bellows_state::expected_target    s1_target;
+    bellows_state::ram_envelope_store s1_ram_store;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
@@ -1791,6 +1864,80 @@ private:
         } else {
             lab_ctrl = {};
         }
+
+        // Initialize opt-in S1 self-describing state envelope target identity once per model load.
+        s1_enabled = !server_lab::config::env_truthy("TOSH_S1_DISABLE");
+        if (s1_enabled) {
+            int32_t ram_mib = 2048;
+            server_lab::config::parse_i32("TOSH_S1_RAM_MAX_MIB", ram_mib);
+            s1_ram_store.max_bytes = ram_mib > 0 ? (size_t) ram_mib * 1024ull * 1024ull : 0ull;
+
+            uint32_t s1_tp_width = 1;
+            std::string s1_backend = "cpu";
+            if (params_base.n_gpu_layers != 0) {
+                auto is_gpu_dev = [](ggml_backend_dev_t dev) {
+                    if (!dev) {
+                        return false;
+                    }
+                    const auto t = ggml_backend_dev_type(dev);
+                    return t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                };
+                std::vector<ggml_backend_dev_t> gpu_devs;
+                if (!params_base.devices.empty()) {
+                    for (auto * dev : params_base.devices) {
+                        if (is_gpu_dev(dev)) {
+                            gpu_devs.push_back(dev);
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                        auto * dev = ggml_backend_dev_get(i);
+                        if (is_gpu_dev(dev)) {
+                            gpu_devs.push_back(dev);
+                        }
+                    }
+                }
+                if (!gpu_devs.empty()) {
+                    const char * dname = ggml_backend_dev_name(gpu_devs[0]);
+                    if (dname && std::strncmp(dname, "MTL", 3) == 0) {
+                        s1_backend = "metal";
+                    } else if (dname && std::strncmp(dname, "CUDA", 4) == 0) {
+                        s1_backend = "cuda";
+                    } else if (dname && std::strncmp(dname, "ROCm", 4) == 0) {
+                        s1_backend = "rocm";
+                    } else if (dname && dname[0] != '\0') {
+                        s1_backend = dname;
+                    } else {
+                        s1_backend = "gpu";
+                    }
+                    if (params_base.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                        uint32_t n_split = 0;
+                        bool has_split = false;
+                        for (size_t i = 0; i < gpu_devs.size() && i < 128; ++i) {
+                            if (params_base.tensor_split[i] > 0.0f) {
+                                has_split = true;
+                                ++n_split;
+                            }
+                        }
+                        s1_tp_width = std::max<uint32_t>(1u, has_split ? n_split : (uint32_t) gpu_devs.size());
+                    }
+                }
+            }
+            char s1_arch_buf[64] = {0};
+            if (llama_model_meta_val_str(model_tgt, "general.architecture", s1_arch_buf, sizeof(s1_arch_buf)) < 0) {
+                s1_arch_buf[0] = '\0';
+            }
+            const bool s1_kv_unified = params_base.kv_unified || params_base.n_parallel <= 1 ||
+                std::strcmp(s1_arch_buf, "hy_v4_flash") == 0;
+            s1_target = bellows_state::expected_target_from_context(
+                ctx_tgt, ctx_dft, params_base.model.path,
+                (int32_t) params_base.cache_type_k, (int32_t) params_base.cache_type_v,
+                s1_kv_unified, s1_tp_width, s1_backend);
+            s1_target.geometry.n_ctx_slot = (uint32_t) std::max<int32_t>(0, n_ctx_slot());
+        } else {
+            s1_target = {};
+        }
+
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
@@ -2390,6 +2537,37 @@ private:
                 return false;
             }
 
+            // Consume any pending S1 RNG alignment when this launch continues the restored prefix with matching seed.
+            slot.s1_active_align_seed = 0;
+            slot.s1_active_align_step = 0;
+            if (slot.s1_has_rng_align) {
+                const bool text_only = !task.tokens.has_mtmd;
+                const uint32_t smpl_seed = llama_sampler_get_seed(common_sampler_get(slot.smpl.get()));
+                if (text_only && smpl_seed == slot.s1_align_rng_seed &&
+                    task.tokens.size() >= slot.s1_align_n_tokens) {
+                    const auto prefix_digest = bellows_state::compute_token_digest(
+                        task.tokens.get_tokens(), slot.s1_align_n_tokens);
+                    if (prefix_digest == slot.s1_align_tokens_digest) {
+                        uint64_t align_step = slot.s1_align_rng_step;
+                        if (slot.s1_align_has_y0 && task.tokens.size() == slot.s1_align_n_tokens) {
+                            align_step = align_step > 0 ? align_step - 1 : 0;
+                        }
+                        if (align_step > 0) {
+                            slot.s1_active_align_seed = slot.s1_align_rng_seed;
+                            slot.s1_active_align_step = align_step;
+                        }
+                    }
+                }
+                slot.s1_has_rng_align = false;
+            }
+            if (slot.s1_active_align_step == 0 && s1_enabled && task.params.s1_rng_step > 0 && task.need_sampling()) {
+                const uint32_t smpl_seed = llama_sampler_get_seed(common_sampler_get(slot.smpl.get()));
+                if (smpl_seed != LLAMA_DEFAULT_SEED) {
+                    slot.s1_active_align_seed = smpl_seed;
+                    slot.s1_active_align_step = (uint64_t) task.params.s1_rng_step;
+                }
+            }
+
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
@@ -2399,6 +2577,11 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+
+            // CPU dist RNG alignment drives deterministic S1 resumed draws
+            if (slot.s1_active_align_step > 0) {
+                use_backend_sampling = false;
+            }
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
@@ -2682,8 +2865,9 @@ private:
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
-        res->id    = slot.task->id;
-        res->index = slot.task->index;
+        res->id      = slot.task->id;
+        res->id_slot = slot.id;
+        res->index   = slot.task->index;
 
         if (is_progress) {
             res->is_progress        = true;
@@ -2694,9 +2878,14 @@ private:
         }
         if (is_begin) {
             res->is_begin = true;
-        } else {
+        } else if (!is_progress) {
             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
-            res->tokens.assign(1, tkn.tok);
+            if (slot.task->params.return_tokens && slot.n_sent_tokens < slot.generated_tokens.size()) {
+                res->tokens.assign(slot.generated_tokens.begin() + (ptrdiff_t) slot.n_sent_tokens, slot.generated_tokens.end());
+                slot.n_sent_tokens = slot.generated_tokens.size();
+            } else {
+                res->tokens.assign(1, tkn.tok);
+            }
         }
 
         res->n_decoded             = slot.stats.n_gen;
@@ -2748,12 +2937,18 @@ private:
         }
 
         // in stream mode, content and tokens are already in last partial chunk
+        // flush any trailing tokens held back by incomplete UTF-8 sequences when return_tokens is enabled
         if (slot.task->params.stream) {
-            res->content     = {};
-            res->tokens      = llama_tokens{};
+            res->content = {};
+            if (slot.task->params.return_tokens && slot.n_sent_tokens < slot.generated_tokens.size()) {
+                res->tokens.assign(slot.generated_tokens.begin() + (ptrdiff_t) slot.n_sent_tokens, slot.generated_tokens.end());
+                slot.n_sent_tokens = slot.generated_tokens.size();
+            } else {
+                res->tokens = llama_tokens{};
+            }
         } else {
-            res->content     = std::move(slot.generated);
-            res->tokens      = std::move(slot.generated_tokens);
+            res->content = std::move(slot.generated);
+            res->tokens  = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
@@ -3585,6 +3780,161 @@ private:
 
                     const int64_t t_start = ggml_time_us();
 
+                    if (task.slot_action.use_s1) {
+                        if (!s1_enabled) {
+                            send_error(task, "S1 state envelope disabled via TOSH_S1_DISABLE", ERROR_TYPE_NOT_SUPPORTED);
+                            break;
+                        }
+                        const auto & sa = task.slot_action;
+                        const llama_tokens & toks = slot->prompt.tokens.get_tokens();
+                        const bool has_media = std::any_of(toks.begin(), toks.end(), [](llama_token t) {
+                            return t == LLAMA_TOKEN_NULL;
+                        });
+                        if (has_media) {
+                            send_error(task, "S1 v1 state envelope does not support multimodal token slots", ERROR_TYPE_NOT_SUPPORTED);
+                            break;
+                        }
+
+                        bellows_state::sha256_digest parent_sha = bellows_state::zero_digest();
+                        if (!sa.parent_envelope_sha256.empty() &&
+                            !bellows_state::digest_from_hex(sa.parent_envelope_sha256, parent_sha)) {
+                            send_error(task, "Invalid parent_envelope_sha256 hex digest", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        bellows_state::sha256_digest sampler_cfg_sha = bellows_state::zero_digest();
+                        if (!sa.sampler_config_sha256.empty() &&
+                            !bellows_state::digest_from_hex(sa.sampler_config_sha256, sampler_cfg_sha)) {
+                            send_error(task, "Invalid sampler_config_sha256 hex digest", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (sa.has_y0 && sa.y0 < 0) {
+                            send_error(task, "S1 has_y0=true requires non-negative y0", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (!sa.has_y0 && sa.y0 != -1) {
+                            send_error(task, "S1 y0 must be -1 when has_y0=false", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (!bellows_state::valid_stop_reason(sa.stop_reason)) {
+                            send_error(task, "S1 stop_reason out of range", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (!sa.finished && sa.stop_reason != 0) {
+                            send_error(task, "S1 stop_reason requires finished=true", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+
+                        bellows_state::transfer_receipt receipt;
+                        receipt.session_id            = sa.session_id;
+                        receipt.branch_id             = sa.branch_id;
+                        const uint32_t n_prompt       = sa.n_prompt_tokens >= 0 ? (uint32_t) sa.n_prompt_tokens : (uint32_t) toks.size();
+                        if (n_prompt > toks.size()) {
+                            send_error(task, "S1 n_prompt_tokens exceeds slot token count", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        receipt.n_prompt_tokens       = n_prompt;
+                        receipt.pos_next              = (int32_t) toks.size();
+                        receipt.y0                    = sa.has_y0 ? sa.y0 : -1;
+                        receipt.n_decoded_tokens      = (uint32_t) (toks.size() - n_prompt) + (sa.has_y0 ? 1u : 0u);
+                        receipt.stop_reason           = sa.finished ? (sa.stop_reason != 0 ? sa.stop_reason : (uint32_t) bellows_state::stop_reason_code::eos) : 0u;
+                        const bool auto_rng           = !sa.has_rng_seed && !sa.has_rng_step && slot->s1_track_rng;
+                        receipt.rng_seed              = sa.has_rng_seed ? sa.rng_seed : (auto_rng ? slot->s1_last_rng_seed : 0u);
+                        receipt.rng_step              = sa.has_rng_step ? sa.rng_step : (auto_rng ? slot->s1_last_rng_step : 0ull);
+                        receipt.sampler_config_sha256 = sampler_cfg_sha;
+
+                        std::vector<uint8_t> spec_state;
+                        if (spec) {
+                            common_speculative_get_state(spec.get(), slot->id, spec_state);
+                        }
+
+                        bellows_state::envelope env;
+                        std::string err;
+                        if (!bellows_state::capture_seq_envelope(
+                                ctx_tgt, ctx_dft, slot->id, toks, s1_target, receipt,
+                                sa.has_y0, sa.finished, LLAMA_STATE_SEQ_FLAGS_NONE,
+                                spec_state, {}, parent_sha, env, err)) {
+                            send_error(task, std::string("Unable to capture S1 envelope: ") + err, ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        std::vector<uint8_t> raw;
+                        if (!bellows_state::serialize(env, raw, err)) {
+                            send_error(task, std::string("Unable to serialize S1 envelope: ") + err, ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        const size_t raw_bytes = raw.size();
+                        const bellows_state::sha256_digest env_sha = bellows_state::sha256_bytes(raw.data(), raw.size());
+                        const std::string env_hex = bellows_state::digest_to_hex(env_sha);
+                        std::vector<uint8_t> response_bytes;
+                        if (sa.to_bytes) {
+                            response_bytes = std::move(raw);
+                        } else if (sa.to_ram) {
+                            const std::string env_id = sa.envelope_id.empty() ? env_hex : sa.envelope_id;
+                            if (!s1_ram_store.put_with_sha(env_id, std::move(raw), env_sha, err)) {
+                                send_error(task, std::string("Unable to store S1 envelope in RAM: ") + err, ERROR_TYPE_SERVER);
+                                break;
+                            }
+                        } else {
+                            std::ofstream ofs(sa.filepath, std::ios::binary | std::ios::trunc);
+                            if (!ofs || !ofs.write(reinterpret_cast<const char *>(raw.data()), (std::streamsize) raw.size()) || !ofs.flush()) {
+                                send_error(task, "Unable to write S1 envelope file", ERROR_TYPE_SERVER);
+                                break;
+                            }
+                        }
+
+                        const int64_t t_end = ggml_time_us();
+                        const double t_save_ms = (t_end - t_start) / 1000.0;
+
+                        auto res = std::make_unique<server_task_result_slot_save_load>();
+                        res->id        = task.id;
+                        res->id_slot   = id_slot;
+                        res->filename  = (sa.to_ram || sa.to_bytes) ? (sa.envelope_id.empty() ? env_hex : sa.envelope_id) : sa.filename;
+                        res->is_save   = true;
+                        res->n_tokens  = toks.size();
+                        res->n_bytes   = raw_bytes;
+                        res->t_ms      = t_save_ms;
+                        res->raw_bytes = std::move(response_bytes);
+                        res->s1_meta   = json {
+                            { "format",                 "bellows_s1" },
+                            { "version",                bellows_state::ENVELOPE_VERSION },
+                            { "target",                 sa.to_bytes ? "bytes" : (sa.to_ram ? "ram" : "file") },
+                            { "flags",                  env.header.flags },
+                            { "has_draft",              (env.header.flags & bellows_state::FLAG_HAS_DRAFT) != 0u },
+                            { "has_spec",               (env.header.flags & bellows_state::FLAG_HAS_SPEC) != 0u },
+                            { "target_state_bytes",     env.target_state.size() },
+                            { "draft_state_bytes",      env.draft_state.size() },
+                            { "spec_state_bytes",       env.spec_state.size() },
+                            { "rng_state_bytes",        env.rng_state.size() },
+                            { "envelope_id",            res->filename },
+                            { "envelope_sha256",        env_hex },
+                            { "checkpoint_sha256",      bellows_state::digest_to_hex(env.header.checkpoint_sha256) },
+                            { "tokenizer_sha256",       bellows_state::digest_to_hex(env.header.tokenizer_sha256) },
+                            { "prompt_token_digest",    bellows_state::digest_to_hex(env.header.prompt_token_digest) },
+                            { "all_tokens_digest",      bellows_state::digest_to_hex(env.header.all_tokens_digest) },
+                            { "parent_envelope_sha256", bellows_state::digest_to_hex(env.header.parent_envelope_sha256) },
+                            { "payload_sha256",         bellows_state::digest_to_hex(env.header.payload_sha256) },
+                            { "backend_kind",           env.header.geometry.backend_kind },
+                            { "source_tp_width",        env.header.geometry.source_tp_width },
+                            { "receipt", {
+                                { "session_id",            env.header.receipt.session_id },
+                                { "branch_id",             env.header.receipt.branch_id },
+                                { "n_prompt_tokens",       env.header.receipt.n_prompt_tokens },
+                                { "n_decoded_tokens",      env.header.receipt.n_decoded_tokens },
+                                { "pos_next",              env.header.receipt.pos_next },
+                                { "has_y0",                (env.header.flags & bellows_state::FLAG_HAS_Y0) != 0u },
+                                { "y0",                    env.header.receipt.y0 },
+                                { "finished",              (env.header.flags & bellows_state::FLAG_FINISHED) != 0u },
+                                { "stop_reason",           env.header.receipt.stop_reason },
+                                { "rng_seed",              env.header.receipt.rng_seed },
+                                { "rng_step",              env.header.receipt.rng_step },
+                                { "sampler_config_sha256", bellows_state::digest_to_hex(env.header.receipt.sampler_config_sha256) },
+                            }},
+                        };
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
@@ -3647,6 +3997,189 @@ private:
 
                     const int64_t t_start = ggml_time_us();
 
+                    if (task.slot_action.use_s1) {
+                        if (!s1_enabled) {
+                            send_error(task, "S1 state envelope disabled via TOSH_S1_DISABLE", ERROR_TYPE_NOT_SUPPORTED);
+                            break;
+                        }
+                        const auto & sa = task.slot_action;
+                        std::vector<uint8_t> file_raw;
+                        const uint8_t * raw_ptr = nullptr;
+                        size_t          raw_len = 0;
+                        bellows_state::sha256_digest env_sha = bellows_state::zero_digest();
+                        if (sa.to_bytes) {
+                            if (sa.raw_bytes.empty()) {
+                                send_error(task, "Empty S1 binary envelope payload", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            raw_ptr = sa.raw_bytes.data();
+                            raw_len = sa.raw_bytes.size();
+                            env_sha = bellows_state::sha256_bytes(raw_ptr, raw_len);
+                        } else if (sa.to_ram) {
+                            const auto * entry = s1_ram_store.get(sa.envelope_id);
+                            if (entry == nullptr) {
+                                send_error(task, "S1 RAM envelope not found", ERROR_TYPE_NOT_FOUND);
+                                break;
+                            }
+                            raw_ptr = entry->bytes.data();
+                            raw_len = entry->bytes.size();
+                            env_sha = entry->envelope_sha256;
+                        } else {
+                            std::ifstream ifs(sa.filepath, std::ios::binary | std::ios::ate);
+                            if (!ifs) {
+                                send_error(task, "Unable to open S1 envelope file", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            const std::streamoff sz = ifs.tellg();
+                            if (sz <= 0) {
+                                send_error(task, "Empty S1 envelope file", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            ifs.seekg(0);
+                            file_raw.resize((size_t) sz);
+                            if (!ifs.read(reinterpret_cast<char *>(file_raw.data()), sz)) {
+                                send_error(task, "Unable to read S1 envelope file", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            raw_ptr = file_raw.data();
+                            raw_len = file_raw.size();
+                            env_sha = bellows_state::sha256_bytes(raw_ptr, raw_len);
+                        }
+
+                        bellows_state::envelope env;
+                        std::string err;
+                        if (!bellows_state::deserialize(raw_ptr, raw_len, env, err)) {
+                            send_error(task, std::string("S1 envelope rejected: ") + err, ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+
+                        bellows_state::restore_policy policy;
+                        policy.require_same_backend  = sa.require_same_backend;
+                        policy.require_same_tp_width = sa.require_same_tp_width;
+                        policy.allow_compact         = sa.allow_compact;
+                        policy.allow_partial_only    = sa.allow_partial_only;
+                        policy.allow_drop_draft      = sa.allow_drop_draft;
+                        policy.allow_finished        = sa.allow_finished;
+                        if (!sa.expected_prompt_digest.empty()) {
+                            if (!bellows_state::digest_from_hex(sa.expected_prompt_digest, policy.expected_prompt_digest)) {
+                                send_error(task, "Invalid expected_prompt_digest hex digest", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            policy.has_expected_prompt_digest = true;
+                        }
+                        if (sa.has_expected_rng_seed) {
+                            policy.has_expected_rng_seed = true;
+                            policy.expected_rng_seed     = sa.expected_rng_seed;
+                        }
+                        if (!sa.expected_sampler_config.empty()) {
+                            if (!bellows_state::digest_from_hex(sa.expected_sampler_config, policy.expected_sampler_config)) {
+                                send_error(task, "Invalid expected_sampler_config hex digest", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            policy.has_expected_sampler_config = true;
+                        }
+
+                        bellows_state::expected_target slot_target = s1_target;
+                        slot_target.geometry.n_ctx_slot = (uint32_t) std::max<int32_t>(0, slot->n_ctx);
+
+                        const bool drop_spec_state = (ctx_dft == nullptr && policy.allow_drop_draft);
+                        const std::vector<uint8_t> empty_spec_state;
+                        const std::vector<uint8_t> & spec_state_to_apply = drop_spec_state ? empty_spec_state : env.spec_state;
+                        if (spec && !common_speculative_can_set_state(spec.get(), slot->id, spec_state_to_apply.size())) {
+                            send_error(task, "S1 envelope rejected: incompatible spec_state for destination speculator", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+
+                        bool dst_mutated = false;
+                        if (!bellows_state::restore_seq_envelope(
+                                ctx_tgt, ctx_dft, slot->id, env, slot_target, policy, err,
+                                /*verify_payload_hash=*/false, &dst_mutated)) {
+                            if (dst_mutated) {
+                                // GPU state was cleared on partial restore failure: keep slot prompt metadata in sync.
+                                slot->prompt_clear();
+                            }
+                            send_error(task, std::string("S1 envelope rejected: ") + err, ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+
+                        if (spec) {
+                            const bool spec_ok = common_speculative_set_state(spec.get(), slot->id, spec_state_to_apply);
+                            if (!spec_ok) {
+                                slot->prompt_clear();
+                                common_speculative_set_state(spec.get(), slot->id, {});
+                                send_error(task, "S1 envelope rejected: incompatible spec_state for destination speculator", ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                        }
+
+                        slot->prompt.clear();
+                        slot->prompt.tokens = server_tokens(env.tokens, false);
+                        slot->clear_s1_rng_state();
+                        if (env.header.receipt.rng_step > 0) {
+                            slot->s1_has_rng_align       = true;
+                            slot->s1_align_rng_seed      = env.header.receipt.rng_seed;
+                            slot->s1_align_rng_step      = env.header.receipt.rng_step;
+                            slot->s1_align_has_y0        = (env.header.flags & bellows_state::FLAG_HAS_Y0) != 0u;
+                            slot->s1_align_y0            = env.header.receipt.y0;
+                            slot->s1_align_n_tokens      = env.tokens.size();
+                            slot->s1_align_tokens_digest = env.header.all_tokens_digest;
+                            slot->s1_track_rng           = true;
+                            slot->s1_last_rng_seed       = env.header.receipt.rng_seed;
+                            slot->s1_last_rng_step       = env.header.receipt.rng_step;
+                        }
+
+                        const int64_t t_end = ggml_time_us();
+                        const double t_restore_ms = (t_end - t_start) / 1000.0;
+                        const std::string env_hex = bellows_state::digest_to_hex(env_sha);
+
+                        auto res = std::make_unique<server_task_result_slot_save_load>();
+                        res->id       = task.id;
+                        res->id_slot  = id_slot;
+                        res->filename = sa.to_bytes ? (sa.envelope_id.empty() ? env_hex : sa.envelope_id) : (sa.to_ram ? sa.envelope_id : sa.filename);
+                        res->is_save  = false;
+                        res->n_tokens = env.tokens.size();
+                        res->n_bytes  = raw_len;
+                        res->t_ms     = t_restore_ms;
+                        res->s1_meta  = json {
+                            { "format",                 "bellows_s1" },
+                            { "version",                env.header.version },
+                            { "target",                 sa.to_bytes ? "bytes" : (sa.to_ram ? "ram" : "file") },
+                            { "flags",                  env.header.flags },
+                            { "has_draft",              (env.header.flags & bellows_state::FLAG_HAS_DRAFT) != 0u },
+                            { "has_spec",               (env.header.flags & bellows_state::FLAG_HAS_SPEC) != 0u },
+                            { "target_state_bytes",     env.target_state.size() },
+                            { "draft_state_bytes",      env.draft_state.size() },
+                            { "spec_state_bytes",       env.spec_state.size() },
+                            { "rng_state_bytes",        env.rng_state.size() },
+                            { "envelope_id",            res->filename },
+                            { "envelope_sha256",        env_hex },
+                            { "checkpoint_sha256",      bellows_state::digest_to_hex(env.header.checkpoint_sha256) },
+                            { "tokenizer_sha256",       bellows_state::digest_to_hex(env.header.tokenizer_sha256) },
+                            { "prompt_token_digest",    bellows_state::digest_to_hex(env.header.prompt_token_digest) },
+                            { "all_tokens_digest",      bellows_state::digest_to_hex(env.header.all_tokens_digest) },
+                            { "parent_envelope_sha256", bellows_state::digest_to_hex(env.header.parent_envelope_sha256) },
+                            { "payload_sha256",         bellows_state::digest_to_hex(env.header.payload_sha256) },
+                            { "backend_kind",           env.header.geometry.backend_kind },
+                            { "source_tp_width",        env.header.geometry.source_tp_width },
+                            { "receipt", {
+                                { "session_id",            env.header.receipt.session_id },
+                                { "branch_id",             env.header.receipt.branch_id },
+                                { "n_prompt_tokens",       env.header.receipt.n_prompt_tokens },
+                                { "n_decoded_tokens",      env.header.receipt.n_decoded_tokens },
+                                { "pos_next",              env.header.receipt.pos_next },
+                                { "has_y0",                (env.header.flags & bellows_state::FLAG_HAS_Y0) != 0u },
+                                { "y0",                    env.header.receipt.y0 },
+                                { "finished",              (env.header.flags & bellows_state::FLAG_FINISHED) != 0u },
+                                { "stop_reason",           env.header.receipt.stop_reason },
+                                { "rng_seed",              env.header.receipt.rng_seed },
+                                { "rng_step",              env.header.receipt.rng_step },
+                                { "sampler_config_sha256", bellows_state::digest_to_hex(env.header.receipt.sampler_config_sha256) },
+                            }},
+                        };
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
@@ -3676,6 +4209,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->clear_s1_rng_state();
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -3718,6 +4252,9 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    if (spec) {
+                        common_speculative_set_state(spec.get(), slot->id, {});
+                    }
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -5519,6 +6056,9 @@ private:
             const int64_t t_now = ggml_time_us();
 
             slot.stats.n_gen += 1;
+            if (slot.s1_track_rng) {
+                slot.s1_last_rng_step += 1;
+            }
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
@@ -5681,6 +6221,9 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
+                if (slot.s1_track_rng) {
+                    slot.s1_last_rng_step += 1;
+                }
 
                 if (!process_token(result, slot)) {
                     slot.print_timings();
@@ -5910,6 +6453,31 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+        /* s1_target               */ impl->s1_enabled ? json {
+            { "version",           bellows_state::ENVELOPE_VERSION },
+            { "checkpoint_sha256", bellows_state::digest_to_hex(impl->s1_target.checkpoint_sha256) },
+            { "tokenizer_sha256",  bellows_state::digest_to_hex(impl->s1_target.tokenizer_sha256) },
+            { "arch",              impl->s1_target.geometry.arch },
+            { "backend_kind",      impl->s1_target.geometry.backend_kind },
+            { "n_layer",           impl->s1_target.geometry.n_layer },
+            { "n_embd",            impl->s1_target.geometry.n_embd },
+            { "n_head",            impl->s1_target.geometry.n_head },
+            { "n_head_kv",         impl->s1_target.geometry.n_head_kv },
+            { "n_embd_k_gqa",      impl->s1_target.geometry.n_embd_k_gqa },
+            { "n_embd_v_gqa",      impl->s1_target.geometry.n_embd_v_gqa },
+            { "n_ctx_train",       impl->s1_target.geometry.n_ctx_train },
+            { "n_ctx_slot",        impl->s1_target.geometry.n_ctx_slot },
+            { "type_k",            impl->s1_target.geometry.type_k },
+            { "type_v",            impl->s1_target.geometry.type_v },
+            { "n_swa",             impl->s1_target.geometry.n_swa },
+            { "n_rs_seq",          impl->s1_target.geometry.n_rs_seq },
+            { "source_tp_width",   impl->s1_target.geometry.source_tp_width },
+            { "is_recurrent",      impl->s1_target.is_recurrent },
+            { "is_hybrid",         impl->s1_target.is_hybrid },
+            { "kv_unified",        impl->s1_target.kv_unified },
+            { "has_draft",         impl->s1_target.has_draft },
+            { "n_vocab",           impl->s1_target.n_vocab },
+        } : json(nullptr),
     };
 }
 
@@ -6389,6 +6957,9 @@ static json get_res_props(const server_context_meta & meta, const common_params 
             props["chat_template_tool_use"] = tmpl_tools;
         }
     }
+    if (!meta.s1_target.is_null()) {
+        props["s1_target"] = meta.s1_target;
+    }
 
     return props;
 }
@@ -6542,7 +7113,37 @@ void server_routes::init_routes() {
 
     this->post_slots = [this](const server_http_req & req) {
         auto res = create_response();
-        if (params.slot_save_path.empty()) {
+        std::string action = req.get_param("action");
+        auto is_octet_stream = [&req]() {
+            for (const auto & kv : req.headers) {
+                std::string k = kv.first;
+                std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (k == "content-type") {
+                    std::string v = kv.second;
+                    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                    return v.rfind("application/octet-stream", 0) == 0;
+                }
+            }
+            return false;
+        };
+        const bool s1_active = meta && !meta->s1_target.is_null();
+        bool allow_without_save_path = false;
+        if (params.slot_save_path.empty() && s1_active) {
+            if (action == "restore" && req.get_param("format") == "bellows_s1" && is_octet_stream()) {
+                allow_without_save_path = true;
+            } else if (!req.body.empty()) {
+                try {
+                    const json body = json::parse(req.body);
+                    const std::string fmt = json_value(body, "format", std::string());
+                    const std::string tgt = json_value(body, "target", std::string());
+                    if (fmt == "bellows_s1" && (tgt == "ram" || tgt == "bytes" || action == "erase")) {
+                        allow_without_save_path = true;
+                    }
+                } catch (const std::exception &) {
+                }
+            }
+        }
+        if (params.slot_save_path.empty() && !allow_without_save_path) {
             res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
@@ -6556,8 +7157,6 @@ void server_routes::init_routes() {
             res->error(format_error_response("Invalid slot ID", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-
-        std::string action = req.get_param("action");
 
         if (action == "save") {
             return handle_slots_save(req, id_slot);
@@ -7373,13 +7972,48 @@ void server_routes::init_routes() {
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {
     auto res = create_response();
-    const json request_data = json::parse(req.body);
-    std::string filename = request_data.at("filename");
-    if (!fs_validate_filename(filename)) {
-        res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+    json request_data;
+    try {
+        request_data = json::parse(req.body);
+    } catch (const std::exception &) {
+        res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
-    std::string filepath = params.slot_save_path + filename;
+    const std::string format = json_value(request_data, "format", std::string());
+    const bool use_s1 = (format == "bellows_s1");
+    if (!format.empty() && !use_s1) {
+        res->error(format_error_response("Unsupported slot save format", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    const std::string target = use_s1 ? json_value(request_data, "target", std::string("file")) : std::string("file");
+    const bool to_ram   = (use_s1 && target == "ram");
+    const bool to_bytes = (use_s1 && target == "bytes");
+    if (use_s1 && target != "file" && target != "ram" && target != "bytes") {
+        res->error(format_error_response("Invalid S1 save target (expected 'file', 'ram', or 'bytes')", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    std::string filename;
+    std::string filepath;
+    std::string envelope_id;
+    if (to_ram || to_bytes) {
+        envelope_id = json_value(request_data, "envelope_id", std::string());
+    } else {
+        if (params.slot_save_path.empty()) {
+            res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        if (!request_data.contains("filename") || !request_data.at("filename").is_string()) {
+            res->error(format_error_response("Missing or invalid filename", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        filename = request_data.at("filename").get<std::string>();
+        if (!fs_validate_filename(filename)) {
+            res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        filepath = params.slot_save_path + filename;
+    }
 
     auto & rd = res->rd;
     {
@@ -7388,6 +8022,25 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        if (use_s1) {
+            task.slot_action.use_s1                 = true;
+            task.slot_action.to_ram                 = to_ram;
+            task.slot_action.to_bytes               = to_bytes;
+            task.slot_action.envelope_id            = envelope_id;
+            task.slot_action.session_id             = json_value<uint64_t>(request_data, "session_id", 0);
+            task.slot_action.branch_id              = json_value<uint64_t>(request_data, "branch_id", 0);
+            task.slot_action.parent_envelope_sha256 = json_value(request_data, "parent_envelope_sha256", std::string());
+            task.slot_action.n_prompt_tokens        = json_value<int32_t>(request_data, "n_prompt_tokens", -1);
+            task.slot_action.has_y0                 = json_value<bool>(request_data, "has_y0", false);
+            task.slot_action.y0                     = json_value<int32_t>(request_data, "y0", -1);
+            task.slot_action.finished               = json_value<bool>(request_data, "finished", false);
+            task.slot_action.stop_reason            = json_value<uint32_t>(request_data, "stop_reason", 0);
+            task.slot_action.has_rng_seed           = request_data.contains("rng_seed") && !request_data.at("rng_seed").is_null();
+            task.slot_action.rng_seed               = json_value<uint32_t>(request_data, "rng_seed", 0);
+            task.slot_action.has_rng_step           = request_data.contains("rng_step") && !request_data.at("rng_step").is_null();
+            task.slot_action.rng_step               = json_value<uint64_t>(request_data, "rng_step", 0);
+            task.slot_action.sampler_config_sha256  = json_value(request_data, "sampler_config_sha256", std::string());
+        }
         rd.post_task(std::move(task));
     }
 
@@ -7403,19 +8056,181 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
         return res;
     }
 
+    if (auto * sl = dynamic_cast<server_task_result_slot_save_load *>(result.get());
+        sl != nullptr && to_bytes) {
+        res->status       = 200;
+        res->content_type = "application/octet-stream";
+        res->data.assign(reinterpret_cast<const char *>(sl->raw_bytes.data()), sl->raw_bytes.size());
+        res->headers["X-Bellows-Format"]  = "bellows_s1";
+        res->headers["X-Bellows-Slot-Id"] = std::to_string(sl->id_slot);
+        res->headers["X-Bellows-Tokens"]  = std::to_string(sl->n_tokens);
+        if (sl->s1_meta.is_object()) {
+            res->headers["X-Bellows-Envelope-Id"]     = json_value(sl->s1_meta, "envelope_id", std::string());
+            res->headers["X-Bellows-Envelope-Sha256"] = json_value(sl->s1_meta, "envelope_sha256", std::string());
+            res->headers["X-Bellows-Prompt-Digest"]   = json_value(sl->s1_meta, "prompt_token_digest", std::string());
+        }
+        return res;
+    }
+
     res->ok(result->to_json());
     return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot) {
     auto res = create_response();
-    const json request_data = json::parse(req.body);
-    std::string filename = request_data.at("filename");
-    if (!fs_validate_filename(filename)) {
-        res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+    auto is_octet_stream = [&req]() {
+        for (const auto & kv : req.headers) {
+            std::string k = kv.first;
+            std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if (k == "content-type") {
+                std::string v = kv.second;
+                std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                return v.rfind("application/octet-stream", 0) == 0;
+            }
+        }
+        return false;
+    };
+    auto parse_query_bool = [&req](const char * key, bool def, bool & out) -> bool {
+        const std::string raw = req.get_param(key);
+        if (raw.empty()) {
+            out = def;
+            return true;
+        }
+        if (raw == "1" || raw == "true" || raw == "TRUE" || raw == "yes") {
+            out = true;
+            return true;
+        }
+        if (raw == "0" || raw == "false" || raw == "FALSE" || raw == "no") {
+            out = false;
+            return true;
+        }
+        return false;
+    };
+
+    if (is_octet_stream()) {
+        const std::string fmt = req.get_param("format");
+        if (fmt != "bellows_s1") {
+            res->error(format_error_response("Binary slot restore requires format=bellows_s1", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (req.body.empty()) {
+            res->error(format_error_response("Empty S1 binary envelope body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        bool allow_compact         = false;
+        bool allow_partial_only    = false;
+        bool allow_drop_draft      = false;
+        bool allow_finished        = true;
+        bool require_same_backend  = true;
+        bool require_same_tp_width = false;
+        if (!parse_query_bool("allow_compact", false, allow_compact) ||
+            !parse_query_bool("allow_partial_only", false, allow_partial_only) ||
+            !parse_query_bool("allow_drop_draft", false, allow_drop_draft) ||
+            !parse_query_bool("allow_finished", true, allow_finished) ||
+            !parse_query_bool("require_same_backend", true, require_same_backend) ||
+            !parse_query_bool("require_same_tp_width", false, require_same_tp_width)) {
+            res->error(format_error_response("Invalid boolean query parameter for S1 binary restore", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        bool     has_expected_rng_seed = false;
+        uint32_t expected_rng_seed     = 0;
+        const std::string seed_str = req.get_param("expected_rng_seed");
+        if (!seed_str.empty()) {
+            char * end = nullptr;
+            const unsigned long parsed = std::strtoul(seed_str.c_str(), &end, 10);
+            if (end == seed_str.c_str() || *end != '\0' || parsed > UINT32_MAX) {
+                res->error(format_error_response("Invalid expected_rng_seed query parameter", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            has_expected_rng_seed = true;
+            expected_rng_seed     = (uint32_t) parsed;
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SLOT_RESTORE);
+            task.id                                  = rd.get_new_id();
+            task.slot_action.id_slot                 = id_slot;
+            task.slot_action.use_s1                  = true;
+            task.slot_action.to_bytes                = true;
+            task.slot_action.envelope_id             = req.get_param("envelope_id");
+            task.slot_action.raw_bytes.assign(
+                reinterpret_cast<const uint8_t *>(req.body.data()),
+                reinterpret_cast<const uint8_t *>(req.body.data()) + req.body.size());
+            task.slot_action.allow_compact           = allow_compact;
+            task.slot_action.allow_partial_only      = allow_partial_only;
+            task.slot_action.allow_drop_draft        = allow_drop_draft;
+            task.slot_action.allow_finished          = allow_finished;
+            task.slot_action.require_same_backend    = require_same_backend;
+            task.slot_action.require_same_tp_width   = require_same_tp_width;
+            task.slot_action.expected_prompt_digest  = req.get_param("expected_prompt_digest");
+            task.slot_action.has_expected_rng_seed   = has_expected_rng_seed;
+            task.slot_action.expected_rng_seed       = expected_rng_seed;
+            task.slot_action.expected_sampler_config = req.get_param("expected_sampler_config");
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_slot_save_load*>(result.get()) != nullptr);
+        res->ok(result->to_json());
         return res;
     }
-    std::string filepath = params.slot_save_path + filename;
+
+    json request_data;
+    try {
+        request_data = json::parse(req.body);
+    } catch (const std::exception &) {
+        res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    const std::string format = json_value(request_data, "format", std::string());
+    const bool use_s1 = (format == "bellows_s1");
+    if (!format.empty() && !use_s1) {
+        res->error(format_error_response("Unsupported slot restore format", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    const std::string target = use_s1 ? json_value(request_data, "target", std::string("file")) : std::string("file");
+    const bool to_ram = (use_s1 && target == "ram");
+    if (use_s1 && target != "file" && target != "ram") {
+        res->error(format_error_response("Invalid S1 restore target (expected 'file' or 'ram')", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    std::string filename;
+    std::string filepath;
+    std::string envelope_id;
+    if (to_ram) {
+        envelope_id = json_value(request_data, "envelope_id", std::string());
+        if (envelope_id.empty()) {
+            res->error(format_error_response("Missing envelope_id for S1 RAM restore", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    } else {
+        if (params.slot_save_path.empty()) {
+            res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        if (!request_data.contains("filename") || !request_data.at("filename").is_string()) {
+            res->error(format_error_response("Missing or invalid filename", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        filename = request_data.at("filename").get<std::string>();
+        if (!fs_validate_filename(filename)) {
+            res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        filepath = params.slot_save_path + filename;
+    }
 
     auto & rd = res->rd;
     {
@@ -7424,6 +8239,21 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        if (use_s1) {
+            task.slot_action.use_s1                  = true;
+            task.slot_action.to_ram                  = to_ram;
+            task.slot_action.envelope_id             = envelope_id;
+            task.slot_action.allow_compact           = json_value<bool>(request_data, "allow_compact", false);
+            task.slot_action.allow_partial_only      = json_value<bool>(request_data, "allow_partial_only", false);
+            task.slot_action.allow_drop_draft        = json_value<bool>(request_data, "allow_drop_draft", false);
+            task.slot_action.allow_finished          = json_value<bool>(request_data, "allow_finished", true);
+            task.slot_action.require_same_backend    = json_value<bool>(request_data, "require_same_backend", true);
+            task.slot_action.require_same_tp_width   = json_value<bool>(request_data, "require_same_tp_width", false);
+            task.slot_action.expected_prompt_digest  = json_value(request_data, "expected_prompt_digest", std::string());
+            task.slot_action.has_expected_rng_seed   = request_data.contains("expected_rng_seed") && !request_data.at("expected_rng_seed").is_null();
+            task.slot_action.expected_rng_seed       = json_value<uint32_t>(request_data, "expected_rng_seed", 0);
+            task.slot_action.expected_sampler_config = json_value(request_data, "expected_sampler_config", std::string());
+        }
         rd.post_task(std::move(task));
     }
 

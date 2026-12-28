@@ -43,6 +43,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Interval in seconds between SSE comment pings emitted while the stream stays silent, -1 disables pings"));
 
+    add((new field_num("s1_rng_step", params.s1_rng_step))
+        ->set_hard_limits(0, 16 * 1024 * 1024)
+        ->set_desc("Optional S1 dist RNG draw-step alignment for resumed or per-step scheduled completions"));
+
     add((new field_num("n_predict", params.n_predict))
         ->set_hard_limits(-1, INT32_MAX)
         ->add_alias("max_completion_tokens")

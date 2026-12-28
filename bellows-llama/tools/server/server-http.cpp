@@ -303,6 +303,25 @@ bool server_http_context::init_listener(const common_params & params) {
     // set timeouts and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
+    {
+        const char * s1_dis = std::getenv("TOSH_S1_DISABLE");
+        const bool s1_off = s1_dis && (std::strcmp(s1_dis, "1") == 0 || std::strcmp(s1_dis, "true") == 0 ||
+                                       std::strcmp(s1_dis, "TRUE") == 0 || std::strcmp(s1_dis, "yes") == 0 ||
+                                       std::strcmp(s1_dis, "YES") == 0 || std::strcmp(s1_dis, "on") == 0 ||
+                                       std::strcmp(s1_dis, "ON") == 0);
+        if (!s1_off) {
+            size_t s1_max_mib = 2048;
+            if (const char * env_mib = std::getenv("TOSH_S1_RAM_MAX_MIB"); env_mib && env_mib[0] >= '0' && env_mib[0] <= '9') {
+                char * end = nullptr;
+                const unsigned long parsed = std::strtoul(env_mib, &end, 10);
+                if (end != env_mib && *end == '\0' && parsed > 0) {
+                    s1_max_mib = std::min<size_t>((size_t) parsed, 4096u);
+                }
+            }
+            const size_t min_len = 100ull * 1024ull * 1024ull;
+            srv->set_payload_max_length(std::max<size_t>(min_len, s1_max_mib * 1024ull * 1024ull));
+        }
+    }
     srv->set_socket_options([reuse_port = params.reuse_port](const socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
         if (reuse_port) {
