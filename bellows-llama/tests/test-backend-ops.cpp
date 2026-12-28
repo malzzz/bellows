@@ -12072,6 +12072,21 @@ struct test_lightning_indexer : public test_case {
         return 1e-6;
     }
 
+    // Skip matched -inf masked entries so (-inf - -inf) does not turn NMSE into NaN.
+    double err(const float * a, const float * b, size_t n) override {
+        double mse_a_b = 0.0;
+        double mse_a_0 = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (isinf_or_max(a[i]) && isinf_or_max(b[i])) {
+                continue;
+            }
+            const double d = (double) a[i] - (double) b[i];
+            mse_a_b += d * d;
+            mse_a_0 += (double) a[i] * (double) a[i];
+        }
+        return mse_a_0 > 0.0 ? mse_a_b / mse_a_0 : mse_a_b;
+    }
+
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
@@ -17072,6 +17087,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, bs, 1, 1, type_K));
         }
     }
+    // Wave64 AMD mm64 tail & boundary shapes (ntg_mm64 >= 64, non-multiple-of-64 kv/bs, multi-stream broadcast)
+    test_cases.emplace_back(new test_lightning_indexer(128,  4, 4096,  64, 1, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128,  4, 4099,  67, 1, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128,  4, 2117,  69, 2, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128, 64,  513, 513, 1, 1, GGML_TYPE_F16));
 
     for (int dir : { 0, 1 }) {
         test_cases.emplace_back(new test_turbo_wht({ 128, 1,  1, 1 }, dir));

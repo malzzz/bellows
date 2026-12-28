@@ -912,6 +912,72 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer_amd_w64(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        bool math_safe,
+        bool * used_math_safe) {
+    GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
+
+    char base[256];
+    char name_safe[256];
+    char name_fast[256];
+
+    const int16_t nh = op->src[0]->ne[1];
+
+    snprintf(base, 256, "kernel_lightning_indexer_amd_w64_f16");
+    snprintf(name_safe, 256, "kernel_lightning_indexer_amd_w64_safe_f16_nh=%d", nh);
+    snprintf(name_fast, 256, "kernel_lightning_indexer_amd_w64_f16_nh=%d", nh);
+
+    if (used_math_safe) {
+        *used_math_safe = false;
+    }
+
+    if (math_safe) {
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name_safe);
+        if (res.pipeline) {
+            if (used_math_safe) {
+                *used_math_safe = true;
+            }
+            return res;
+        }
+
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, nh, FC_LIGHTNING_INDEXER + 0);
+
+        res = ggml_metal_library_compile_pipeline_li_w64_math_safe(lib, base, name_safe, cv);
+        if (res.pipeline) {
+            ggml_metal_cv_free(cv);
+            if (used_math_safe) {
+                *used_math_safe = true;
+            }
+            return res;
+        }
+
+        // Fall back to the canonical fast-math pipeline name without polluting the _safe cache slot.
+        res = ggml_metal_library_get_pipeline(lib, name_fast);
+        if (!res.pipeline) {
+            res = ggml_metal_library_compile_pipeline(lib, base, name_fast, cv);
+        }
+
+        ggml_metal_cv_free(cv);
+        return res;
+    }
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name_fast);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nh, FC_LIGHTNING_INDEXER + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name_fast, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
         ggml_metal_library_t lib,
         const ggml_tensor * op,

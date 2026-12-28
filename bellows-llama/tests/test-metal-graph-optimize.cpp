@@ -9,8 +9,10 @@
 #include "ggml-metal-context.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
+#include "ggml-metal-ops.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +21,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -15885,6 +15888,316 @@ static int run_mgpu_error_and_guard_cases() {
     return failures;
 }
 
+static int run_lightning_indexer_w64_cases() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        std::printf("Lightning indexer w64 cases        : SKIP (no GPU)\n");
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) { ggml_backend_free(gpu); }
+        if (cpu) { ggml_backend_free(cpu); }
+        std::printf("Lightning indexer w64 cases        : SKIP (backend init failed)\n");
+        return 0;
+    }
+
+    const char * prev_dis_env  = std::getenv("TOSH_LI_W64_DISABLE");
+    const bool   had_dis       = prev_dis_env != nullptr;
+    const std::string prev_dis = had_dis ? prev_dis_env : "";
+    const char * prev_safe_env = std::getenv("TOSH_LI_W64_MATH_SAFE");
+    const bool   had_safe      = prev_safe_env != nullptr;
+    const std::string prev_safe = had_safe ? prev_safe_env : "";
+
+    auto restore_env = [&]() {
+        if (had_dis)  { setenv("TOSH_LI_W64_DISABLE",   prev_dis.c_str(),  1); }
+        else          { unsetenv("TOSH_LI_W64_DISABLE"); }
+        if (had_safe) { setenv("TOSH_LI_W64_MATH_SAFE", prev_safe.c_str(), 1); }
+        else          { unsetenv("TOSH_LI_W64_MATH_SAFE"); }
+    };
+
+    const auto * mprops = ggml_metal_device_get_props((ggml_metal_device_t) dev->context);
+    const bool is_amd_w64 = mprops && !mprops->has_simdgroup_mm && mprops->simd_width == 64;
+
+    int failures = 0;
+
+    auto check_case = [&](const char * label, int64_t nh, int64_t kv, int64_t nb, int64_t ns, int64_t nm,
+                          int64_t pad_k, int64_t pad_q, size_t off_k_elems, size_t off_q_elems,
+                          bool all_masked, float q_scale, bool expect_w64) {
+        const size_t mem = 64 * 1024 * 1024;
+        ggml_init_params p = { mem, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        const int64_t dk = 128;
+        ggml_tensor * q_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dk + pad_q + (int64_t) off_q_elems, nh, nb, ns);
+        ggml_tensor * q = (pad_q > 0 || off_q_elems > 0)
+            ? ggml_view_4d(ctx, q_raw, dk, nh, nb, ns, q_raw->nb[1], q_raw->nb[2], q_raw->nb[3], off_q_elems * sizeof(float))
+            : q_raw;
+        ggml_tensor * k_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dk + pad_k + (int64_t) off_k_elems, 1, kv, ns);
+        ggml_tensor * k = (pad_k > 0 || off_k_elems > 0)
+            ? ggml_view_4d(ctx, k_raw, dk, 1, kv, ns, k_raw->nb[1], k_raw->nb[2], k_raw->nb[3], off_k_elems * sizeof(ggml_fp16_t))
+            : k_raw;
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        uint32_t st = 0x51a7c001u ^ (uint32_t) (nh * 31 + kv * 7 + nb * 13 + ns * 3 + (int64_t) off_k_elems * 17 + (int64_t) off_q_elems * 23);
+        auto next_f = [&]() -> float {
+            st = st * 1664525u + 1013904223u;
+            return (((float) (st >> 8) / 8388608.0f) - 1.0f);
+        };
+
+        std::vector<float> q_host((size_t) ggml_nelements(q_raw));
+        for (float & v : q_host) { v = q_scale * next_f(); }
+        std::vector<ggml_fp16_t> k_host((size_t) ggml_nelements(k_raw));
+        for (ggml_fp16_t & v : k_host) { v = ggml_fp32_to_fp16(1.5f * next_f()); }
+        std::vector<float> w_host((size_t) ggml_nelements(w));
+        for (float & v : w_host) { v = 0.5f * next_f() + 0.5f; }
+        std::vector<ggml_fp16_t> m_host((size_t) ggml_nelements(m));
+        for (int64_t s = 0; s < nm; ++s) {
+            for (int64_t b = 0; b < nb; ++b) {
+                const int64_t cutoff = all_masked ? 0 : std::max<int64_t>(1, kv - nb + b + 1);
+                for (int64_t ik = 0; ik < kv; ++ik) {
+                    const size_t idx = (size_t) ((s * nb + b) * kv + ik);
+                    const bool masked = all_masked || (ik >= cutoff) || (((ik * 17 + b * 5 + s) % 19) == 0);
+                    m_host[idx] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.0f);
+                }
+            }
+        }
+
+        auto run_on = [&](ggml_backend_t be, std::vector<float> & dst, int64_t * ds, int64_t * df) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                t->buffer = nullptr;
+                t->data   = nullptr;
+            }
+            int64_t s0 = 0, f0 = 0, s1 = 0, f1 = 0;
+            ggml_metal_op_lightning_indexer_w64_stats(&s0, &f0);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            ggml_backend_tensor_set(q_raw, q_host.data(), 0, q_host.size() * sizeof(float));
+            ggml_backend_tensor_set(k_raw, k_host.data(), 0, k_host.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(w,     w_host.data(), 0, w_host.size() * sizeof(float));
+            ggml_backend_tensor_set(m,     m_host.data(), 0, m_host.size() * sizeof(ggml_fp16_t));
+            ggml_backend_graph_compute(be, gf);
+            dst.resize((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, dst.data(), 0, dst.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_metal_op_lightning_indexer_w64_stats(&s1, &f1);
+            if (ds) { *ds = s1 - s0; }
+            if (df) { *df = f1 - f0; }
+        };
+
+        std::vector<float> ref_cpu, ref_stock, out_fast, out_safe;
+        run_on(cpu, ref_cpu, nullptr, nullptr);
+
+        int64_t off_s = 0, off_f = 0, fast_s = 0, fast_f = 0, safe_s = 0, safe_f = 0;
+
+        setenv("TOSH_LI_W64_DISABLE", "1", 1);
+        unsetenv("TOSH_LI_W64_MATH_SAFE");
+        run_on(gpu, ref_stock, &off_s, &off_f);
+
+        unsetenv("TOSH_LI_W64_DISABLE");
+        setenv("TOSH_LI_W64_MATH_SAFE", "0", 1);
+        run_on(gpu, out_fast, &fast_s, &fast_f);
+
+        setenv("TOSH_LI_W64_MATH_SAFE", "1", 1);
+        run_on(gpu, out_safe, &safe_s, &safe_f);
+
+        if (is_amd_w64) {
+            if (off_s != 0 || off_f != 0) {
+                std::printf("  [FAIL] %s (OFF): unexpected LI_W64 hits safe=%lld fast=%lld\n",
+                            label, (long long) off_s, (long long) off_f);
+                failures++;
+            }
+            const int64_t exp_fast_f = expect_w64 ? 1 : 0;
+            const int64_t exp_safe_s = expect_w64 ? 1 : 0;
+            if (fast_s != 0 || fast_f != exp_fast_f) {
+                std::printf("  [FAIL] %s (fast): hits safe=%lld fast=%lld expected 0/%lld\n",
+                            label, (long long) fast_s, (long long) fast_f, (long long) exp_fast_f);
+                failures++;
+            }
+            if (safe_s != exp_safe_s || safe_f != 0) {
+                std::printf("  [FAIL] %s (safe): hits safe=%lld fast=%lld expected %lld/0\n",
+                            label, (long long) safe_s, (long long) safe_f, (long long) exp_safe_s);
+                failures++;
+            }
+        }
+
+        auto verify_arm = [&](const char * arm_name, const std::vector<float> & cand) {
+            double err2 = 0.0, ref2 = 0.0;
+            int mask_bad = 0;
+            int bit_diffs = 0;
+            for (size_t i = 0; i < cand.size(); ++i) {
+                const float r = ref_cpu[i];
+                const float c = cand[i];
+                const float s = ref_stock[i];
+                uint32_t cb = 0, sb = 0;
+                std::memcpy(&cb, &c, sizeof(cb));
+                std::memcpy(&sb, &s, sizeof(sb));
+                if (cb != sb) {
+                    bit_diffs++;
+                }
+                if (std::isinf(r) && r < 0.0f) {
+                    if (!(std::isinf(c) && c < 0.0f)) {
+                        mask_bad++;
+                    }
+                } else {
+                    if (!std::isfinite(c)) {
+                        mask_bad++;
+                    } else {
+                        const double d = (double) c - (double) r;
+                        err2 += d * d;
+                        ref2 += (double) r * (double) r;
+                    }
+                }
+            }
+            const double nmse = ref2 > 0.0 ? err2 / ref2 : err2;
+            if (mask_bad != 0 || nmse > 1e-6 || bit_diffs != 0) {
+                std::printf("  [FAIL] %s (%s): nmse=%.3e mask_bad=%d bit_diffs_vs_stock=%d\n",
+                            label, arm_name, nmse, mask_bad, bit_diffs);
+                failures++;
+            }
+        };
+
+        verify_arm("fast", out_fast);
+        verify_arm("safe", out_safe);
+
+        ggml_free(ctx);
+    };
+
+    check_case("boundary kv=4096 nb=64 nh=4",             4, 4096,  64, 1, 1, 0, 0, 0, 0, false,  1.0f, true);
+    check_case("min_nb33 kv=4096 nb=33 nh=4",             4, 4096,  33, 1, 1, 0, 0, 0, 0, false,  1.0f, true);
+    check_case("tail kv=4099 nb=67 nh=4",                 4, 4099,  67, 1, 1, 0, 0, 0, 0, false,  1.0f, true);
+    check_case("large_q |Q|>12 kv=4099 nb=67 nh=4",       4, 4099,  67, 1, 1, 0, 0, 0, 0, false, 14.0f, true);
+    check_case("multistream bcast kv=2117 nb=69 ns=2/1",  4, 2117,  69, 2, 1, 0, 0, 0, 0, false,  1.5f, true);
+    check_case("multistream sep kv=2117 nb=69 ns=2/2",    4, 2117,  69, 2, 2, 0, 0, 0, 0, false,  1.5f, true);
+    check_case("padded strides kv=4099 nb=67 pad=16/4",   4, 4099,  67, 1, 1, 16, 4, 0, 0, false, 1.0f, true);
+    check_case("all_masked kv=4099 nb=67 nh=4",           4, 4099,  67, 1, 1, 0, 0, 0, 0, true,   1.0f, true);
+    check_case("nh=64 tail kv=513 nb=513",               64,  513, 513, 1, 1, 0, 0, 0, 0, false,  1.0f, true);
+
+    // Guard-refusal cases: misaligned view offsets/strides and ntg_mm64 < 64 must fall back cleanly to stock.
+    check_case("guard ntg<64 kv=64 nb=64",                4,   64,  64, 1, 1, 0, 0, 0, 0, false,  1.0f, false);
+    check_case("guard misalign k_off=1 (2B)",             4, 4096,  64, 1, 1, 3, 0, 1, 0, false,  1.0f, false);
+    check_case("guard misalign k_stride pad=2 (4B)",      4, 4096,  64, 1, 1, 2, 0, 0, 0, false,  1.0f, false);
+    check_case("guard misalign q_off=1 (4B)",             4, 4096,  64, 1, 1, 0, 3, 0, 1, false,  1.0f, false);
+    check_case("guard misalign q_stride pad=1 (4B)",      4, 4096,  64, 1, 1, 0, 1, 0, 0, false,  1.0f, false);
+
+    // Env-var edge-string parsing and concurrent first-call lazy MTLMathModeSafe compile stress test.
+    if (is_amd_w64) {
+        const size_t mem = 32 * 1024 * 1024;
+        ggml_init_params p = { mem, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 64, 1);
+        ggml_tensor * k   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 1, 4096, 1);
+        ggml_tensor * w   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 64, 1, 1);
+        ggml_tensor * m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 4096, 64, 1, 1);
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_cgraph * gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        std::vector<float> qh((size_t) ggml_nelements(q), 0.25f);
+        std::vector<ggml_fp16_t> kh((size_t) ggml_nelements(k), ggml_fp32_to_fp16(0.25f));
+        std::vector<float> wh((size_t) ggml_nelements(w), 1.0f);
+        std::vector<ggml_fp16_t> mh((size_t) ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
+        ggml_backend_tensor_set(q, qh.data(), 0, qh.size() * sizeof(float));
+        ggml_backend_tensor_set(k, kh.data(), 0, kh.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(w, wh.data(), 0, wh.size() * sizeof(float));
+        ggml_backend_tensor_set(m, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+
+        struct env_expect {
+            const char * dis;
+            const char * safe;
+            int64_t      exp_s;
+            int64_t      exp_f;
+        };
+        const env_expect env_cases[] = {
+            { "false", nullptr, 1, 0 },
+            { "0",     nullptr, 1, 0 },
+            { "00",    "false", 0, 1 },
+            { nullptr, "FALSE", 0, 1 },
+            { nullptr, "off",   0, 1 },
+            { nullptr, "no",    0, 1 },
+            { nullptr, "00",    0, 1 },
+            { nullptr, "true",  1, 0 },
+            { "true",  "1",     0, 0 },
+            { "01",    "1",     0, 0 },
+        };
+        for (const auto & ec : env_cases) {
+            if (ec.dis)  { setenv("TOSH_LI_W64_DISABLE", ec.dis, 1); }
+            else         { unsetenv("TOSH_LI_W64_DISABLE"); }
+            if (ec.safe) { setenv("TOSH_LI_W64_MATH_SAFE", ec.safe, 1); }
+            else         { unsetenv("TOSH_LI_W64_MATH_SAFE"); }
+
+            int64_t s0 = 0, f0 = 0, s1 = 0, f1 = 0;
+            ggml_metal_op_lightning_indexer_w64_stats(&s0, &f0);
+            ggml_backend_graph_compute(gpu, gf);
+            ggml_metal_op_lightning_indexer_w64_stats(&s1, &f1);
+            if ((s1 - s0) != ec.exp_s || (f1 - f0) != ec.exp_f) {
+                std::printf("  [FAIL] env dis=%s safe=%s: got %lld/%lld expected %lld/%lld\n",
+                            ec.dis ? ec.dis : "(unset)", ec.safe ? ec.safe : "(unset)",
+                            (long long) (s1 - s0), (long long) (f1 - f0),
+                            (long long) ec.exp_s, (long long) ec.exp_f);
+                failures++;
+            }
+        }
+        ggml_backend_buffer_free(buf);
+
+        // Concurrent 4-thread first-call race into lazy MTLMathModeSafe library compilation.
+        ggml_metal_library_t fresh_lib = ggml_metal_library_init((ggml_metal_device_t) dev->context);
+        if (!fresh_lib) {
+            std::printf("  [FAIL] concurrent math_safe: ggml_metal_library_init returned NULL\n");
+            failures++;
+        } else {
+            ggml_tensor * q16   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 16, 64, 1);
+            ggml_tensor * w16   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 16, 64, 1, 1);
+            ggml_tensor * out16 = ggml_lightning_indexer(ctx, q16, k, w16, m);
+
+            constexpr int k_threads = 4;
+            ggml_metal_pipeline_with_params pls[k_threads] = {};
+            bool used_safe[k_threads] = {};
+            std::atomic<int> ready { 0 };
+            std::vector<std::thread> threads;
+            threads.reserve(k_threads);
+            for (int t = 0; t < k_threads; ++t) {
+                const ggml_tensor * target_op = (t < 2) ? out : out16;
+                threads.emplace_back([&, t, target_op]() {
+                    ready.fetch_add(1, std::memory_order_release);
+                    while (ready.load(std::memory_order_acquire) < k_threads) {}
+                    pls[t] = ggml_metal_library_get_pipeline_lightning_indexer_amd_w64(fresh_lib, target_op, true, &used_safe[t]);
+                });
+            }
+            for (auto & th : threads) { th.join(); }
+
+            for (int t = 0; t < k_threads; ++t) {
+                if (!pls[t].pipeline || !used_safe[t] || ggml_metal_pipeline_max_theads_per_threadgroup(pls[t]) < 256) {
+                    std::printf("  [FAIL] concurrent math_safe thread %d: pl=%p used_safe=%d th_max=%d\n",
+                                t, (void *) pls[t].pipeline, (int) used_safe[t],
+                                pls[t].pipeline ? ggml_metal_pipeline_max_theads_per_threadgroup(pls[t]) : 0);
+                    failures++;
+                }
+            }
+            if (pls[0].pipeline != pls[1].pipeline || pls[2].pipeline != pls[3].pipeline) {
+                std::printf("  [FAIL] concurrent math_safe: duplicate pipeline pointers for same nh\n");
+                failures++;
+            }
+            ggml_metal_library_free(fresh_lib);
+        }
+
+        ggml_free(ctx);
+    }
+
+    restore_env();
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    std::printf("Lightning indexer w64 cases        : %s\n", failures == 0 ? "OK" : "FAIL");
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -15928,7 +16241,8 @@ int main() {
         run_nemochonk_fusion_cases() +
         run_p1_1_add_rms_mul_cases() +
         run_c7_bk64_w64_cases() +
-        run_fa_prefill_sparse_cases();
+        run_fa_prefill_sparse_cases() +
+        run_lightning_indexer_w64_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

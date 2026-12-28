@@ -3279,6 +3279,60 @@ int ggml_metal_op_diag(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static std::atomic<int64_t> g_li_w64_hits_safe { 0 };
+static std::atomic<int64_t> g_li_w64_hits_fast { 0 };
+
+void ggml_metal_op_lightning_indexer_w64_stats(int64_t * hits_safe, int64_t * hits_fast) {
+    if (hits_safe) {
+        *hits_safe = g_li_w64_hits_safe.load(std::memory_order_relaxed);
+    }
+    if (hits_fast) {
+        *hits_fast = g_li_w64_hits_fast.load(std::memory_order_relaxed);
+    }
+}
+
+static bool ggml_metal_env_bool(const char * name, bool default_val) {
+    const char * s = getenv(name);
+    if (s == nullptr || s[0] == '\0') {
+        return default_val;
+    }
+
+    auto ieq = [](const char * a, const char * b) -> bool {
+        while (*a && *b) {
+            char ca = *a++;
+            char cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') { ca = (char) (ca - 'A' + 'a'); }
+            if (cb >= 'A' && cb <= 'Z') { cb = (char) (cb - 'A' + 'a'); }
+            if (ca != cb) { return false; }
+        }
+        return *a == '\0' && *b == '\0';
+    };
+
+    if (ieq(s, "false") || ieq(s, "off") || ieq(s, "no")) {
+        return false;
+    }
+    if (ieq(s, "true") || ieq(s, "on") || ieq(s, "yes")) {
+        return true;
+    }
+
+    bool all_digits = true;
+    bool all_zero   = true;
+    for (const char * p = s; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            all_digits = false;
+            break;
+        }
+        if (*p != '0') {
+            all_zero = false;
+        }
+    }
+    if (all_digits) {
+        return !all_zero;
+    }
+
+    return true;
+}
+
 int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3324,14 +3378,21 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         /*.nbm3      =*/ m->nb[3],
     };
 
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k),  2);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
+    const ggml_metal_buffer_id bid_q   = ggml_metal_get_buffer_id(q);
+    const ggml_metal_buffer_id bid_k   = ggml_metal_get_buffer_id(k);
+    const ggml_metal_buffer_id bid_w   = ggml_metal_get_buffer_id(w);
+    const ggml_metal_buffer_id bid_m   = ggml_metal_get_buffer_id(m);
+    const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+
+    ggml_metal_encoder_set_buffer(enc, bid_q,   1);
+    ggml_metal_encoder_set_buffer(enc, bid_k,   2);
+    ggml_metal_encoder_set_buffer(enc, bid_w,   3);
+    ggml_metal_encoder_set_buffer(enc, bid_m,   4);
+    ggml_metal_encoder_set_buffer(enc, bid_dst, 5);
 
     // without simdgroup matrices (AMD) use cooperative vec for small batches and 2D register-tiled mm for large batches
-    if (!ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm) {
+    const auto * props = ggml_metal_device_get_props(ctx->dev);
+    if (!props->has_simdgroup_mm) {
         if (q->ne[2] <= 8) {
             const int nk = OP_LIGHTNING_INDEXER_AMD_VEC_NK;
             const int nb = OP_LIGHTNING_INDEXER_AMD_VEC_NB;
@@ -3347,6 +3408,50 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
             const int nk = OP_LIGHTNING_INDEXER_AMD_NK;
             const int64_t ntg_mm64 = ((k->ne[2] + nk - 1)/nk) * ((q->ne[2] + OP_LIGHTNING_INDEXER_AMD_NB64 - 1)/OP_LIGHTNING_INDEXER_AMD_NB64) * q->ne[3];
             const bool use_mm32 = q->ne[2] <= OP_LIGHTNING_INDEXER_AMD_NB32 || ntg_mm64 < 64;
+
+            const bool li_w64_enabled = !ggml_metal_env_bool("TOSH_LI_W64_DISABLE", false);
+            const bool use_w64 = !use_mm32 &&
+                li_w64_enabled &&
+                props->simd_width == 64 &&
+                k->type == GGML_TYPE_F16 &&
+                k->ne[2] > 0 && k->ne[2] <= INT32_MAX - OP_LIGHTNING_INDEXER_AMD_NK &&
+                q->ne[2] > 0 && q->ne[2] <= INT32_MAX - OP_LIGHTNING_INDEXER_AMD_NB64 &&
+                q->ne[3] > 0 && q->ne[3] <= INT32_MAX &&
+                m->ne[3] > 0 && m->ne[3] <= INT32_MAX &&
+                q->ne[1] >= 0 && q->ne[1] <= INT16_MAX &&
+                op->nb[0] == sizeof(float) &&
+                (bid_q.offs   % 16) == 0 && (q->nb[1]  % 16) == 0 && (q->nb[2] % 16) == 0 && (q->nb[3] % 16) == 0 &&
+                (bid_k.offs   % 8)  == 0 && (k->nb[2]  % 8)  == 0 && (k->nb[3] % 8)  == 0 &&
+                (bid_w.offs   % 4)  == 0 && (w->nb[1]  % 4)  == 0 && (w->nb[3] % 4)  == 0 &&
+                (bid_m.offs   % 2)  == 0 && (m->nb[1]  % 2)  == 0 && (m->nb[3] % 2)  == 0 &&
+                (bid_dst.offs % 4)  == 0 && (op->nb[1] % 4)  == 0 && (op->nb[3] % 4) == 0;
+
+            if (use_w64) {
+                const bool math_safe = ggml_metal_env_bool("TOSH_LI_W64_MATH_SAFE", true);
+                bool used_safe = false;
+
+                auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_amd_w64(ctx->lib, op, math_safe, &used_safe);
+                if (pipeline.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256) {
+                    const int64_t hit = used_safe
+                        ? g_li_w64_hits_safe.fetch_add(1, std::memory_order_relaxed) + 1
+                        : g_li_w64_hits_fast.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (ggml_metal_env_bool("TOSH_LI_W64_DEBUG", false)) {
+                        fprintf(stderr, "LI_W64 hit=%lld math=%s nh=%d n_kv=%d n_batch=%d n_stream=%d th_max=%d\n",
+                                (long long) hit, used_safe ? "safe" : "fast",
+                                (int) q->ne[1], (int) k->ne[2], (int) q->ne[2], (int) q->ne[3],
+                                ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+                    }
+
+                    ggml_metal_encoder_set_pipeline(enc, pipeline);
+                    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+                    ggml_metal_encoder_dispatch_threadgroups(enc,
+                            (k->ne[2] + nk - 1)/nk,
+                            (q->ne[2] + OP_LIGHTNING_INDEXER_AMD_NB64 - 1)/OP_LIGHTNING_INDEXER_AMD_NB64,
+                            q->ne[3], (nk/4)*(OP_LIGHTNING_INDEXER_AMD_NB64/4), 1, 1);
+                    return 1;
+                }
+            }
+
             const int nb = use_mm32 ? OP_LIGHTNING_INDEXER_AMD_NB32 : OP_LIGHTNING_INDEXER_AMD_NB64;
 
             auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_amd(ctx->lib, op, use_mm32 ? 1 : 2);

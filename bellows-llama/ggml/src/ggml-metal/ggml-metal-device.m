@@ -176,6 +176,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_W64,          fa_w64)         \
     X(FA_DEC_W64,      fa_dec_w64)     \
     X(FA_PREFILL_SPARSE_W64, fa_prefill_sparse_w64) \
+    X(LIGHTNING_INDEXER_W64, lightning_indexer_w64) \
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MV_W64,      mul_mv_w64)     \
@@ -233,6 +234,11 @@ struct ggml_metal_library {
 
     // kernels from a second metallib, resolved ahead of the combined library
     NSSet<NSString *> * override_fns;
+
+    // lazily compiled MTLMathModeSafe library for lightning_indexer_w64
+    id<MTLLibrary> obj_li_w64_safe;
+    NSString * path_li_w64_source;
+    bool li_w64_safe_failed;
 
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
@@ -736,6 +742,16 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
             return ggml_metal_library_flatten_source(path_per_kind[kind], err);
         }, "source");
 
+    if (ok) {
+        NSString * li_path = path_per_kind[GGML_METAL_LIB_LIGHTNING_INDEXER_W64];
+        if (li_path) {
+            if (![li_path isAbsolutePath]) {
+                li_path = [[[NSFileManager defaultManager] currentDirectoryPath] stringByAppendingPathComponent:li_path];
+            }
+            res->path_li_w64_source = [[li_path stringByStandardizingPath] retain];
+        }
+    }
+
     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
         [path_per_kind[kind] release];
     }
@@ -836,6 +852,14 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
 
     if (lib->override_fns) {
         [lib->override_fns release];
+    }
+
+    if (lib->obj_li_w64_safe) {
+        [lib->obj_li_w64_safe release];
+    }
+
+    if (lib->path_li_w64_source) {
+        [lib->path_li_w64_source release];
     }
 
     ggml_metal_pipelines_free(lib->pipelines);
@@ -976,6 +1000,188 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
             GGML_LOG_ERROR("%s: incompatible pipeline %s\n", __func__, name);
 
+            return res;
+        }
+
+        res.pipeline = ggml_metal_pipeline_init();
+        res.pipeline->obj = obj;
+
+        ggml_metal_pipelines_add(lib->pipelines, name, res.pipeline);
+    }
+
+    [lib->lock unlock];
+
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline_li_w64_math_safe(ggml_metal_library_t lib, const char * base, const char * name, ggml_metal_cv_t cv) {
+    struct ggml_metal_pipeline_with_params res = {
+        /*.pipeline =*/ nil,
+        /*.nsg      =*/ 0,
+        /*.nr0      =*/ 0,
+        /*.nr1      =*/ 0,
+        /*.smem     =*/ 0,
+        /*.c4       =*/ false,
+        /*.cnt      =*/ false,
+        /*.sgw      =*/ 0,
+        /*.ntg      =*/ 0,
+    };
+
+    [lib->lock lock];
+
+    res.pipeline = ggml_metal_pipelines_get(lib->pipelines, name);
+    if (res.pipeline) {
+        [lib->lock unlock];
+
+        return res;
+    }
+
+    if (lib->li_w64_safe_failed) {
+        [lib->lock unlock];
+
+        return res;
+    }
+
+    @autoreleasepool {
+        NSError * error = nil;
+        id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
+
+        if (!lib->obj_li_w64_safe) {
+            NSString * src = nil;
+#if GGML_METAL_EMBED_LIBRARY
+            extern const char ggml_metallib_lightning_indexer_w64_start[];
+            extern const char ggml_metallib_lightning_indexer_w64_end[];
+            src = [[NSString alloc] initWithBytes:ggml_metallib_lightning_indexer_w64_start
+                                           length:(ggml_metallib_lightning_indexer_w64_end - ggml_metallib_lightning_indexer_w64_start)
+                                         encoding:NSUTF8StringEncoding];
+#else
+            NSString * src_path = lib->path_li_w64_source;
+            if (!src_path) {
+                NSFileManager * fm = [NSFileManager defaultManager];
+                NSString * rel = @"kernels/lightning_indexer_w64.metal";
+                NSString * env_res = [[NSProcessInfo processInfo].environment objectForKey:@"GGML_METAL_PATH_RESOURCES"];
+                if (env_res) {
+                    NSString * cand = [env_res stringByAppendingPathComponent:rel];
+                    if ([fm isReadableFileAtPath:cand]) {
+                        src_path = cand;
+                    }
+                }
+                if (!src_path) {
+#ifdef SWIFT_PACKAGE
+                    NSBundle * bundle = SWIFTPM_MODULE_BUNDLE;
+#else
+                    NSBundle * bundle = [NSBundle bundleForClass:[GGMLMetalClass class]];
+#endif
+                    NSString * cand = [bundle pathForResource:@"kernels/lightning_indexer_w64" ofType:@"metal"];
+                    if (cand && [fm isReadableFileAtPath:cand]) {
+                        src_path = cand;
+                    }
+                }
+                if (!src_path) {
+                    NSString * bin_cur = [[NSProcessInfo processInfo] arguments][0];
+                    NSString * cand = [[bin_cur stringByDeletingLastPathComponent] stringByAppendingPathComponent:rel];
+                    if ([fm isReadableFileAtPath:cand]) {
+                        src_path = cand;
+                    }
+                }
+            }
+            if (src_path) {
+                src = ggml_metal_library_flatten_source(src_path, &error);
+            }
+#endif
+            if (!src) {
+                lib->li_w64_safe_failed = true;
+                [lib->lock unlock];
+                GGML_LOG_WARN("%s: safe-math source unavailable for '%s'%s%s, falling back to fast-math\n",
+                              __func__, name,
+                              error ? ": " : "",
+                              error ? [[error description] UTF8String] : "");
+                return res;
+            }
+
+            NSMutableDictionary * prep = [NSMutableDictionary dictionary];
+            if (ggml_metal_device_get_props(lib->dev)->has_bfloat) {
+                [prep setObject:@"1" forKey:@"GGML_METAL_HAS_BF16"];
+            }
+            if (ggml_metal_device_get_props(lib->dev)->has_tensor) {
+                [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
+            }
+#if GGML_METAL_EMBED_LIBRARY
+            [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
+#endif
+
+            MTLCompileOptions * options = [MTLCompileOptions new];
+            options.preprocessorMacros = prep;
+            ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(lib->dev)->has_tensor);
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+            if (@available(macOS 15.0, *)) {
+                options.mathMode = MTLMathModeSafe;
+            } else
+#endif
+            {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+            }
+
+            const int64_t t0 = ggml_time_us();
+            id<MTLLibrary> safe_lib = [device newLibraryWithSource:src options:options error:&error];
+            [options release];
+            [src release];
+
+            if (!safe_lib) {
+                lib->li_w64_safe_failed = true;
+                [lib->lock unlock];
+                GGML_LOG_ERROR("%s: failed to compile math-safe library for '%s': %s\n", __func__, name,
+                               error ? [[error description] UTF8String] : "unknown error");
+                return res;
+            }
+
+            GGML_LOG_DEBUG("%s: compiled 'lightning_indexer_w64' (MTLMathModeSafe) in %.3f sec\n",
+                           __func__, (ggml_time_us() - t0) / 1e6);
+            lib->obj_li_w64_safe = safe_lib;
+        }
+
+        NSString * base_func = [NSString stringWithUTF8String:base];
+        GGML_LOG_DEBUG("%s: compiling math-safe pipeline: base = '%s', name = '%s'\n", __func__, base, name);
+
+        id<MTLFunction> mtl_function;
+        if (!cv) {
+            mtl_function = [lib->obj_li_w64_safe newFunctionWithName:base_func];
+        } else {
+            mtl_function = [lib->obj_li_w64_safe newFunctionWithName:base_func constantValues:cv->obj error:&error];
+        }
+        if (!mtl_function) {
+            [lib->lock unlock];
+            GGML_LOG_ERROR("%s: failed to compile math-safe pipeline: base = '%s', name = '%s'\n", __func__, base, name);
+            if (error) {
+                GGML_LOG_ERROR("%s: %s\n", __func__, [[error description] UTF8String]);
+            }
+            return res;
+        }
+
+        id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        [mtl_function release];
+
+        if (!obj) {
+            [lib->lock unlock];
+            GGML_LOG_ERROR("%s: failed to create math-safe pipeline state: base = '%s', name = '%s'\n", __func__, base, name);
+            if (error) {
+                GGML_LOG_ERROR("%s: %s\n", __func__, [[error description] UTF8String]);
+            }
+            return res;
+        }
+
+        GGML_LOG_DEBUG("%s: loaded %-40s %16p | th_max = %4d | th_width = %4d\n", __func__, name,
+                (void *) obj,
+                (int)    obj.maxTotalThreadsPerThreadgroup,
+                (int)    obj.threadExecutionWidth);
+
+        if (obj.maxTotalThreadsPerThreadgroup == 0 || obj.threadExecutionWidth == 0) {
+            [obj release];
+            [lib->lock unlock];
+            GGML_LOG_ERROR("%s: incompatible math-safe pipeline %s\n", __func__, name);
             return res;
         }
 
