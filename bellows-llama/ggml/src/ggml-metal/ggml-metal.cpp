@@ -675,6 +675,16 @@ static bool ggml_backend_metal_exchange_reduce(ggml_backend_t backend_self, ggml
     return ggml_metal_exchange_reduce(ctx_self, ctx_peer, t_self, tmp_self, seq, allow_fb_res, prefer_events);
 }
 
+static bool ggml_backend_metal_exchange_reduce_pair_split(ggml_backend_t backend_0, ggml_backend_t backend_1,
+                                                          ggml_tensor * t_0, ggml_tensor * tmp_0,
+                                                          ggml_tensor * t_1, ggml_tensor * tmp_1,
+                                                          uint64_t seq, bool allow_fb_res, bool prefer_events) {
+    ggml_metal_t ctx_0 = (ggml_metal_t) backend_0->context;
+    ggml_metal_t ctx_1 = (ggml_metal_t) backend_1->context;
+
+    return ggml_metal_exchange_reduce_pair_split(ctx_0, ctx_1, t_0, tmp_0, t_1, tmp_1, seq, allow_fb_res, prefer_events);
+}
+
 static bool ggml_backend_metal_cpy_xdev_async(ggml_backend_t backend_src, ggml_backend_t backend_dst,
                                               const ggml_tensor * src, ggml_tensor * dst) {
     if (!ggml_backend_is_metal(backend_src) || !ggml_backend_is_metal(backend_dst)) {
@@ -1564,9 +1574,16 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     // buffer stays open between the two calls
     static int fuse = -1;
     if (fuse < 0) {
-        fuse = getenv("TOSH_MGPU_FUSE_ADD_DISABLE") == NULL ? 1 : 0;
+        const char * s = getenv("TOSH_MGPU_FUSE_ADD_DISABLE");
+        fuse = (s != NULL && s[0] != '\0' && strcmp(s, "0") != 0) ? 0 : 1;
     }
     const bool hold_dst = fuse == 1;
+
+    static int fused_exchange = -1;
+    if (fused_exchange < 0) {
+        const char * s = getenv("TOSH_MGPU_FUSED_EXCHANGE_DISABLE");
+        fused_exchange = (s != NULL && s[0] != '\0' && strcmp(s, "0") != 0) ? 0 : 1;
+    }
 
     // Decode batches reduce in one round: every card pushes its partial into every partner's
     // inbox and sums from local VRAM, instead of the butterfly's log2(n) host-staged rounds.
@@ -1686,14 +1703,26 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                     view_tmp(comm_ctx->leaders[j], 1);
                 }
             }
-            for (size_t j = 0; j < 2; ++j) {
-                const size_t self = comm_ctx->leaders[j];
-                const size_t peer = comm_ctx->leaders[j ^ 1];
-                ggml_tensor * tmp_ex = stage_f16 ? &tmp_f16[self] : &tmp[self];
-                if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[self], comm_ctx->backends[peer],
-                                                        tensors[self], tmp_ex, seq_round, false,
-                                                        false)) {
-                    GGML_ABORT("%s: hierarchical leader exchange failed after local reduction\n", __func__);
+            if (fused_exchange) {
+                for (size_t j = 0; j < 2; ++j) {
+                    const size_t self = comm_ctx->leaders[j];
+                    const size_t peer = comm_ctx->leaders[j ^ 1];
+                    ggml_tensor * tmp_ex = stage_f16 ? &tmp_f16[self] : &tmp[self];
+                    if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[self], comm_ctx->backends[peer],
+                                                            tensors[self], tmp_ex, seq_round, false,
+                                                            false)) {
+                        GGML_ABORT("%s: hierarchical leader exchange failed after local reduction\n", __func__);
+                    }
+                }
+            } else {
+                const size_t l0 = comm_ctx->leaders[0];
+                const size_t l1 = comm_ctx->leaders[1];
+                ggml_tensor * tmp0 = stage_f16 ? &tmp_f16[l0] : &tmp[l0];
+                ggml_tensor * tmp1 = stage_f16 ? &tmp_f16[l1] : &tmp[l1];
+                if (!ggml_backend_metal_exchange_reduce_pair_split(comm_ctx->backends[l0], comm_ctx->backends[l1],
+                                                                   tensors[l0], tmp0, tensors[l1], tmp1,
+                                                                   seq_round, false, false)) {
+                    GGML_ABORT("%s: hierarchical leader split exchange failed after local reduction\n", __func__);
                 }
             }
         } else {
@@ -1751,13 +1780,8 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
 
     // Every exchange of a step must read the partner's tensor before its own add rewrites it,
     // so the copies all go out before any of the adds.
-    static int fused = -1;
-    if (fused < 0) {
-        fused = getenv("TOSH_MGPU_FUSED_EXCHANGE_DISABLE") == NULL ? 1 : 0;
-    }
-
     for (size_t offset = offset_max; offset >= 1; offset /= 2) {
-        if (fused && prefer_events) {
+        if (fused_exchange && prefer_events) {
             comm_ctx->seq_round++;
             const uint64_t seq_round = comm_ctx->seq_round;
             bool ok = true;

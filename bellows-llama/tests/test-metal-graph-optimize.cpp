@@ -11,6 +11,7 @@
 #include "ggml-metal-fusion.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15266,6 +15267,238 @@ static int run_fa_prefill_sparse_cases() {
     return failures;
 }
 
+static bool mgpu_test_dummy_abort(void *) {
+    return false;
+}
+
+static int run_mgpu_error_and_guard_cases() {
+    std::vector<ggml_backend_dev_t> gpus;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpus.push_back(d);
+        }
+    }
+    if (gpus.empty()) {
+        return 0;
+    }
+
+    int failures = 0;
+    int passed   = 0;
+
+    // 1. pair_split on shared device with allow_fb_res=true, prefer_events=true (must not assert on shared g_fb_res)
+    {
+        ggml_backend_t b0 = ggml_backend_dev_init(gpus[0], nullptr);
+        ggml_backend_t b1 = ggml_backend_dev_init(gpus[0], "prefetch");
+        ggml_metal_t c0 = (ggml_metal_t) b0->context;
+        ggml_metal_t c1 = (ggml_metal_t) b1->context;
+
+        ggml_context * g0 = graph_ctx(8);
+        ggml_context * g1 = graph_ctx(8);
+        ggml_tensor * t0 = ggml_new_tensor_1d(g0, GGML_TYPE_F32, 256);
+        ggml_tensor * tmp0 = ggml_new_tensor_1d(g0, GGML_TYPE_F32, 256);
+        ggml_tensor * t1 = ggml_new_tensor_1d(g1, GGML_TYPE_F32, 256);
+        ggml_tensor * tmp1 = ggml_new_tensor_1d(g1, GGML_TYPE_F32, 256);
+        ggml_backend_buffer_t buf0 = ggml_backend_alloc_ctx_tensors(g0, b0);
+        ggml_backend_buffer_t buf1 = ggml_backend_alloc_ctx_tensors(g1, b1);
+
+        std::vector<float> v0(256, 1.0f), v1(256, 2.0f);
+        ggml_backend_tensor_set(t0, v0.data(), 0, v0.size() * sizeof(float));
+        ggml_backend_tensor_set(t1, v1.data(), 0, v1.size() * sizeof(float));
+
+        bool ok = true;
+        for (uint64_t s = 1; s <= 4 && ok; ++s) {
+            ok = ggml_metal_exchange_reduce_pair_split(c0, c1, t0, tmp0, t1, tmp1, s, true, true);
+        }
+        ggml_metal_synchronize(c0);
+        ggml_metal_synchronize(c1);
+
+        std::vector<float> got0(256), got1(256);
+        ggml_backend_tensor_get(t0, got0.data(), 0, got0.size() * sizeof(float));
+        ggml_backend_tensor_get(t1, got1.data(), 0, got1.size() * sizeof(float));
+        for (int i = 0; i < 256 && ok; ++i) {
+            if (std::fabs(got0[i] - 24.0f) > 1e-4f || std::fabs(got1[i] - 24.0f) > 1e-4f) {
+                ok = false;
+            }
+        }
+        ggml_backend_buffer_free(buf0);
+        ggml_backend_buffer_free(buf1);
+        ggml_free(g0);
+        ggml_free(g1);
+        ggml_backend_free(b0);
+        ggml_backend_free(b1);
+        if (ok) { passed++; } else { failures++; std::printf("  [FAIL] pair_split shared-dev fb_res\n"); }
+    }
+
+    if (gpus.size() >= 2) {
+        // Find a bridged peer pair if available; otherwise use gpus[0], gpus[1].
+        size_t i0 = 0, i1 = 1;
+        bool has_peer_pair = false;
+        for (size_t a = 0; a < gpus.size() && !has_peer_pair; ++a) {
+            ggml_backend_t ba = ggml_backend_dev_init(gpus[a], nullptr);
+            const uint64_t pga = ggml_metal_peer_group_id((ggml_metal_t) ba->context);
+            ggml_backend_free(ba);
+            if (pga == 0) {
+                continue;
+            }
+            for (size_t b = a + 1; b < gpus.size(); ++b) {
+                ggml_backend_t bb = ggml_backend_dev_init(gpus[b], nullptr);
+                const uint64_t pgb = ggml_metal_peer_group_id((ggml_metal_t) bb->context);
+                ggml_backend_free(bb);
+                if (pgb == pga) {
+                    i0 = a;
+                    i1 = b;
+                    has_peer_pair = true;
+                    break;
+                }
+            }
+        }
+
+        // 2. set_tensor_async wait-bypass race + size==0 guard under active peer_waits
+        if (has_peer_pair) {
+            ggml_backend_t b0 = ggml_backend_dev_init(gpus[i0], nullptr);
+            ggml_backend_t b1 = ggml_backend_dev_init(gpus[i1], nullptr);
+            ggml_metal_t c0 = (ggml_metal_t) b0->context;
+            ggml_metal_t c1 = (ggml_metal_t) b1->context;
+
+            ggml_context * g0 = graph_ctx(8);
+            ggml_context * g1 = ggml_init({ ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(64, false), nullptr, true });
+            ggml_tensor * a0 = ggml_new_tensor_1d(g0, GGML_TYPE_F32, 1024);
+            ggml_tensor * b_dst = ggml_new_tensor_1d(g1, GGML_TYPE_F32, 1024);
+            ggml_tensor * m0 = ggml_new_tensor_2d(g1, GGML_TYPE_F32, 1024, 1024);
+            ggml_tensor * m1 = ggml_new_tensor_2d(g1, GGML_TYPE_F32, 1024, 1024);
+            ggml_tensor * cur = ggml_mul_mat(g1, m0, m1);
+            for (int k = 0; k < 6; ++k) {
+                cur = ggml_mul_mat(g1, m0, cur);
+            }
+            ggml_cgraph * slow_gf = ggml_new_graph_custom(g1, 64, false);
+            ggml_build_forward_expand(slow_gf, cur);
+
+            ggml_backend_buffer_t buf0 = ggml_backend_alloc_ctx_tensors(g0, b0);
+            ggml_backend_buffer_t buf1 = ggml_backend_alloc_ctx_tensors(g1, b1);
+
+            std::vector<float> mat(1024 * 1024, 0.001f);
+            ggml_backend_tensor_set(m0, mat.data(), 0, mat.size() * sizeof(float));
+            ggml_backend_tensor_set(m1, mat.data(), 0, mat.size() * sizeof(float));
+
+            bool ok = true;
+            for (int iter = 0; iter < 4 && ok; ++iter) {
+                std::vector<float> orig(1024, 3.25f + (float) iter);
+                std::vector<float> poison(1024, -999.0f);
+                ggml_backend_tensor_set(a0, orig.data(), 0, orig.size() * sizeof(float));
+                ggml_metal_synchronize(c0);
+                ggml_metal_synchronize(c1);
+
+                ggml_metal_graph_compute(c1, slow_gf);
+                ok = ggml_metal_cpy_tensor_async(c0, c1, a0, b_dst);
+                // size==0 with active peer_waits must not abort on zero-length buffer allocation
+                float dummy = 0.0f;
+                ggml_metal_set_tensor_async(c0, a0, &dummy, 0, 0);
+                // immediate overwrite must wait on peer_waits instead of taking stage_set
+                ggml_metal_set_tensor_async(c0, a0, poison.data(), 0, poison.size() * sizeof(float));
+                ggml_metal_synchronize(c0);
+                ggml_metal_synchronize(c1);
+
+                std::vector<float> got_b(1024), got_a(1024);
+                ggml_backend_tensor_get(b_dst, got_b.data(), 0, got_b.size() * sizeof(float));
+                ggml_backend_tensor_get(a0, got_a.data(), 0, got_a.size() * sizeof(float));
+                for (size_t k = 0; k < 1024 && ok; ++k) {
+                    if (std::fabs(got_b[k] - orig[k]) > 1e-5f || std::fabs(got_a[k] - poison[k]) > 1e-5f) {
+                        ok = false;
+                    }
+                }
+            }
+            ggml_backend_buffer_free(buf0);
+            ggml_backend_buffer_free(buf1);
+            ggml_free(g0);
+            ggml_free(g1);
+            ggml_backend_free(b0);
+            ggml_backend_free(b1);
+            if (ok) { passed++; } else { failures++; std::printf("  [FAIL] set_tensor_async peer_wait race / size=0\n"); }
+        }
+
+        // 3. Non-faulting CB error diagnostic dump, peer error propagation, and fast teardown
+        {
+            ggml_backend_t b0 = ggml_backend_dev_init(gpus[i0], nullptr);
+            ggml_backend_t b1 = ggml_backend_dev_init(gpus[i1], nullptr);
+            ggml_metal_t c0 = (ggml_metal_t) b0->context;
+            ggml_metal_t c1 = (ggml_metal_t) b1->context;
+
+            struct ggml_metal_os_ring * ring = nullptr;
+            ggml_context * g0 = ggml_init({ ggml_tensor_overhead() * 192 + ggml_graph_overhead_custom(256, false), nullptr, true });
+            ggml_context * g1 = ggml_init({ ggml_tensor_overhead() * 32  + ggml_graph_overhead_custom(64, false),  nullptr, true });
+            ggml_tensor * t0 = ggml_new_tensor_1d(g0, GGML_TYPE_F32, 256);
+            ggml_tensor * tmp0 = ggml_new_tensor_1d(g0, GGML_TYPE_F32, 256);
+            ggml_tensor * t1 = ggml_new_tensor_1d(g1, GGML_TYPE_F32, 256);
+            ggml_tensor * tmp1 = ggml_new_tensor_1d(g1, GGML_TYPE_F32, 256);
+
+            // >120 nodes guarantees n_nodes_1 > 0 even when n_main == 64, leaving cmd_bufs[2] NotEnqueued (status=0)
+            ggml_tensor * x0 = ggml_new_tensor_1d(g0, GGML_TYPE_F32, 64);
+            ggml_tensor * y0 = ggml_new_tensor_1d(g0, GGML_TYPE_F32, 64);
+            ggml_tensor * z0 = ggml_add(g0, x0, y0);
+            for (int k = 0; k < 140; ++k) {
+                z0 = ggml_add(g0, z0, y0);
+            }
+            ggml_cgraph * gf0 = ggml_new_graph_custom(g0, 256, false);
+            ggml_build_forward_expand(gf0, z0);
+
+            ggml_tensor * x1 = ggml_new_tensor_1d(g1, GGML_TYPE_F32, 64);
+            ggml_tensor * y1 = ggml_new_tensor_1d(g1, GGML_TYPE_F32, 64);
+            ggml_tensor * z1 = ggml_add(g1, x1, y1);
+            ggml_cgraph * gf1 = ggml_new_graph_custom(g1, 64, false);
+            ggml_build_forward_expand(gf1, z1);
+
+            ggml_backend_buffer_t buf0 = ggml_backend_alloc_ctx_tensors(g0, b0);
+            ggml_backend_buffer_t buf1 = ggml_backend_alloc_ctx_tensors(g1, b1);
+
+            std::vector<float> ones(256, 1.0f);
+            ggml_backend_tensor_set(t0, ones.data(), 0, ones.size() * sizeof(float));
+            ggml_backend_tensor_set(t1, ones.data(), 0, ones.size() * sizeof(float));
+            ggml_backend_tensor_set(x0, ones.data(), 0, 64 * sizeof(float));
+            ggml_backend_tensor_set(y0, ones.data(), 0, 64 * sizeof(float));
+            ggml_backend_tensor_set(x1, ones.data(), 0, 64 * sizeof(float));
+            ggml_backend_tensor_set(y1, ones.data(), 0, 64 * sizeof(float));
+
+            ggml_metal_t ctxs[2] = { c0, c1 };
+            ggml_tensor * ts[2] = { t0, t1 };
+            ggml_metal_allreduce_oneshot(&ring, ctxs, ts, 2, 1, 0);
+            ggml_metal_exchange_reduce_pair_split(c0, c1, t0, tmp0, t1, tmp1, 2, false, false);
+            ggml_metal_synchronize(c0);
+            ggml_metal_synchronize(c1);
+
+            ggml_metal_cpy_tensor_async(c1, c0, t1, tmp0);
+            ggml_metal_set_n_cb(c0, 3);
+            ggml_metal_set_abort_callback(c0, mgpu_test_dummy_abort, nullptr);
+            ggml_metal_graph_compute(c0, gf0);
+            ggml_metal_synchronize(c0);
+            ggml_metal_synchronize(c0); // second sync after error must be clean
+
+            const enum ggml_status st0 = ggml_metal_graph_compute(c0, gf0);
+            const enum ggml_status st1 = ggml_metal_graph_compute(c1, gf1);
+
+            auto t_start = std::chrono::steady_clock::now();
+            ggml_metal_synchronize(c1);
+            ggml_metal_os_ring_free(ring);
+            ggml_backend_buffer_free(buf0);
+            ggml_backend_buffer_free(buf1);
+            ggml_free(g0);
+            ggml_free(g1);
+            ggml_backend_free(b0);
+            ggml_backend_free(b1);
+            const double teardown_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+
+            const bool ok = st0 == GGML_STATUS_FAILED && st1 == GGML_STATUS_FAILED && teardown_ms < 1000.0;
+            if (ok) { passed++; } else {
+                failures++;
+                std::printf("  [FAIL] error_diag_and_teardown: st0=%d st1=%d teardown=%.1f ms\n", (int) st0, (int) st1, teardown_ms);
+            }
+        }
+    }
+
+    std::printf("MGPU error/guard regression cases  : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -15291,6 +15524,7 @@ int main() {
         run_tier2a_numerical_cases() +
         run_tier2b_numerical_cases() +
         run_tier2b_tp2_cases() +
+        run_mgpu_error_and_guard_cases() +
         run_pre4c_bugfix_cases() +
         run_pack4c1_moe_cases() +
         run_gdn_conv_replay_cases() +

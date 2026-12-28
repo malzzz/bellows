@@ -56,6 +56,13 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
                                 struct ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res,
                                 bool prefer_events);
 
+// Two-pass split-CB exchange for a pair of cards: both publish + signal in CB1 before
+// either waits + reduces in CB2, eliminating cyclic mid-CB SIGNAL -> WAIT.
+bool ggml_metal_exchange_reduce_pair_split(ggml_metal_t ctx_0, ggml_metal_t ctx_1,
+                                           struct ggml_tensor * t_0, struct ggml_tensor * tmp_0,
+                                           struct ggml_tensor * t_1, struct ggml_tensor * tmp_1,
+                                           uint64_t seq, bool allow_fb_res, bool prefer_events);
+
 // Async one-way cross-device copy through shared host staging + MTLSharedEvents (no CPU sync).
 bool ggml_metal_cpy_xdev_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
                                const struct ggml_tensor * src, struct ggml_tensor * dst);

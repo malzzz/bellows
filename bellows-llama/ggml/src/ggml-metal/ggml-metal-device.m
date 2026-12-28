@@ -1878,6 +1878,7 @@ struct ggml_metal_device {
     // technically not needed for devices with unified memory, but enables discrete GPUs support
     // ref: https://github.com/ggml-org/llama.cpp/pull/15906
     id<MTLCommandQueue> mtl_queue;
+    int                 default_queue_depth;
 
     ggml_metal_rsets_t rsets;
 
@@ -2368,12 +2369,15 @@ static id<MTLDevice> ggml_metal_device_default_discrete(void) {
 }
 
 
-static id<MTLCommandQueue> ggml_metal_new_queue(id<MTLDevice> device) {
+static id<MTLCommandQueue> ggml_metal_new_queue(id<MTLDevice> device, int default_depth) {
     const char * s = TOSH_ENV("TOSH_MTL_QUEUE_DEPTH");
-    const int depth = s ? atoi(s) : 0;
+    const int depth = (s != NULL && s[0] != '\0') ? atoi(s) : default_depth;
 
     if (depth > 0) {
-        return [device newCommandQueueWithMaxCommandBufferCount:depth];
+        id<MTLCommandQueue> queue = [device newCommandQueueWithMaxCommandBufferCount:(NSUInteger) depth];
+        if (queue != nil) {
+            return queue;
+        }
     }
 
     return [device newCommandQueue];
@@ -2492,7 +2496,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
             }
 
             if (dev->mtl_device) {
-                dev->mtl_queue = ggml_metal_new_queue(dev->mtl_device);
+                dev->default_queue_depth = n_devices > 1 ? 256 : 0;
+                dev->mtl_queue = ggml_metal_new_queue(dev->mtl_device, dev->default_queue_depth);
                 if (dev->mtl_queue == nil) {
                     GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
                 }
@@ -2989,7 +2994,7 @@ void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
 void * ggml_metal_device_acquire_queue(ggml_metal_device_t dev, bool * owned) {
     *owned = false;
 
-    id<MTLCommandQueue> queue = ggml_metal_new_queue(dev->mtl_device);
+    id<MTLCommandQueue> queue = ggml_metal_new_queue(dev->mtl_device, dev->default_queue_depth);
     if (queue == nil) {
         return dev->mtl_queue;
     }
