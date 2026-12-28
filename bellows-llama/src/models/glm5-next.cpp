@@ -256,6 +256,10 @@ static bool glm5_next_c3_stats() {
     return glm5_next_env_bool("TOSH_C3_STATS", false);
 }
 
+static bool bailingmoe3_c3_disable() {
+    return glm5_next_env_bool("TOSH_BAILINGMOE3_C3_DISABLE", false);
+}
+
 static bool glm5_next_dsa_below_bound(
         const llama_hparams & hparams,
         const llama_cparams & cparams,
@@ -273,6 +277,10 @@ static bool glm5_next_dsa_below_bound(
         set_reason("forced_eager");
         return false;
     }
+    if (hparams.indexer_kpool_by_order && bailingmoe3_c3_disable()) {
+        set_reason("bailingmoe3_c3_disabled");
+        return false;
+    }
     if (is_mtp ? !glm5_next_dsa_skip_mtp() : !glm5_next_dsa_skip_trunk()) {
         set_reason(is_mtp ? "mtp_disabled" : "trunk_disabled");
         return false;
@@ -285,8 +293,8 @@ static bool glm5_next_dsa_below_bound(
         set_reason("no_select_tail");
         return false;
     }
-    if (hparams.indexer_kpool_by_order || hparams.swa_type != LLAMA_SWA_TYPE_NONE ||
-            hparams.use_alibi || ubatch.is_pos_2d()) {
+    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE ||
+            hparams.use_alibi || (!hparams.indexer_kpool_by_order && ubatch.is_pos_2d())) {
         set_reason("unsupported_layout");
         return false;
     }
@@ -381,7 +389,8 @@ public:
         }
 
         if (res && glm5_next_c3_stats()) {
-            LLAMA_LOG_INFO("c3_stats: model=glm5-next event=reuse mode=%s path=%s dense_fa=%d seq_pools=%u top_pools=%u n_kv=%u n_tokens=%u reason=%s\n",
+            LLAMA_LOG_INFO("c3_stats: model=%s event=reuse mode=%s path=%s dense_fa=%d seq_pools=%u top_pools=%u n_kv=%u n_tokens=%u reason=%s\n",
+                    params.model->hparams.indexer_kpool_by_order ? "bailingmoe3" : "glm5-next",
                     is_mtp ? "mtp" : "trunk", below_bound ? "skip_below" : "sparse_ref", (int) dense_fa,
                     mctx->get_n_kpool_seq_max(), top_pools, n_kv, params.ubatch.n_tokens, reason);
         }
@@ -430,7 +439,8 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     const bool dense_fa    = glm5_next_dsa_use_dense_fa(hparams, below_bound, n_kv);
 
     if (glm5_next_c3_stats()) {
-        LLAMA_LOG_INFO("c3_stats: model=glm5-next event=build mode=%s path=%s dense_fa=%d seq_pools=%u top_pools=%u n_kv=%u n_tokens=%lld reason=%s\n",
+        LLAMA_LOG_INFO("c3_stats: model=%s event=build mode=%s path=%s dense_fa=%d seq_pools=%u top_pools=%u n_kv=%u n_tokens=%lld reason=%s\n",
+                hparams.indexer_kpool_by_order ? "bailingmoe3" : "glm5-next",
                 is_mtp ? "mtp" : "trunk", below_bound ? "skip_below" : "sparse_ref", (int) dense_fa,
                 mctx_hyb->get_n_kpool_seq_max(), top_pools, n_kv, (long long) n_tokens, c3_reason);
     }
@@ -1061,7 +1071,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
         const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il,
-        ggml_tensor * inp_pos, const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *)> & rope) {
+        ggml_tensor * inp_pos, const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *)> & rope,
+        bool return_indices) {
 
     const auto * mctx_lid = mctx_hyb->get_idx();
 
@@ -1187,6 +1198,32 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
         ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
 
+        if (return_indices) {
+            // Direct sparse-index-list output [n_sel, n_tokens] I32 for FA src[8].
+            // Mask dead pools (score <= -1e30, e.g. -inf) to n_kv sentinel so sparse FA never
+            // reads unmasked future/other-sequence/padded cells or duplicates tail cells.
+            ggml_tensor * sel_score = ggml_get_rows(ctx0,
+                    ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+            ggml_tensor * live_pool = ggml_step(ctx0, ggml_scale_bias(ctx0, sel_score, 1.0f, 1e30f));
+
+            ggml_tensor * pool_cells_sel = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+                    ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens));
+            pool_cells_sel = ggml_reshape_3d(ctx0, pool_cells_sel, kpool, n_top_pool, n_tokens);
+
+            ggml_tensor * idx_f = ggml_cast(ctx0, pool_cells_sel, GGML_TYPE_F32);
+            idx_f = ggml_scale_bias(ctx0, idx_f, 1.0f, -(float) n_kv);
+            idx_f = ggml_mul(ctx0, idx_f, live_pool);
+            idx_f = ggml_scale_bias(ctx0, idx_f, 1.0f, (float) n_kv);
+            sel_idx = ggml_cast(ctx0, ggml_reshape_2d(ctx0, idx_f, kpool*n_top_pool, n_tokens), GGML_TYPE_I32);
+
+            if (hparams.indexer_kpool_select_tail) {
+                sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
+            }
+            GGML_ASSERT(sel_idx->ne[0] == (int64_t) inp_kpool->n_sel);
+            cb(sel_idx, "indexer_sel_idx", il);
+            return sel_idx;
+        }
+
         // keep the cells of the live picked pools and the tail, -inf elsewhere
         // all retained cells are in the token's sequence, so the kq_mask is not needed
         if (cparams.fused_top_k_mask) {
@@ -1255,6 +1292,14 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
 int64_t llama_model_glm5_next::graph::kpool_n_sel(const llm_graph_input_kpool * inp_kpool) {
     return inp_kpool->n_sel;
+}
+
+bool llama_model_glm5_next::graph::kpool_below_bound(const llm_graph_input_kpool * inp_kpool) {
+    return inp_kpool->below_bound;
+}
+
+int64_t llama_model_glm5_next::graph::kpool_n_kv_max(const llm_graph_input_kpool * inp_kpool) {
+    return inp_kpool->n_kv_max;
 }
 
 // Nope MLA layer with sparse attention over the indexer selection

@@ -10780,6 +10780,10 @@ static int run_c5_ssm_kda_gdn_cases() {
             { "KDA raw mode1 replay+pend T4",  4,  1, true,  true  },
             { "KDA raw mode0 decode T1",       1,  0, false, true  },
             { "KDA raw mode1 T20 (>16) guard", 20, 1, false, false },
+            { "KDA raw mode2 decode T1",       1,  2, false, true  },
+            { "KDA raw mode2 verify T6",       6,  2, false, true  },
+            { "KDA raw mode2 replay+pend T4",  4,  2, true,  true  },
+            { "KDA raw mode2 T20 (>16) guard", 20, 2, false, false },
         };
         const int64_t S = 128, H = 4, B = 1, n_pend = 4, n_cells = 2;
         const int64_t n_embd_s = S * S * H;
@@ -10804,7 +10808,7 @@ static int run_c5_ssm_kda_gdn_cases() {
             for (size_t i = 0; i < v_d.size();     ++i) { v_d[i]     = 0.25f * std::sin(0.029f * (float) (i + 1)); }
             for (size_t i = 0; i < alpha_d.size(); ++i) { alpha_d[i] = 0.40f * std::cos(0.037f * (float) (i + 1)); }
             for (size_t i = 0; i < dt_d.size();    ++i) { dt_d[i]    = -0.5f + 0.01f * (float) (i % 64); }
-            for (int64_t h = 0; h < H; ++h)             { a_d[(size_t) h] = -0.6f - 0.1f * (float) h; }
+            for (int64_t h = 0; h < H; ++h)             { a_d[(size_t) h] = cfg.mode == 2 ? (0.6f + 0.1f * (float) h) : (-0.6f - 0.1f * (float) h); }
             for (size_t i = 0; i < beta_d.size();  ++i) { beta_d[i]  = 0.30f * std::sin(0.047f * (float) (i + 1)); }
             for (size_t i = 0; i < st_d.size();    ++i) { st_d[i]    = 0.04f * std::cos(0.013f * (float) (i + 1)); }
             for (size_t i = 0; i < spk_d.size();   ++i) { spk_d[i]   = 0.08f * std::sin(0.031f * (float) (i + 1)); }
@@ -10853,6 +10857,11 @@ static int run_c5_ssm_kda_gdn_cases() {
                     g1 = ggml_reshape_3d(ctx, g1, S, H, cfg.T * B);
                     g1 = ggml_mul(ctx, g1, A3);
                     g1 = ggml_sigmoid(ctx, ggml_scale(ctx, g1, -1.0f));
+                    g1 = ggml_scale(ctx, g1, raw_lb);
+                } else if (cfg.mode == 2) {
+                    g1 = ggml_reshape_3d(ctx, g1, S, H, cfg.T * B);
+                    g1 = ggml_mul(ctx, g1, A3);
+                    g1 = ggml_sigmoid(ctx, g1);
                     g1 = ggml_scale(ctx, g1, raw_lb);
                 } else {
                     g1 = ggml_softplus(ctx, g1);
@@ -14679,15 +14688,22 @@ static int run_fa_prefill_sparse_cases() {
     const std::string prev_nwg = prev_nwg_env ? std::string(prev_nwg_env) : std::string();
     const bool had_nwg = prev_nwg_env != nullptr;
 
+    const char * prev_nw_env = std::getenv("TOSH_FA_PREFILL_SPARSE_NW");
+    const std::string prev_nw = prev_nw_env ? std::string(prev_nw_env) : std::string();
+    const bool had_nw = prev_nw_env != nullptr;
+
     auto restore_env = [&]() {
         if (had_dis) { setenv("TOSH_FA_PREFILL_SPARSE_DISABLE", prev_dis.c_str(), 1); }
         else         { unsetenv("TOSH_FA_PREFILL_SPARSE_DISABLE"); }
         if (had_nwg) { setenv("TOSH_FA_PREFILL_SPARSE_NWG", prev_nwg.c_str(), 1); }
         else         { unsetenv("TOSH_FA_PREFILL_SPARSE_NWG"); }
+        if (had_nw)  { setenv("TOSH_FA_PREFILL_SPARSE_NW", prev_nw.c_str(), 1); }
+        else         { unsetenv("TOSH_FA_PREFILL_SPARSE_NW"); }
     };
 
     unsetenv("TOSH_FA_PREFILL_SPARSE_DISABLE");
     unsetenv("TOSH_FA_PREFILL_SPARSE_NWG");
+    unsetenv("TOSH_FA_PREFILL_SPARSE_NW");
 
     int passed = 0;
     int failures = 0;
@@ -15076,6 +15092,172 @@ static int run_fa_prefill_sparse_cases() {
     check_case("TOSH_FA_PREFILL_SPARSE_DISABLE=1 guard", 9, 4,  512, 129, 1, false,  0.0f,   0, 0, 0, 0, false);
     unsetenv("TOSH_FA_PREFILL_SPARSE_DISABLE");
     check_case("re-enabled after toggle",                9, 4,  512, 129, 1, false,  0.0f,   0, 0, 0, 0, true);
+
+    // 4. MLA DK=576, DV=512 sparse-list cases (both V_IS_K MLA view and separate K/V, Split-KV sweeps)
+    auto check_case_576 = [&](const char * label, int64_t nb, int64_t gqa, int64_t kv, int64_t n_top_k,
+                              bool with_mask, int64_t mask_heads, bool with_sinks, float softcap,
+                              int nwg_override, bool v_is_view_of_k, bool expect_gpu_support) {
+        if (nwg_override > 0) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%d", nwg_override);
+            setenv("TOSH_FA_PREFILL_SPARSE_NWG", buf, 1);
+        } else {
+            unsetenv("TOSH_FA_PREFILL_SPARSE_NWG");
+        }
+
+        const size_t mem = 64 * 1024 * 1024;
+        ggml_init_params p = { mem, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 576, nb, gqa, 1);
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 576, kv, 1, 1);
+        ggml_tensor * v  = v_is_view_of_k
+            ? ggml_view_4d(ctx, k, 512, kv, 1, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 512, kv, 1, 1);
+        ggml_tensor * m  = with_mask ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, mask_heads, 1) : nullptr;
+        ggml_tensor * tk = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top_k, nb, 1, 1);
+        ggml_tensor * s  = with_sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, gqa) : nullptr;
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / std::sqrt(576.0f), 0.0f, softcap);
+        if (s) {
+            ggml_flash_attn_ext_set_sinks(out, s);
+        }
+        ggml_flash_attn_ext_set_top_k(out, tk);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+
+        const bool supported = ggml_backend_dev_supports_op(dev, out);
+        if (supported != expect_gpu_support) {
+            std::printf("  [FAIL] %s: supports_op=%d expected=%d\n", label, (int) supported, (int) expect_gpu_support);
+            failures++;
+            ggml_free(ctx);
+            return;
+        }
+        if (!expect_gpu_support) {
+            passed++;
+            ggml_free(ctx);
+            return;
+        }
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        auto run_on = [&](ggml_backend_t be, std::vector<float> & res) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            uint32_t st = 0x57651234u;
+            auto next_f = [&]() -> float {
+                st = st * 1664525u + 1013904223u;
+                return (((float) (st >> 8) / 8388608.0f) - 1.0f) * 0.5f;
+            };
+
+            std::vector<float> qd((size_t) ggml_nelements(q));
+            for (auto & x : qd) { x = next_f(); }
+            ggml_backend_tensor_set(q, qd.data(), 0, qd.size() * sizeof(float));
+
+            std::vector<ggml_fp16_t> kd((size_t) ggml_nelements(k));
+            for (auto & x : kd) { x = ggml_fp32_to_fp16(next_f()); }
+            if (with_mask) {
+                const uint16_t nan_u16 = 0x7e00u;
+                for (int64_t d = 0; d < 576; ++d) {
+                    std::memcpy(&kd[(size_t) ((kv - 1) * 576 + d)], &nan_u16, sizeof(uint16_t));
+                }
+            }
+            ggml_backend_tensor_set(k, kd.data(), 0, kd.size() * sizeof(ggml_fp16_t));
+
+            if (!v_is_view_of_k) {
+                std::vector<ggml_fp16_t> vd((size_t) ggml_nelements(v));
+                for (auto & x : vd) { x = ggml_fp32_to_fp16(next_f()); }
+                if (with_mask) {
+                    const uint16_t nan_u16 = 0x7e00u;
+                    for (int64_t d = 0; d < 512; ++d) {
+                        std::memcpy(&vd[(size_t) ((kv - 1) * 512 + d)], &nan_u16, sizeof(uint16_t));
+                    }
+                }
+                ggml_backend_tensor_set(v, vd.data(), 0, vd.size() * sizeof(ggml_fp16_t));
+            }
+
+            if (m) {
+                std::vector<ggml_fp16_t> md((size_t) ggml_nelements(m));
+                for (int64_t h = 0; h < mask_heads; ++h) {
+                    for (int64_t qi = 0; qi < nb; ++qi) {
+                        for (int64_t ki = 0; ki < kv; ++ki) {
+                            const bool is_masked = (qi == 0) || (ki == kv - 1) || ((ki + qi + h) % 5 == 0);
+                            const float mv = is_masked ? -INFINITY : 0.125f * (float) ((ki + qi + h) % 7 - 3);
+                            md[(size_t) ((h * nb + qi) * kv + ki)] = ggml_fp32_to_fp16(mv);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(m, md.data(), 0, md.size() * sizeof(ggml_fp16_t));
+            }
+
+            std::vector<int32_t> tkd((size_t) ggml_nelements(tk));
+            for (int64_t qi = 0; qi < nb; ++qi) {
+                for (int64_t j = 0; j < n_top_k; ++j) {
+                    int32_t idx = (int32_t) ((qi * 37 + j * 13) % (with_mask ? kv : (kv - 1)));
+                    if (j % 29 == 0) { idx = -1; }
+                    else if (j % 31 == 0) { idx = (int32_t) kv; }
+                    else if (with_mask && j % 19 == 0) { idx = (int32_t) (kv - 1); }
+                    tkd[(size_t) (qi * n_top_k + j)] = idx;
+                }
+            }
+            ggml_backend_tensor_set(tk, tkd.data(), 0, tkd.size() * sizeof(int32_t));
+
+            if (s) {
+                std::vector<float> sd((size_t) gqa);
+                for (int64_t i = 0; i < gqa; ++i) { sd[(size_t) i] = -1.5f + 0.3f * (float) i; }
+                ggml_backend_tensor_set(s, sd.data(), 0, sd.size() * sizeof(float));
+            }
+
+            ggml_backend_graph_compute(be, gf);
+            res.resize((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+        };
+
+        std::vector<float> out_gpu;
+        std::vector<float> out_cpu;
+        run_on(gpu, out_gpu);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            t->buffer = nullptr;
+            t->data   = nullptr;
+        }
+        run_on(cpu, out_cpu);
+
+        float md = 0.0f;
+        bool finite_ok = true;
+        for (size_t i = 0; i < out_gpu.size(); ++i) {
+            if (!std::isfinite(out_gpu[i]) || !std::isfinite(out_cpu[i])) {
+                finite_ok = false;
+                break;
+            }
+            md = std::max(md, std::fabs(out_gpu[i] - out_cpu[i]));
+        }
+        if (!finite_ok || md > 3e-5f) {
+            std::printf("  [FAIL] %s: finite=%d max_diff=%.3e\n", label, (int) finite_ok, md);
+            failures++;
+        } else {
+            passed++;
+        }
+        ggml_free(ctx);
+    };
+
+    check_case_576("dk576_dv512 vk auto decode nb=1 gqa=16 k=2051",        1, 16, 4096, 2051, false, 1, false,  0.0f,  0, true,  true);
+    check_case_576("dk576_dv512 vk auto verify nb=5 gqa=16 k=2051",        5, 16, 4096, 2051, false, 1, false,  0.0f,  0, true,  true);
+    check_case_576("dk576_dv512 vk auto TP4 gqa=32 nb=16 k=515",          16, 32, 2048,  515, false, 1, false,  0.0f,  0, true,  true);
+    check_case_576("dk576_dv512 vk 4w partial-gqa=9 nb=7 k=257 mask",      7,  9, 1024,  257, true,  1, true,  25.0f,  0, true,  true);
+    check_case_576("dk576_dv512 sep-kv 4w partial-gqa=10 nb=5 k=257",      5, 10, 1024,  257, true,  2, true,  30.0f,  8, false, true);
+    setenv("TOSH_FA_PREFILL_SPARSE_NW", "8", 1);
+    check_case_576("dk576_dv512 vk 8w partial-gqa=18 nb=5 k=257 mask",     5, 18, 1024,  257, true,  2, true,   0.0f,  8, true,  true);
+    check_case_576("dk576_dv512 sep-kv 8w gqa=17 nb=4 k=257",              4, 17, 1024,  257, true,  1, false,  0.0f,  1, false, true);
+    unsetenv("TOSH_FA_PREFILL_SPARSE_NW");
+    check_case_576("dk576_dv512 vk nwg=1 prefill nb=32 gqa=16 k=515",     32, 16, 2048,  515, false, 1, false,  0.0f,  1, true,  true);
+    check_case_576("dk576_dv512 vk nwg=65 gqa=3 odd-gqa mask+sinks",       2,  3, 1024,  257, true,  1, true,  25.0f, 65, true,  true);
+    check_case_576("dk576_dv512 vk per-head-mask nwg=8 nb=4 gqa=4",        4,  4, 1024,  257, true,  2, true,   0.0f,  8, true,  true);
+    check_case_576("dk576_dv512 sep-kv nwg=1 nb=9 gqa=3 mask+softcap",     9,  3, 1024,  257, true,  1, true,  30.0f,  1, false, true);
+    check_case_576("dk576_dv512 sep-kv nwg=65 nosink all-masked nb=2",     2,  4, 1024,  257, true,  1, false,  0.0f, 65, false, true);
+    check_case_576("dk576_dv512 vk empty-splits k=1 gqa=1",                4,  1,  128,    1, false, 1, false,  0.0f,  8, true,  true);
+    setenv("TOSH_FA_PREFILL_SPARSE_DISABLE", "1", 1);
+    check_case_576("dk576_dv512 TOSH_FA_PREFILL_SPARSE_DISABLE=1",         4,  4,  512,  129, false, 1, false,  0.0f,  0, true,  false);
+    unsetenv("TOSH_FA_PREFILL_SPARSE_DISABLE");
 
     restore_env();
     std::printf("FA prefill sparse-list cases       : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");

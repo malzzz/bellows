@@ -9473,9 +9473,29 @@ static ggml_metal_pipeline_with_params ggml_metal_fa_amd_pipeline(ggml_metal_lib
 }
 
 // Suffix for the AMD vec FA pipeline name, or nullptr for types we don't instantiate.
-static ggml_metal_pipeline_with_params ggml_metal_fa_prefill_sparse_pipeline(ggml_metal_library_t lib, bool per_head_mask) {
-    const char * base = "kernel_fa_prefill_sparse_1w_q4_k8_f32";
-    char name[96];
+static ggml_metal_pipeline_with_params ggml_metal_fa_prefill_sparse_pipeline(
+        ggml_metal_library_t lib, int32_t ne00, int32_t ne20, bool per_head_mask, bool v_is_k, int nw) {
+    const char * base = nullptr;
+    if (ne00 == 256 && ne20 == 256) {
+        base = "kernel_fa_prefill_sparse_1w_q4_k8_f32";
+    } else if (ne00 == 576 && ne20 == 512) {
+        if (nw == 8) {
+            base = v_is_k
+                ? "kernel_fa_prefill_sparse_dk576_dv512_vk_8w_q16_k4_f32"
+                : "kernel_fa_prefill_sparse_dk576_dv512_8w_q16_k4_f32";
+        } else if (nw == 4) {
+            base = v_is_k
+                ? "kernel_fa_prefill_sparse_dk576_dv512_vk_4w_q8_k4_f32"
+                : "kernel_fa_prefill_sparse_dk576_dv512_4w_q8_k4_f32";
+        } else {
+            base = v_is_k
+                ? "kernel_fa_prefill_sparse_dk576_dv512_vk_1w_q2_k4_f32"
+                : "kernel_fa_prefill_sparse_dk576_dv512_1w_q2_k4_f32";
+        }
+    } else {
+        GGML_ABORT("unsupported fa_prefill_sparse dimensions");
+    }
+    char name[112];
     snprintf(name, sizeof(name), "%s_pm=%d", base, per_head_mask ? 1 : 0);
 
     auto pipeline = ggml_metal_library_get_pipeline(lib, name);
@@ -9701,6 +9721,24 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     if (op->src[8] != nullptr) {
+        // Hybrid C3 sparse models (e.g. bailingmoe3 MLA dk=576, dv=512, mask=nullptr) reserve with
+        // src[8] != nullptr but switch to dense FA (src[8] == nullptr + F16 mask) while n_kv <= dense_lim.
+        // Reserve the small dense FA pad + below-bound mask headroom up front so Metal does not repeatedly
+        // reallocate the ~195 MiB compute buffer across n_kv=256..2048 (which pins stale residency buffers).
+        if (op->src[0]->ne[0] == 576 && op->src[2]->ne[0] == 512 && op->src[3] == nullptr) {
+            GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+            GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+            GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+            GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
+            GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
+            const int64_t dense_lim = std::min<int64_t>(ne11, GGML_PAD(op->src[8]->ne[0] + 64, 256));
+            const size_t pad_dense = (size_t) OP_FLASH_ATTN_EXT_NCPSG * (
+                nb11*(size_t) ne12*(size_t) ne13 +
+                nb21*(size_t) ne22*(size_t) ne13 +
+                ggml_type_size(GGML_TYPE_F16)*(size_t) ne01*(size_t) ne03);
+            const size_t mask_dense = ggml_type_size(GGML_TYPE_F16)*(size_t) dense_lim*(size_t) ne01*(size_t) ne03;
+            return GGML_PAD(pad_dense + mask_dense, 32);
+        }
         return 0;
     }
 
@@ -10025,7 +10063,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         GGML_ASSERT(props_dev->use_fa_amd && !props_dev->has_simdgroup_mm &&
                     props_dev->simd_width == 64 && props_dev->wave64_decode);
         GGML_ASSERT(!has_rows && !has_bias && !has_bias_idx);
-        GGML_ASSERT(ne00 == 256 && ne20 == 256);
+        GGML_ASSERT((ne00 == 256 && ne20 == 256) || (ne00 == 576 && ne20 == 512));
         GGML_ASSERT(op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16);
         GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
         GGML_ASSERT(top_k->ne[0] > 0 && top_k->ne[1] == ne01 && top_k->ne[2] == 1 && (ne03 % top_k->ne[3]) == 0);
@@ -10037,19 +10075,53 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         GGML_ASSERT(!has_mask  || (bid_src3.offs % 2) == 0);
         GGML_ASSERT(!has_sinks || (bid_src4.offs % 4) == 0);
 
+        const int  gqa           = ne02 / ne12;
         const bool per_head_mask = has_mask && ne32 > 1;
-        auto pipe = ggml_metal_fa_prefill_sparse_pipeline(lib, per_head_mask);
-        GGML_ASSERT(pipe.pipeline != nullptr);
-        const int pipe_max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipe);
-        GGML_ASSERT(pipe_max_th >= 64);
+        const bool v_is_k = (ne00 == 576 && ne20 == 512) &&
+            bid_src1.metal == bid_src2.metal &&
+            bid_src1.offs  == bid_src2.offs &&
+            nb11 == nb21 &&
+            (ne12 == 1 || nb12 == nb22) &&
+            (ne13 == 1 || nb13 == nb23);
 
-        const int     gqa       = ne02 / ne12;
-        const int     n_q_tiles = (gqa + 3) / 4;
+        int nw = 1;
+        if (ne00 == 576 && ne20 == 512) {
+            const char * sp_nw_s = getenv("TOSH_FA_PREFILL_SPARSE_NW");
+            const int    sp_nw_e = sp_nw_s ? atoi(sp_nw_s) : 0;
+            if (sp_nw_e == 1 || sp_nw_e == 4 || sp_nw_e == 8) {
+                nw = sp_nw_e;
+            } else if (gqa >= 8) {
+                // 4w (256 threads = 8 GQA heads/TG, 2 TGs/CU at th_max=512) overlaps
+                // threadgroup barriers across 2 TGs/CU while cutting K HBM2 reads 4x.
+                nw = 4;
+            }
+        }
+
+        auto pipe = ggml_metal_fa_prefill_sparse_pipeline(lib, ne00, ne20, per_head_mask, v_is_k, nw);
+        GGML_ASSERT(pipe.pipeline != nullptr);
+        int pipe_max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipe);
+        if (nw == 8 && pipe_max_th < 512) {
+            nw = 4;
+            pipe = ggml_metal_fa_prefill_sparse_pipeline(lib, ne00, ne20, per_head_mask, v_is_k, nw);
+            GGML_ASSERT(pipe.pipeline != nullptr);
+            pipe_max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipe);
+        }
+        if (nw == 4 && pipe_max_th < 256) {
+            nw = 1;
+            pipe = ggml_metal_fa_prefill_sparse_pipeline(lib, ne00, ne20, per_head_mask, v_is_k, nw);
+            GGML_ASSERT(pipe.pipeline != nullptr);
+            pipe_max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipe);
+        }
+        GGML_ASSERT(pipe_max_th >= 64 * nw);
+
+        const int     bq        = (ne00 == 576) ? (2 * nw) : 4;
+        const int     bk        = (ne00 == 576) ? 4 : 8;
+        const int     n_q_tiles = (gqa + bq - 1) / bq;
         const int     grid_x    = ne01 * n_q_tiles;
         const int64_t base_tgs  = (int64_t) grid_x * ne12 * ne03;
         const int64_t nrows     = (int64_t) ne1 * ne2 * ne3;
         const int     n_top_k   = (int) top_k->ne[0];
-        const int     n_tiles   = (int) (((int64_t) n_top_k + 7) / 8);
+        const int     n_tiles   = (int) (((int64_t) n_top_k + bk - 1) / bk);
         const size_t  tmp_bytes = ggml_metal_op_flash_attn_ext_extra_tmp(op, props_dev->simd_width);
         const size_t  per_split = sizeof(float) * (size_t) nrows * (size_t) (ne20 + 2);
         const size_t  max_nwg_z = (size_t) (INT32_MAX / std::max<int>(1, ne03));
@@ -10063,7 +10135,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (sp_nwg_env > 0) {
             sp_nwg = std::max(1, std::min(sp_nwg_env, max_nwg_buf));
         } else if (TOSH_ENV("TOSH_FA_WG_DISABLE") == nullptr && max_nwg_buf >= 2 && n_tiles >= 16) {
-            const int     tgs_per_cu = std::min(std::max(1, pipe_max_th / 64), 8);
+            const int     tgs_per_cu = std::min(std::max(1, pipe_max_th / (64 * nw)), 8);
             const int64_t full_tgs   = 64 * (int64_t) tgs_per_cu;
             const int64_t want       = full_tgs / base_tgs;
             if (want >= 2) {
@@ -10091,8 +10163,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (TOSH_ENV("TOSH_FA_PREFILL_SPARSE_DEBUG") != nullptr) {
             static std::atomic<int64_t> sp_hits { 0 };
             const int64_t hit = sp_hits.fetch_add(1, std::memory_order_relaxed) + 1;
-            fprintf(stderr, "FA_PREFILL_SPARSE hit=%lld pm=%d ne01=%d ne02=%d ne11=%d n_top_k=%d nwg=%d th_max=%d\n",
-                    (long long) hit, per_head_mask ? 1 : 0, (int) ne01, (int) ne02, (int) ne11,
+            fprintf(stderr, "FA_PREFILL_SPARSE hit=%lld dk=%d dv=%d vk=%d nw=%d pm=%d ne01=%d ne02=%d ne11=%d n_top_k=%d nwg=%d th_max=%d\n",
+                    (long long) hit, (int) ne00, (int) ne20, v_is_k ? 1 : 0, nw, per_head_mask ? 1 : 0, (int) ne01, (int) ne02, (int) ne11,
                     n_top_k, sp_nwg, pipe_max_th);
         }
 
@@ -10145,7 +10217,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src8, 6);
         ggml_metal_encoder_set_buffer  (enc, sp_nwg > 1 ? bid_tmp : bid_dst, 7);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, grid_x, ne12, ne03 * sp_nwg, 64, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, grid_x, ne12, ne03 * sp_nwg, 64 * nw, 1, 1);
 
         if (sp_nwg > 1) {
             ggml_metal_op_concurrency_reset(ctx);

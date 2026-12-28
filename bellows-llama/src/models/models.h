@@ -3576,6 +3576,8 @@ struct llama_model_glm5_next : public llama_model_base {
 
         // width of the selection of build_kpool_select, the sparse attention bound
         static int64_t kpool_n_sel(const llm_graph_input_kpool * inp_kpool);
+        static bool    kpool_below_bound(const llm_graph_input_kpool * inp_kpool);
+        static int64_t kpool_n_kv_max(const llm_graph_input_kpool * inp_kpool);
 
         ggml_tensor * build_kda_layer(ggml_tensor * cur, const llama_layer & layer,
                                       llm_graph_input_rs * inp_rs,
@@ -3590,7 +3592,8 @@ struct llama_model_glm5_next : public llama_model_base {
         ggml_tensor * build_kpool_select(ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
                                          const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il,
                                          ggml_tensor * inp_pos = nullptr,
-                                         const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *)> & rope = {});
+                                         const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *)> & rope = {},
+                                         bool return_indices = false);
 
         // attention output (cur) and the selection to carry to the next shared layer (sel)
         struct dsa_out {

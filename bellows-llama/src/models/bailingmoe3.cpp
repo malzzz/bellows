@@ -542,10 +542,6 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
                 auto idx_rope = [&](ggml_tensor * x, ggml_tensor * pos) {
                     return bailingmoe3_build_indexer_rope(ctx0, x, pos, mrope_factors, hparams, model.get_rope_params(cparams, il));
                 };
-                ggml_tensor * sel = build_kpool_select(attn_input, q_cmpr, layer, mctx_hyb, inp_kpool, il, inp_pos, idx_rope);
-
-                ggml_build_forward_expand(gf, q);
-                ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, k, inp_attn->get_k_idxs(), il));
 
                 ggml_tensor * k_all = mctx_mla->get_k(ctx0, il);
                 const bool turbo_k = k_all->type == GGML_TYPE_TURBO2_0 || k_all->type == GGML_TYPE_TURBO3_0 || k_all->type == GGML_TYPE_TURBO4_0;
@@ -554,12 +550,108 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
                         k_all->nb[1], k_all->nb[2], k_all->nb[3], 0);
 
                 const int64_t n_stream = k_all->ne[3];
-                GGML_ASSERT(sel->ne[0] == k_all->ne[2] && sel->ne[1] % n_stream == 0);
-                sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
-                cb(sel, "kq_mask_dsa", il);
+                const bool below_bound = kpool_below_bound(inp_kpool);
 
-                cur = build_attn_mha(q, k_all, v_all, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
-                        kpool_n_sel(inp_kpool), kq_scale, il);
+                // Direct sparse-index-list FA (src[8]) bypasses dense [n_kv, n_tokens] TOP_K_MASK when supported
+                bool use_direct_sparse_fa = false;
+                if (!below_bound &&
+                        cparams.flash_attn &&
+                        !cparams.training &&
+                        cparams.offload_kqv &&
+                        getenv("TOSH_FA_PREFILL_SPARSE_DISABLE") == nullptr &&
+                        k_all->type == GGML_TYPE_F16 &&
+                        v_all->type == GGML_TYPE_F16 &&
+                        k_all->ne[2] <= (1 << 24) &&
+                        q->ne[0] == 576 && k_all->ne[0] == 576 && v_all->ne[0] == 512 &&
+                        (n_tokens % n_stream) == 0 && (n_tokens / n_stream) < 65536) {
+                    ggml_backend_dev_t dev_il = model.dev_layer(il);
+                    if (dev_il != nullptr && ggml_backend_dev_type(dev_il) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        const int64_t n_batch_s = n_tokens / n_stream;
+                        const int64_t n_sel_s   = kpool_n_sel(inp_kpool);
+
+                        ggml_tensor pq  = {};
+                        ggml_tensor pk  = {};
+                        ggml_tensor pv  = {};
+                        ggml_tensor ptk = {};
+                        ggml_tensor pfa = {};
+
+                        pq.type   = GGML_TYPE_F32;
+                        pq.ne[0]  = q->ne[0]; pq.ne[1] = n_batch_s; pq.ne[2] = q->ne[1]; pq.ne[3] = n_stream;
+                        pq.nb[0]  = sizeof(float);
+                        pq.nb[1]  = q->nb[2];
+                        pq.nb[2]  = q->nb[1];
+                        pq.nb[3]  = q->nb[2] * n_batch_s;
+
+                        pk.type      = k_all->type;
+                        pk.ne[0]     = k_all->ne[0]; pk.ne[1] = k_all->ne[2]; pk.ne[2] = k_all->ne[1]; pk.ne[3] = k_all->ne[3];
+                        pk.nb[0]     = k_all->nb[0]; pk.nb[1] = k_all->nb[2]; pk.nb[2] = k_all->nb[1]; pk.nb[3] = k_all->nb[3];
+                        pk.view_src  = k_all->view_src;
+                        pk.view_offs = k_all->view_offs;
+                        pk.data      = k_all->data;
+
+                        pv.type      = v_all->type;
+                        pv.ne[0]     = v_all->ne[0]; pv.ne[1] = v_all->ne[2]; pv.ne[2] = v_all->ne[1]; pv.ne[3] = v_all->ne[3];
+                        pv.nb[0]     = v_all->nb[0]; pv.nb[1] = v_all->nb[2]; pv.nb[2] = v_all->nb[1]; pv.nb[3] = v_all->nb[3];
+                        pv.view_src  = v_all->view_src;
+                        pv.view_offs = v_all->view_offs;
+                        pv.data      = v_all->data;
+
+                        ptk.type  = GGML_TYPE_I32;
+                        ptk.ne[0] = n_sel_s; ptk.ne[1] = n_batch_s; ptk.ne[2] = 1; ptk.ne[3] = n_stream;
+                        ptk.nb[0] = sizeof(int32_t);
+                        ptk.nb[1] = ptk.nb[0] * ptk.ne[0];
+                        ptk.nb[2] = ptk.nb[1] * ptk.ne[1];
+                        ptk.nb[3] = ptk.nb[2] * ptk.ne[2];
+
+                        pfa.op     = GGML_OP_FLASH_ATTN_EXT;
+                        pfa.type   = GGML_TYPE_F32;
+                        pfa.ne[0]  = pv.ne[0]; pfa.ne[1] = pq.ne[2]; pfa.ne[2] = pq.ne[1]; pfa.ne[3] = pq.ne[3];
+                        pfa.nb[0]  = sizeof(float);
+                        pfa.nb[1]  = pfa.nb[0] * pfa.ne[0];
+                        pfa.nb[2]  = pfa.nb[1] * pfa.ne[1];
+                        pfa.nb[3]  = pfa.nb[2] * pfa.ne[2];
+                        pfa.src[0] = &pq;
+                        pfa.src[1] = &pk;
+                        pfa.src[2] = &pv;
+                        pfa.src[8] = &ptk;
+                        const float max_bias_0 = hparams.f_max_alibi_bias;
+                        const float softcap_0  = hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f;
+                        memcpy(((int32_t *) pfa.op_params) + 0, &kq_scale,   sizeof(float));
+                        memcpy(((int32_t *) pfa.op_params) + 1, &max_bias_0, sizeof(float));
+                        memcpy(((int32_t *) pfa.op_params) + 2, &softcap_0,  sizeof(float));
+
+                        use_direct_sparse_fa = ggml_backend_dev_supports_op(dev_il, &pfa);
+                    }
+                }
+
+                ggml_tensor * sel = build_kpool_select(attn_input, q_cmpr, layer, mctx_hyb, inp_kpool, il,
+                        inp_pos, idx_rope, use_direct_sparse_fa);
+
+                ggml_build_forward_expand(gf, q);
+                ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, k, inp_attn->get_k_idxs(), il));
+
+                if (below_bound) {
+                    GGML_ASSERT(sel == nullptr);
+                    sel = inp_attn->self_attn_mask.raw;
+                    GGML_ASSERT(sel->ne[0] == k_all->ne[2] && sel->ne[3] == k_all->ne[3]);
+
+                    cur = build_attn_mha(q, k_all, v_all, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
+                            kpool_n_kv_max(inp_kpool), kq_scale, il);
+                } else if (use_direct_sparse_fa) {
+                    GGML_ASSERT(sel != nullptr && sel->ne[1] % n_stream == 0);
+                    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+                    cb(sel, "kq_top_k_dsa", il);
+
+                    cur = build_attn_mha(q, k_all, v_all, nullptr, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
+                            0, kq_scale, il, nullptr, nullptr, sel);
+                } else {
+                    GGML_ASSERT(sel != nullptr && sel->ne[0] == k_all->ne[2] && sel->ne[1] % n_stream == 0);
+                    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+                    cb(sel, "kq_mask_dsa", il);
+
+                    cur = build_attn_mha(q, k_all, v_all, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
+                            kpool_n_sel(inp_kpool), kq_scale, il);
+                }
                 cb(cur, "kqv_out", il);
             } else {
                 cur = build_attn(inp_attn, nullptr, nullptr,

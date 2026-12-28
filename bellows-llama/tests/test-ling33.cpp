@@ -217,8 +217,10 @@ static gguf_context_ptr make_ling33_gguf(const ling33_dims & d, bool all_csa = f
     w.f32(LLM_KV_EXPERT_WEIGHTS_SCALE, 2.5f);
     w.b  (LLM_KV_EXPERT_WEIGHTS_NORM, true);
     w.u32(LLM_KV_EXPERT_GATING_FUNC, 2);
-    w.f32v(LLM_KV_SWIGLU_CLAMP_EXP, std::vector<float>{ 0.0f, 10.0f });
-    w.f32v(LLM_KV_SWIGLU_CLAMP_SHEXP, std::vector<float>{ 0.0f, 10.0f });
+    std::vector<float> swiglu_clamp(d.n_layer, 10.0f);
+    swiglu_clamp[0] = 0.0f;
+    w.f32v(LLM_KV_SWIGLU_CLAMP_EXP, swiglu_clamp);
+    w.f32v(LLM_KV_SWIGLU_CLAMP_SHEXP, swiglu_clamp);
 
     add_dummy_vocab(ret.get(), LLM_ARCH_BAILINGMOE3, d.n_vocab);
     return ret;
@@ -319,7 +321,7 @@ struct scoped_temp_file {
     scoped_temp_file & operator=(const scoped_temp_file &) = delete;
 };
 
-static std::string write_ling33_main_file(const ling33_dims & d, const char * tag) {
+static std::string write_ling33_main_file(const ling33_dims & d, const char * tag, bool q8_kda = false) {
     auto gctx = make_ling33_gguf(d);
     gguf_context_ptr out(gguf_init_empty());
     gguf_set_kv(out.get(), gctx.get());
@@ -342,6 +344,7 @@ static std::string write_ling33_main_file(const ling33_dims & d, const char * ta
     const int64_t n_exp    = d.n_expert;
     const int64_t ff_exp   = d.n_ff_exp;
     const int64_t ff_sh    = d.n_ff_shexp;
+    const ggml_type kda_wt = q8_kda ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
 
     struct tdesc { std::string name; ggml_type type; std::vector<int64_t> ne; };
     std::vector<tdesc> descs = {
@@ -353,16 +356,16 @@ static std::string write_ling33_main_file(const ling33_dims & d, const char * ta
         { "blk.0.ssm_conv1d_q.weight",  GGML_TYPE_F32, { d_conv, 1, d_inner, 1 } },
         { "blk.0.ssm_conv1d_k.weight",  GGML_TYPE_F32, { d_conv, 1, d_inner, 1 } },
         { "blk.0.ssm_conv1d_v.weight",  GGML_TYPE_F32, { d_conv, 1, d_inner, 1 } },
-        { "blk.0.attn_q.weight",        GGML_TYPE_F16, { embd, d_inner } },
-        { "blk.0.attn_k.weight",        GGML_TYPE_F16, { embd, d_inner } },
-        { "blk.0.attn_v.weight",        GGML_TYPE_F16, { embd, d_inner } },
-        { "blk.0.ssm_f_a.weight",       GGML_TYPE_F16, { embd, d_inner } },
+        { "blk.0.attn_q.weight",        kda_wt,        { embd, d_inner } },
+        { "blk.0.attn_k.weight",        kda_wt,        { embd, d_inner } },
+        { "blk.0.attn_v.weight",        kda_wt,        { embd, d_inner } },
+        { "blk.0.ssm_f_a.weight",       kda_wt,        { embd, d_inner } },
         { "blk.0.ssm_beta.weight",      GGML_TYPE_F16, { embd, heads } },
         { "blk.0.ssm_a",                GGML_TYPE_F32, { 1, heads } },
         { "blk.0.ssm_dt.bias",          GGML_TYPE_F32, { d_inner } },
-        { "blk.0.ssm_g_a.weight",       GGML_TYPE_F16, { embd, d_inner } },
+        { "blk.0.ssm_g_a.weight",       kda_wt,        { embd, d_inner } },
         { "blk.0.ssm_norm.weight",      GGML_TYPE_F32, { head_kda } },
-        { "blk.0.attn_output.weight",   GGML_TYPE_F16, { d_inner, embd } },
+        { "blk.0.attn_output.weight",   kda_wt,        { d_inner, embd } },
         { "blk.0.ffn_norm.weight",      GGML_TYPE_F32, { embd } },
         { "blk.0.ffn_gate.weight",      GGML_TYPE_F16, { embd, n_ff } },
         { "blk.0.ffn_up.weight",        GGML_TYPE_F16, { embd, n_ff } },
@@ -400,7 +403,8 @@ static std::string write_ling33_main_file(const ling33_dims & d, const char * ta
     for (const auto & td : descs) {
         int64_t ne = 1;
         for (int64_t x : td.ne) { ne *= x; }
-        total_mem += (size_t) ne * ggml_type_size(td.type) + ggml_tensor_overhead() + 256;
+        const size_t nbytes = (size_t) (ne / ggml_blck_size(td.type)) * ggml_type_size(td.type);
+        total_mem += nbytes + ggml_tensor_overhead() + 256;
     }
     ggml_init_params gp = { total_mem, nullptr, false };
     ggml_context_ptr ctx_data(ggml_init(gp));
@@ -420,17 +424,27 @@ static std::string write_ling33_main_file(const ling33_dims & d, const char * ta
         ggml_set_name(t, td.name.c_str());
         const size_t n = ggml_nelements(t);
         const size_t start = std::hash<std::string>{}(td.name) % g_pool.size();
-        for (size_t k = 0; k < n; ++k) {
-            float v = g_pool[(start + k) % g_pool.size()];
-            if (td.name.find("ssm_a") != std::string::npos) {
-                v = fabsf(v) + 0.1f;
-            } else if (td.name.find("norm.weight") != std::string::npos) {
-                v = 1.0f + 0.05f * v;
+        if (td.type == GGML_TYPE_Q8_0) {
+            std::vector<float> tmp(n);
+            for (size_t k = 0; k < n; ++k) {
+                tmp[k] = g_pool[(start + k) % g_pool.size()];
             }
-            if (td.type == GGML_TYPE_F32) {
-                ((float *) t->data)[k] = v;
-            } else {
-                ((ggml_fp16_t *) t->data)[k] = ggml_fp32_to_fp16(v);
+            const int64_t nrows = ggml_nrows(t);
+            const int64_t n_per_row = t->ne[0];
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp.data(), t->data, 0, nrows, n_per_row, nullptr);
+        } else {
+            for (size_t k = 0; k < n; ++k) {
+                float v = g_pool[(start + k) % g_pool.size()];
+                if (td.name.find("ssm_a") != std::string::npos) {
+                    v = fabsf(v) + 0.1f;
+                } else if (td.name.find("norm.weight") != std::string::npos) {
+                    v = 1.0f + 0.05f * v;
+                }
+                if (td.type == GGML_TYPE_F32) {
+                    ((float *) t->data)[k] = v;
+                } else {
+                    ((ggml_fp16_t *) t->data)[k] = ggml_fp32_to_fp16(v);
+                }
             }
         }
         gguf_add_tensor(out.get(), t);
@@ -1298,6 +1312,514 @@ static void test_fit_with_dspark(const std::vector<ggml_backend_dev_t> & devs, c
     printf("  [PASS] test_fit_with_dspark (%s)\n", dev_name);
 }
 
+// Test 6: 4-die TP4 (-sm tensor) parity vs CPU ground truth for Ling-3.3-flash CSA + KDA + M-RoPE,
+// covering full-GPU TP4, partial-CPU MoE (-ncmoe / tensor override), rs_replay=true rollback,
+// and past-indexer_top_k sparse selection.
+static void test_tp4_meta_parity(const std::vector<ggml_backend_dev_t> & all_gpu_devs) {
+    if (all_gpu_devs.size() < 2) {
+        printf("[TEST 6] TP4 Meta parity skipped (need >= 2 GPU devices, found %zu)\n", all_gpu_devs.size());
+        return;
+    }
+    printf("[TEST 6] Ling-3.3-flash -sm tensor (%zu-die Meta) parity vs CPU...\n", all_gpu_devs.size());
+
+    ling33_dims d;
+    d.n_head       = 8; // >= 2 heads/die across 4 dies
+    d.head_dim_kda = 128;
+    d.n_embd       = 256;
+    d.n_ff         = 256;
+    d.n_ff_exp     = 256;
+    d.n_ff_shexp   = 256;
+    d.n_expert     = 8;
+    d.n_expert_used = 2;
+    d.n_layer      = 2; // layer 0: KDA dense, layer 1: CSA MLA MoE
+    d.idx_top_k    = 12;
+    const scoped_temp_file f_main(write_ling33_main_file(d, "tp4-main"));
+
+    const std::vector<ggml_backend_dev_t> cpu_devs = {
+        ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)
+    };
+    llama_model_params mp_cpu = llama_model_default_params();
+    mp_cpu.n_gpu_layers = 0;
+    std::vector<ggml_backend_dev_t> cpu_devs_z = { cpu_devs[0], nullptr };
+    mp_cpu.devices = cpu_devs_z.data();
+    llama_model_ptr m_cpu(llama_model_load_from_file(f_main.path.c_str(), mp_cpu));
+    GGML_ASSERT(m_cpu != nullptr);
+
+    std::vector<ggml_backend_dev_t> tp_devs = all_gpu_devs;
+    tp_devs.push_back(nullptr);
+
+    auto load_tp = [&](bool partial_cpu_moe) {
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 99;
+        mp.split_mode   = LLAMA_SPLIT_MODE_TENSOR;
+        mp.devices      = tp_devs.data();
+        static const llama_model_tensor_buft_override ovs[2] = {
+            { "blk\\.1\\.ffn_.*_exps\\.weight", ggml_backend_cpu_buffer_type() },
+            { nullptr, nullptr },
+        };
+        if (partial_cpu_moe) {
+            mp.tensor_buft_overrides = ovs;
+        }
+        llama_model_ptr m(llama_model_load_from_file(f_main.path.c_str(), mp));
+        GGML_ASSERT(m != nullptr);
+        return m;
+    };
+
+    auto m_tp_full    = load_tp(false);
+    auto m_tp_partial = load_tp(true);
+
+    auto make_ctx = [&](llama_model * m, bool rs_replay) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = d.n_ctx;
+        cp.n_batch         = 64;
+        cp.n_ubatch        = 64;
+        cp.n_seq_max       = 2;
+        cp.kv_unified      = true;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_rs_seq        = rs_replay ? 8 : 0;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        llama_context_ptr c(llama_init_from_model(m, cp));
+        GGML_ASSERT(c != nullptr);
+        return c;
+    };
+
+    // 20-token prefix (past idx_top_k=12) + 4 single-token decode steps (including KDA state evolution)
+    std::vector<mrope_entry> prefix;
+    for (int i = 0; i < 20; ++i) {
+        prefix.push_back({ 10 + (i % 100), text_pos(i), {0}, i == 19 });
+    }
+
+    for (bool rs_replay : { false, true }) {
+        auto c_cpu  = make_ctx(m_cpu.get(), rs_replay);
+        auto c_full = make_ctx(m_tp_full.get(), rs_replay);
+        auto c_part = make_ctx(m_tp_partial.get(), rs_replay);
+
+        decode_entries(c_cpu.get(),  prefix);
+        decode_entries(c_full.get(), prefix);
+        decode_entries(c_part.get(), prefix);
+
+        const auto lc_pp = get_logits_vec(c_cpu.get(),  19, d.n_vocab);
+        const auto lf_pp = get_logits_vec(c_full.get(), 19, d.n_vocab);
+        const auto lp_pp = get_logits_vec(c_part.get(), 19, d.n_vocab);
+        const double nmse_full_pp = calc_nmse(lc_pp, lf_pp);
+        const double nmse_part_pp = calc_nmse(lc_pp, lp_pp);
+
+        for (int step = 0; step < 4; ++step) {
+            std::vector<mrope_entry> tok = { { 40 + step, text_pos(20 + step), {0}, true } };
+            decode_entries(c_cpu.get(),  tok);
+            decode_entries(c_full.get(), tok);
+            decode_entries(c_part.get(), tok);
+        }
+        const auto lc_tg = get_logits_vec(c_cpu.get(),  0, d.n_vocab);
+        const auto lf_tg = get_logits_vec(c_full.get(), 0, d.n_vocab);
+        const auto lp_tg = get_logits_vec(c_part.get(), 0, d.n_vocab);
+        const double nmse_full_tg = calc_nmse(lc_tg, lf_tg);
+        const double nmse_part_tg = calc_nmse(lc_tg, lp_tg);
+
+        printf("  rs_replay=%d: full TP4 pp NMSE=%.3e tg NMSE=%.3e | partial-CPU-MoE TP4 pp NMSE=%.3e tg NMSE=%.3e\n",
+                (int) rs_replay, nmse_full_pp, nmse_full_tg, nmse_part_pp, nmse_part_tg);
+        GGML_ASSERT(nmse_full_pp < 1e-4);
+        GGML_ASSERT(nmse_full_tg < 1e-4);
+        GGML_ASSERT(nmse_part_pp < 1e-4);
+        GGML_ASSERT(nmse_part_tg < 1e-4);
+    }
+
+    printf("  [PASS] test_tp4_meta_parity\n");
+}
+
+// Test 7: Opt 4 (KDA graph fusion) + Opt 5A (C3 below-bound skip) + Opt 5B (direct src[8] sparse FA)
+// Verifies reversible toggles, exact log/dispatch activation (c3_stats skip_below vs sparse_ref),
+// multi-token image non-contiguous guard, and parity vs CPU on 1-die Metal and 4-die TP4 Meta.
+static void test_opt4_opt5_parity_and_guards(const std::vector<ggml_backend_dev_t> & all_gpu_devs) {
+    if (all_gpu_devs.empty()) {
+        printf("[TEST 7] opt4/opt5 parity & guards: SKIP (no GPU)\n");
+        return;
+    }
+    printf("[TEST 7] opt4 (KDA fusion) + opt5A (C3 skip) + opt5B (direct src[8] sparse FA)...\n");
+
+    struct scoped_env {
+        std::string key;
+        bool had = false;
+        std::string prev;
+        scoped_env(const char * k, const char * v) : key(k) {
+            if (const char * p = std::getenv(k)) { had = true; prev = p; }
+            if (v) { setenv(k, v, 1); } else { unsetenv(k); }
+        }
+        ~scoped_env() {
+            if (had) { setenv(key.c_str(), prev.c_str(), 1); } else { unsetenv(key.c_str()); }
+        }
+    };
+
+    ling33_dims d;
+    d.n_layer   = 2;
+    d.n_head    = 8;
+    d.idx_top_k = 12; // 3 pools of 4
+    d.n_ctx     = 256;
+    const scoped_temp_file f_main(write_ling33_main_file(d, "opt45", /* q8_kda */ false));
+    const scoped_temp_file f_q8(write_ling33_main_file(d, "opt45q8", /* q8_kda */ true));
+
+    const std::vector<ggml_backend_dev_t> cpu_devs = {
+        ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)
+    };
+    const std::vector<ggml_backend_dev_t> gpu1_devs = { all_gpu_devs[0] };
+
+    auto m_cpu  = load_model_file(f_main.path, cpu_devs);
+    auto m_gpu1 = load_model_file(f_main.path, gpu1_devs);
+
+    auto make_ctx = [&](llama_model * m, bool unified = false) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = d.n_ctx;
+        cp.n_batch         = 64;
+        cp.n_ubatch        = 64;
+        cp.n_seq_max       = unified ? 2 : 1;
+        cp.kv_unified      = unified;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        llama_context_ptr c(llama_init_from_model(m, cp));
+        GGML_ASSERT(c != nullptr);
+        return c;
+    };
+
+    // 7a. Opt 5A C3 below-bound skip: 10 contiguous text tokens (2 pools <= top_pools=3)
+    std::vector<mrope_entry> short_text;
+    for (int i = 0; i < 10; ++i) {
+        short_text.push_back({ 10 + i, text_pos(i), {0}, i == 9 });
+    }
+    {
+        scoped_env e_stats("TOSH_C3_STATS", "1");
+        scoped_env e_c3_on("TOSH_BAILINGMOE3_C3_DISABLE", nullptr);
+        g_captured_logs.clear();
+        g_capture_logs = true;
+        auto c_on = make_ctx(m_gpu1.get());
+        decode_entries(c_on.get(), short_text);
+        g_capture_logs = false;
+        const std::string logs_on = g_captured_logs;
+        GGML_ASSERT(logs_on.find("model=bailingmoe3") != std::string::npos);
+        GGML_ASSERT(logs_on.find("path=skip_below") != std::string::npos);
+        const auto l_c3_on = get_logits_vec(c_on.get(), 9, d.n_vocab);
+
+        scoped_env e_c3_off("TOSH_BAILINGMOE3_C3_DISABLE", "1");
+        g_captured_logs.clear();
+        g_capture_logs = true;
+        auto c_off = make_ctx(m_gpu1.get());
+        decode_entries(c_off.get(), short_text);
+        g_capture_logs = false;
+        const std::string logs_off = g_captured_logs;
+        GGML_ASSERT(logs_off.find("reason=bailingmoe3_c3_disabled") != std::string::npos);
+        GGML_ASSERT(logs_off.find("path=sparse_ref") != std::string::npos);
+        const auto l_c3_off = get_logits_vec(c_off.get(), 9, d.n_vocab);
+
+        auto c_cpu = make_ctx(m_cpu.get());
+        decode_entries(c_cpu.get(), short_text);
+        const auto l_cpu = get_logits_vec(c_cpu.get(), 9, d.n_vocab);
+
+        const double nmse_on_off = calc_nmse(l_c3_off, l_c3_on);
+        const double nmse_on_cpu = calc_nmse(l_cpu, l_c3_on);
+        printf("  7a C3 below-bound skip: ON vs OFF NMSE=%.3e | ON vs CPU NMSE=%.3e\n", nmse_on_off, nmse_on_cpu);
+        GGML_ASSERT(nmse_on_off < 1e-5);
+        GGML_ASSERT(nmse_on_cpu < 1e-5);
+    }
+
+    // 7b. Opt 5A guard: multi-token image sequence below idx_top_k MUST NOT skip (sq.contiguous == false)
+    {
+        std::vector<mrope_entry> short_img;
+        short_img.push_back({ 1, text_pos(0), {0}, true });
+        for (int i = 0; i < 6; ++i) {
+            short_img.push_back({ (llama_token) (10 + i), ling3vl_img_pos(1, 3, 2, i), {0}, true });
+        }
+        short_img.push_back({ 2, text_pos(2), {0}, true });
+
+        scoped_env e_stats("TOSH_C3_STATS", "1");
+        scoped_env e_c3_on("TOSH_BAILINGMOE3_C3_DISABLE", nullptr);
+        g_captured_logs.clear();
+        g_capture_logs = true;
+        auto c_img = make_ctx(m_gpu1.get());
+        decode_entries(c_img.get(), short_img);
+        g_capture_logs = false;
+        const std::string logs_img = g_captured_logs;
+        GGML_ASSERT(logs_img.find("path=skip_below") == std::string::npos);
+        GGML_ASSERT(logs_img.find("path=sparse_ref") != std::string::npos);
+
+        auto c_cpu = make_ctx(m_cpu.get());
+        decode_entries(c_cpu.get(), short_img);
+        double nmse_img_max = 0.0;
+        for (int32_t ti = 0; ti < (int32_t) short_img.size(); ++ti) {
+            nmse_img_max = std::max(nmse_img_max, calc_nmse(
+                    get_logits_vec(c_cpu.get(), ti, d.n_vocab),
+                    get_logits_vec(c_img.get(), ti, d.n_vocab)));
+        }
+        printf("  7b C3 image non-contiguous guard: path=sparse_ref verified, max_NMSE(all %zu tok)=%.3e\n",
+                short_img.size(), nmse_img_max);
+        GGML_ASSERT(nmse_img_max < 1e-5);
+    }
+
+    // 7c. Opt 4 (KDA fusion, Q8_0 4-way MUL_MAT_MULTI + raw_mode=2 + l2q/l2k + CONVOLVE_SILU_DEC + NORM_MUL_GATED)
+    //     + Opt 5B (direct src[8] sparse FA past idx_top_k=12): 24 prefill + T=4 verify chunk + 4 decode steps.
+    // Requesting logits on all 24 prefill tokens specifically verifies early tokens (0..11) where
+    // nv < n_top_pool and dead future pools MUST be masked to the n_kv sentinel (no future leak / tail dup).
+    std::vector<mrope_entry> long_text;
+    for (int i = 0; i < 24; ++i) {
+        long_text.push_back({ 10 + (i % 50), text_pos(i), {0}, true });
+    }
+    std::vector<mrope_entry> chunk4_text;
+    for (int i = 0; i < 4; ++i) {
+        chunk4_text.push_back({ 20 + i, text_pos(24 + i), {0}, true });
+    }
+    struct seq_out {
+        std::vector<float> pp;
+        std::vector<float> t4;
+        std::vector<float> tg;
+    };
+    auto run_seq = [&](llama_model * m) {
+        auto c = make_ctx(m);
+        decode_entries(c.get(), long_text);
+        seq_out out;
+        out.pp.reserve(24 * d.n_vocab);
+        for (int32_t ti = 0; ti < 24; ++ti) {
+            auto v = get_logits_vec(c.get(), ti, d.n_vocab);
+            out.pp.insert(out.pp.end(), v.begin(), v.end());
+        }
+        decode_entries(c.get(), chunk4_text);
+        out.t4.reserve(4 * d.n_vocab);
+        for (int32_t ti = 0; ti < 4; ++ti) {
+            auto v = get_logits_vec(c.get(), ti, d.n_vocab);
+            out.t4.insert(out.t4.end(), v.begin(), v.end());
+        }
+        for (int step = 0; step < 4; ++step) {
+            decode_entries(c.get(), { { 30 + step, text_pos(28 + step), {0}, true } });
+        }
+        out.tg = get_logits_vec(c.get(), 0, d.n_vocab);
+        return out;
+    };
+
+    const auto cpu_res = run_seq(m_cpu.get());
+    seq_out gpu_on, gpu_nokda, gpu_noraw, gpu_nosp;
+    {
+        scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+        scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", nullptr);
+        scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+        gpu_on = run_seq(m_gpu1.get());
+    }
+    {
+        scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", "1");
+        scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+        scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+        gpu_nokda = run_seq(m_gpu1.get());
+    }
+    {
+        scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+        scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+        scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+        gpu_noraw = run_seq(m_gpu1.get());
+    }
+    {
+        scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+        scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", nullptr);
+        scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", "1");
+        gpu_nosp = run_seq(m_gpu1.get());
+    }
+
+    const double nmse_cpu_pp   = calc_nmse(cpu_res.pp,   gpu_on.pp);
+    const double nmse_cpu_t4   = calc_nmse(cpu_res.t4,   gpu_on.t4);
+    const double nmse_cpu_tg   = calc_nmse(cpu_res.tg,   gpu_on.tg);
+    const double nmse_kda_pp   = calc_nmse(gpu_nokda.pp, gpu_on.pp);
+    const double nmse_kda_t4   = calc_nmse(gpu_nokda.t4, gpu_on.t4);
+    const double nmse_kda_tg   = calc_nmse(gpu_nokda.tg, gpu_on.tg);
+    const double nmse_raw_t4   = calc_nmse(gpu_noraw.t4, gpu_on.t4);
+    const double nmse_raw_tg   = calc_nmse(gpu_noraw.tg, gpu_on.tg);
+    const double nmse_sp_pp    = calc_nmse(gpu_nosp.pp,  gpu_on.pp);
+    const double nmse_sp_tg    = calc_nmse(gpu_nosp.tg,  gpu_on.tg);
+    printf("  7c 1-die Metal (F16): vs CPU pp=%.3e t4=%.3e tg=%.3e | KDA ON/OFF pp=%.3e t4=%.3e tg=%.3e | raw2 t4=%.3e tg=%.3e | src[8] pp=%.3e tg=%.3e\n",
+            nmse_cpu_pp, nmse_cpu_t4, nmse_cpu_tg, nmse_kda_pp, nmse_kda_t4, nmse_kda_tg, nmse_raw_t4, nmse_raw_tg, nmse_sp_pp, nmse_sp_tg);
+    GGML_ASSERT(nmse_cpu_pp < 1e-5 && nmse_cpu_t4 < 1e-5 && nmse_cpu_tg < 1e-5);
+    GGML_ASSERT(nmse_kda_pp < 1e-5 && nmse_kda_t4 < 1e-5 && nmse_kda_tg < 1e-5);
+    GGML_ASSERT(nmse_raw_t4 < 1e-5 && nmse_raw_tg < 1e-5);
+    GGML_ASSERT(nmse_sp_pp  < 1e-5 && nmse_sp_tg  < 1e-5);
+
+    // 7c-q8. 1-die Metal with Q8_0 KDA projections (exercises Q8_0 4-way MUL_MAT_MULTI + raw_mode=2 + l2q/l2k)
+    {
+        auto m_gpu1_q8 = load_model_file(f_q8.path, gpu1_devs);
+        seq_out q8_on, q8_nokda, q8_noraw;
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", nullptr);
+            q8_on = run_seq(m_gpu1_q8.get());
+        }
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", "1");
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+            q8_nokda = run_seq(m_gpu1_q8.get());
+        }
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+            q8_noraw = run_seq(m_gpu1_q8.get());
+        }
+        const double q8_kda_pp = calc_nmse(q8_nokda.pp, q8_on.pp);
+        const double q8_kda_t4 = calc_nmse(q8_nokda.t4, q8_on.t4);
+        const double q8_kda_tg = calc_nmse(q8_nokda.tg, q8_on.tg);
+        const double q8_raw_t4 = calc_nmse(q8_noraw.t4, q8_on.t4);
+        const double q8_raw_tg = calc_nmse(q8_noraw.tg, q8_on.tg);
+        printf("  7c-q8 1-die Metal (Q8_0 KDA): KDA ON/OFF pp=%.3e t4=%.3e tg=%.3e | raw2 t4=%.3e tg=%.3e\n",
+                q8_kda_pp, q8_kda_t4, q8_kda_tg, q8_raw_t4, q8_raw_tg);
+        GGML_ASSERT(q8_kda_pp < 1e-5 && q8_kda_t4 < 1e-5 && q8_kda_tg < 1e-5);
+        GGML_ASSERT(q8_raw_t4 < 1e-5 && q8_raw_tg < 1e-5);
+    }
+
+    // 7d. 4-die TP4 Meta parity for Opt 4 (F16 + Q8_0 KDA ON/OFF, raw_mode=2 ON/OFF, T=24/4/1) and direct src[8] ON/OFF vs CPU
+    if (all_gpu_devs.size() >= 2) {
+        std::vector<ggml_backend_dev_t> tp_devs = all_gpu_devs;
+        tp_devs.push_back(nullptr);
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 99;
+        mp.split_mode   = LLAMA_SPLIT_MODE_TENSOR;
+        mp.devices      = tp_devs.data();
+        llama_model_ptr m_tp(llama_model_load_from_file(f_main.path.c_str(), mp));
+        GGML_ASSERT(m_tp != nullptr);
+
+        seq_out tp_on, tp_nokda, tp_noraw, tp_nosp;
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", nullptr);
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+            tp_on = run_seq(m_tp.get());
+        }
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", "1");
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+            tp_nokda = run_seq(m_tp.get());
+        }
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+            tp_noraw = run_seq(m_tp.get());
+        }
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", nullptr);
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", "1");
+            tp_nosp = run_seq(m_tp.get());
+        }
+        const double tp_cpu_pp = calc_nmse(cpu_res.pp,  tp_on.pp);
+        const double tp_cpu_t4 = calc_nmse(cpu_res.t4,  tp_on.t4);
+        const double tp_cpu_tg = calc_nmse(cpu_res.tg,  tp_on.tg);
+        const double tp_kda_pp = calc_nmse(tp_nokda.pp, tp_on.pp);
+        const double tp_kda_t4 = calc_nmse(tp_nokda.t4, tp_on.t4);
+        const double tp_kda_tg = calc_nmse(tp_nokda.tg, tp_on.tg);
+        const double tp_raw_t4 = calc_nmse(tp_noraw.t4, tp_on.t4);
+        const double tp_raw_tg = calc_nmse(tp_noraw.tg, tp_on.tg);
+        const double tp_sp_pp  = calc_nmse(tp_nosp.pp,  tp_on.pp);
+        const double tp_sp_tg  = calc_nmse(tp_nosp.tg,  tp_on.tg);
+        printf("  7d %zu-die TP Meta (F16): vs CPU pp=%.3e t4=%.3e tg=%.3e | KDA ON/OFF pp=%.3e t4=%.3e tg=%.3e | raw2 t4=%.3e tg=%.3e | src[8] pp=%.3e tg=%.3e\n",
+                all_gpu_devs.size(), tp_cpu_pp, tp_cpu_t4, tp_cpu_tg, tp_kda_pp, tp_kda_t4, tp_kda_tg, tp_raw_t4, tp_raw_tg, tp_sp_pp, tp_sp_tg);
+        GGML_ASSERT(tp_cpu_pp < 1e-4 && tp_cpu_t4 < 1e-4 && tp_cpu_tg < 1e-4);
+        GGML_ASSERT(tp_kda_pp < 1e-5 && tp_kda_t4 < 1e-5 && tp_kda_tg < 1e-5);
+        GGML_ASSERT(tp_raw_t4 < 1e-5 && tp_raw_tg < 1e-5);
+        GGML_ASSERT(tp_sp_pp  < 1e-5 && tp_sp_tg  < 1e-5);
+
+        llama_model_ptr m_tp_q8(llama_model_load_from_file(f_q8.path.c_str(), mp));
+        GGML_ASSERT(m_tp_q8 != nullptr);
+        seq_out tpq8_on, tpq8_nokda, tpq8_noraw;
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", nullptr);
+            tpq8_on = run_seq(m_tp_q8.get());
+        }
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", "1");
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+            tpq8_nokda = run_seq(m_tp_q8.get());
+        }
+        {
+            scoped_env e1("TOSH_BAILINGMOE3_KDA_OPT_DISABLE", nullptr);
+            scoped_env e2("TOSH_KDA_RAW_GATE_DISABLE", "1");
+            tpq8_noraw = run_seq(m_tp_q8.get());
+        }
+        const double tpq8_kda_pp = calc_nmse(tpq8_nokda.pp, tpq8_on.pp);
+        const double tpq8_kda_t4 = calc_nmse(tpq8_nokda.t4, tpq8_on.t4);
+        const double tpq8_kda_tg = calc_nmse(tpq8_nokda.tg, tpq8_on.tg);
+        const double tpq8_raw_t4 = calc_nmse(tpq8_noraw.t4, tpq8_on.t4);
+        const double tpq8_raw_tg = calc_nmse(tpq8_noraw.tg, tpq8_on.tg);
+        printf("  7d-q8 %zu-die TP Meta (Q8_0 KDA): KDA ON/OFF pp=%.3e t4=%.3e tg=%.3e | raw2 t4=%.3e tg=%.3e\n",
+                all_gpu_devs.size(), tpq8_kda_pp, tpq8_kda_t4, tpq8_kda_tg, tpq8_raw_t4, tpq8_raw_tg);
+        GGML_ASSERT(tpq8_kda_pp < 1e-5 && tpq8_kda_t4 < 1e-5 && tpq8_kda_tg < 1e-5);
+        GGML_ASSERT(tpq8_raw_t4 < 1e-5 && tpq8_raw_tg < 1e-5);
+    }
+
+    // 7e. Non-unified multi-stream (-np 2, kv_unified=false, n_stream=2) parity for direct src[8] past idx_top_k=12
+    {
+        auto make_ctx_ns2 = [&](llama_model * m) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = d.n_ctx;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_seq_max       = 2;
+            cp.kv_unified      = false;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.n_threads       = 4;
+            cp.n_threads_batch = 4;
+            llama_context_ptr c(llama_init_from_model(m, cp));
+            GGML_ASSERT(c != nullptr);
+            return c;
+        };
+
+        std::vector<mrope_entry> batch_ns2;
+        for (int s = 0; s < 2; ++s) {
+            for (int i = 0; i < 16; ++i) {
+                batch_ns2.push_back({ 10 + ((i + s * 17) % 50), text_pos(i), { s }, i == 15 });
+            }
+        }
+        auto run_ns2 = [&](llama_model * m) {
+            auto c = make_ctx_ns2(m);
+            decode_entries(c.get(), batch_ns2);
+            auto l0 = get_logits_vec(c.get(), 15, d.n_vocab);
+            auto l1 = get_logits_vec(c.get(), 31, d.n_vocab);
+            for (int step = 0; step < 2; ++step) {
+                decode_entries(c.get(), {
+                    { 30 + step, text_pos(16 + step), { 0 }, true },
+                    { 40 + step, text_pos(16 + step), { 1 }, true },
+                });
+            }
+            auto t0 = get_logits_vec(c.get(), 0, d.n_vocab);
+            auto t1 = get_logits_vec(c.get(), 1, d.n_vocab);
+            l0.insert(l0.end(), l1.begin(), l1.end());
+            t0.insert(t0.end(), t1.begin(), t1.end());
+            return std::make_pair(l0, t0);
+        };
+
+        const auto [ns2_cpu_pp, ns2_cpu_tg] = run_ns2(m_cpu.get());
+        std::pair<std::vector<float>, std::vector<float>> ns2_on, ns2_off;
+        {
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", nullptr);
+            ns2_on = run_ns2(m_gpu1.get());
+        }
+        {
+            scoped_env e3("TOSH_FA_PREFILL_SPARSE_DISABLE", "1");
+            ns2_off = run_ns2(m_gpu1.get());
+        }
+        const double ns2_cpu_p = calc_nmse(ns2_cpu_pp, ns2_on.first);
+        const double ns2_cpu_t = calc_nmse(ns2_cpu_tg, ns2_on.second);
+        const double ns2_sp_p  = calc_nmse(ns2_off.first,  ns2_on.first);
+        const double ns2_sp_t  = calc_nmse(ns2_off.second, ns2_on.second);
+        printf("  7e non-unified n_stream=2 src[8]: vs CPU pp=%.3e tg=%.3e | src[8] ON/OFF pp=%.3e tg=%.3e\n",
+                ns2_cpu_p, ns2_cpu_t, ns2_sp_p, ns2_sp_t);
+        GGML_ASSERT(ns2_cpu_p < 1e-5 && ns2_cpu_t < 1e-5);
+        GGML_ASSERT(ns2_sp_p  < 1e-5 && ns2_sp_t  < 1e-5);
+    }
+
+    printf("  [PASS] test_opt4_opt5_parity_and_guards\n");
+}
+
 int main() {
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (g_capture_logs && text != nullptr) {
@@ -1314,11 +1836,14 @@ int main() {
         ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)
     };
     std::vector<ggml_backend_dev_t> gpu_devs;
+    std::vector<ggml_backend_dev_t> all_gpu_devs;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            gpu_devs.push_back(dev);
-            break;
+            all_gpu_devs.push_back(dev);
+            if (gpu_devs.empty()) {
+                gpu_devs.push_back(dev);
+            }
         }
     }
 
@@ -1334,6 +1859,8 @@ int main() {
         test_dspark_validation_and_runtime(gpu_devs, "Metal");
         test_fit_with_dspark(gpu_devs, "Metal");
     }
+    test_tp4_meta_parity(all_gpu_devs);
+    test_opt4_opt5_parity_and_guards(all_gpu_devs);
 
     llama_backend_free();
     printf("ALL test-ling33 CHECKS PASSED!\n");

@@ -496,6 +496,7 @@ static std::string var_to_str(ggml_scale_mode mode) {
 #define VARS_TO_STR18(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r) VAR_TO_STR(a) + "," + VARS_TO_STR17(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r)
 #define VARS_TO_STR19(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s) VAR_TO_STR(a) + "," + VARS_TO_STR18(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s)
 #define VARS_TO_STR20(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t) VAR_TO_STR(a) + "," + VARS_TO_STR19(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
+#define VARS_TO_STR21(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u) VAR_TO_STR(a) + "," + VARS_TO_STR20(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
 
 // accept FLT_MAX as infinity
 static bool isinf_or_max(float f) {
@@ -11297,6 +11298,7 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 // GGML_OP_FLASH_ATTN_EXT with direct sparse top_k index list (src[8])
 struct test_flash_attn_ext_top_k : public test_case {
     const int64_t hs;
+    const int64_t hs_v;
     const int64_t nh;
     const int64_t gqa;
     const int64_t kv;
@@ -11318,7 +11320,7 @@ struct test_flash_attn_ext_top_k : public test_case {
     const int64_t q_head_padding;
 
     std::string vars() override {
-        return VARS_TO_STR20(hs, nh, gqa, kv, top_k, nb, n_stream, top_k_streams, mask, mask_heads,
+        return VARS_TO_STR21(hs, hs_v, nh, gqa, kv, top_k, nb, n_stream, top_k_streams, mask, mask_heads,
                              mask_padded, sinks, logit_softcap, mask_row, poison_masked, type_KV,
                              permute, kv_view, v_is_view_of_k, q_head_padding);
     }
@@ -11335,8 +11337,8 @@ struct test_flash_attn_ext_top_k : public test_case {
                               ggml_type type_KV = GGML_TYPE_F16,
                               std::array<int32_t, 4> permute = {0, 1, 2, 3},
                               bool kv_view = true, bool v_is_view_of_k = false,
-                              int64_t q_head_padding = 0)
-        : hs(hs), nh(nh), gqa(gqa), kv(kv), top_k(top_k), nb(nb), n_stream(n_stream),
+                              int64_t q_head_padding = 0, int64_t hs_v = -1)
+        : hs(hs), hs_v(hs_v > 0 ? hs_v : hs), nh(nh), gqa(gqa), kv(kv), top_k(top_k), nb(nb), n_stream(n_stream),
           top_k_streams(top_k_streams > 0 ? top_k_streams : n_stream), mask(mask),
           mask_heads(mask_heads), mask_padded(mask_padded), sinks(sinks),
           logit_softcap(logit_softcap), mask_row(mask_row), poison_masked(poison_masked),
@@ -11376,9 +11378,9 @@ struct test_flash_attn_ext_top_k : public test_case {
 
         ggml_tensor * v = nullptr;
         if (v_is_view_of_k) {
-            v = ggml_view_4d(ctx, k, hs, kv, nh, n_stream, k->nb[1], k->nb[2], k->nb[3], 0);
+            v = ggml_view_4d(ctx, k, hs_v, kv, nh, n_stream, k->nb[1], k->nb[2], k->nb[3], 0);
         } else {
-            v = create_permuted(type_KV, hs, kv, nh, n_stream, kv_view);
+            v = create_permuted(type_KV, hs_v, kv, nh, n_stream, kv_view);
         }
         ggml_set_name(v, "v");
 
@@ -11464,12 +11466,12 @@ struct test_flash_attn_ext_top_k : public test_case {
         // Poison the always-masked KV row with NaN in F16 caches to catch mask-leak bugs.
         if (poison_masked && mask && poison_row >= 0 && type_KV == GGML_TYPE_F16) {
             const uint16_t f16_nan = 0x7e00u;
-            std::vector<uint16_t> nan_row((size_t) hs, f16_nan);
             for (const char * nm : { "k", "v" }) {
                 ggml_tensor * kv_t = ggml_get_tensor(ctx, nm);
                 if (!kv_t) {
                     continue;
                 }
+                std::vector<uint16_t> nan_row((size_t) kv_t->ne[0], f16_nan);
                 for (int64_t i3 = 0; i3 < kv_t->ne[3]; ++i3) {
                     for (int64_t i2 = 0; i2 < kv_t->ne[2]; ++i2) {
                         const size_t offs = (size_t) (i3*kv_t->nb[3] + i2*kv_t->nb[2] + poison_row*kv_t->nb[1]);
@@ -16375,6 +16377,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  1, true,  true,  30.0f, true,  true));
     test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  1, false, false,  0.0f, false, true, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 4));
     test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4, 1024,  257,  17, 1, 1, true,  1, false, false,  0.0f, false, true, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0));
+    // direct sparse-index-list FA (src[8] = top_k, wave64 DK=576/DV=512 F16 K/V + MLA v_is_view_of_k)
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1, 16, 4096, 2051,  64, 1, 1, false, 1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1, 16, 4096, 2051,   1, 1, 1, false, 1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1, 64, 4096, 2051,   5, 1, 1, false, 1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1,  1,  512,    1,   7, 1, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1,  3,  512,   13,   7, 1, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1, 16, 1024,  257,  17, 1, 1, true,  2, false, true,  30.0f, true,  true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  0, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 2,  5, 1024,  257,  17, 2, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(576, 1, 16, 1024,  257,  17, 1, 1, true,  1, false, false,  0.0f, false, true,  GGML_TYPE_F16, {0, 2, 1, 3}, true, true,  4, 512));
     // fallback / unsupported guard checks (cleanly refused on Metal, pass on CPU)
     test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 1,  4,  512,   64,   7, 1, 1, true,  1, false, false,  0.0f, false, false, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 4));
     test_cases.emplace_back(new test_flash_attn_ext_top_k(128, 1,  4,  512,   64,   7, 1));

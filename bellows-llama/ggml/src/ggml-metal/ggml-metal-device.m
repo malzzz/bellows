@@ -3793,7 +3793,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
                     return false;
                 }
-                if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 || op->ne[0] != 256) {
+                const bool sp_256 = (q->ne[0] == 256 && k->ne[0] == 256 && v->ne[0] == 256 && op->ne[0] == 256);
+                const bool sp_576 = (q->ne[0] == 576 && k->ne[0] == 576 && v->ne[0] == 512 && op->ne[0] == 512);
+                if (!sp_256 && !sp_576) {
                     return false;
                 }
                 if (q->ne[1] <= 0 || q->ne[1] >= 65536 || k->ne[1] <= 0 || k->ne[1] > INT32_MAX || k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2]) {
@@ -3802,8 +3804,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (q->ne[2] <= 0 || q->ne[2] > INT32_MAX || k->ne[2] <= 0 || (q->ne[2] % k->ne[2]) != 0) {
                     return false;
                 }
-                const int64_t gqa_sp = q->ne[2] / k->ne[2];
-                const int64_t n_q_tiles_sp = (gqa_sp + 3) / 4;
+                const int64_t bq_sp        = sp_576 ? 2 : 4;
+                const int64_t bk_sp        = sp_576 ? 4 : 8;
+                const int64_t gqa_sp       = q->ne[2] / k->ne[2];
+                const int64_t n_q_tiles_sp = (gqa_sp + bq_sp - 1) / bq_sp;
                 if (n_q_tiles_sp > INT32_MAX / q->ne[1]) {
                     return false;
                 }
@@ -3811,7 +3815,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
                 }
                 if (top_k->type != GGML_TYPE_I32 || top_k->nb[0] != sizeof(int32_t) ||
-                    top_k->ne[0] <= 0 || top_k->ne[0] > INT32_MAX - 7 ||
+                    top_k->ne[0] <= 0 || top_k->ne[0] > INT32_MAX - (bk_sp - 1) ||
                     top_k->ne[1] != q->ne[1] || top_k->ne[2] != 1 ||
                     top_k->ne[3] <= 0 || (q->ne[3] % top_k->ne[3]) != 0) {
                     return false;
