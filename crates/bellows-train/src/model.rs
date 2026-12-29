@@ -7,7 +7,9 @@ use burn::tensor::activation::{gelu, softmax};
 use burn::tensor::{Bool, Device, Gradients, Int, Tensor, TensorData};
 
 use crate::config::ModelConfig;
-use crate::metal_linear::linear_forward;
+use crate::metal_linear::{
+    MetalOpMode, attn_accel_mode, bellows_causal_attn_tensor, embedding_forward, linear_forward,
+};
 use crate::rng::SeededRng;
 
 /// Precomputed device-resident causal mask and position IDs so training and eval steps
@@ -94,15 +96,18 @@ impl CausalSelfAttention {
         let dh = self.d_head;
         debug_assert_eq!(d, h * dh);
 
-        let q = linear_forward(&self.w_q, x.clone())
-            .reshape([b, t, h, dh])
-            .swap_dims(1, 2);
-        let k = linear_forward(&self.w_k, x.clone())
-            .reshape([b, t, h, dh])
-            .swap_dims(1, 2);
-        let v = linear_forward(&self.w_v, x)
-            .reshape([b, t, h, dh])
-            .swap_dims(1, 2);
+        let q_lin = linear_forward(&self.w_q, x.clone());
+        let k_lin = linear_forward(&self.w_k, x.clone());
+        let v_lin = linear_forward(&self.w_v, x);
+
+        if attn_accel_mode() == MetalOpMode::Metal && matches!(dh, 16 | 32 | 64) {
+            let ctx = bellows_causal_attn_tensor(q_lin, k_lin, v_lin, h);
+            return linear_forward(&self.w_o, ctx);
+        }
+
+        let q = q_lin.reshape([b, t, h, dh]).swap_dims(1, 2);
+        let k = k_lin.reshape([b, t, h, dh]).swap_dims(1, 2);
+        let v = v_lin.reshape([b, t, h, dh]).swap_dims(1, 2);
 
         let scale = 1.0_f32 / (dh as f32).sqrt();
         let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale);
@@ -556,7 +561,7 @@ impl CausalLm {
             self.config.max_seq_len
         );
 
-        let tok_h = self.tok_emb.forward(input_ids);
+        let tok_h = embedding_forward(&self.tok_emb, input_ids);
         let pos_h = self.pos_emb.forward(cache.pos_ids_for(t));
         let mut x = tok_h + pos_h;
 

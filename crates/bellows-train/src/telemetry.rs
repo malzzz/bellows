@@ -10,8 +10,8 @@ pub use bellows_hw::{
 };
 
 use crate::metal_linear::{
-    ensure_wgpu_metal_interop, linear_accel_mode, mps_linear_compiled,
-    wgpu_metal_interop_registered,
+    attn_accel_mode, bias_grad_accel_mode, emb_bwd_accel_mode, ensure_wgpu_metal_interop,
+    linear_accel_mode, mps_linear_compiled, skip_empty_submits, wgpu_metal_interop_registered,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +26,14 @@ pub struct DeviceProbeInfo {
     pub mps_linear_compiled: bool,
     #[serde(default)]
     pub linear_accel_mode: String,
+    #[serde(default)]
+    pub attn_accel_mode: String,
+    #[serde(default)]
+    pub bias_grad_accel_mode: String,
+    #[serde(default)]
+    pub emb_bwd_accel_mode: String,
+    #[serde(default)]
+    pub skip_empty_submits: bool,
     #[serde(default)]
     pub wgpu_metal_interop_registered: bool,
     pub backend_name: String,
@@ -129,6 +137,10 @@ pub fn probe_device(device: &Device, mode: &str, index: Option<usize>) -> Device
         metal_enabled: cfg!(feature = "metal"),
         mps_linear_compiled: mps_linear_compiled(),
         linear_accel_mode: linear_accel_mode().as_str().to_string(),
+        attn_accel_mode: attn_accel_mode().as_str().to_string(),
+        bias_grad_accel_mode: bias_grad_accel_mode().as_str().to_string(),
+        emb_bwd_accel_mode: emb_bwd_accel_mode().as_str().to_string(),
+        skip_empty_submits: skip_empty_submits(),
         wgpu_metal_interop_registered: (mode == "wgpu")
             .then_some(index)
             .flatten()

@@ -43,6 +43,8 @@ impl Default for super::CommandState {
             vertex_buffer_size_map: Default::default(),
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
+            compute_dispatches: 0,
+            blit_ops: 0,
         }
     }
 }
@@ -526,6 +528,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
         self.raw_cmd_buf = Some(raw);
+        self.state.compute_dispatches = 0;
+        self.state.blit_ops = 0;
 
         Ok(())
     }
@@ -542,6 +546,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             encoder.endEncoding();
         }
         self.state.pending_timer_queries.clear();
+        self.state.compute_dispatches = 0;
+        self.state.blit_ops = 0;
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -566,9 +572,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.compute.is_none());
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
+        let compute_dispatches = self.state.compute_dispatches;
+        let blit_ops = self.state.blit_ops;
+        self.state.compute_dispatches = 0;
+        self.state.blit_ops = 0;
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
             queue_shared: Arc::clone(&self.queue_shared),
+            compute_dispatches,
+            blit_ops,
         })
     }
 
@@ -592,6 +604,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
+        self.state.blit_ops = self.state.blit_ops.saturating_add(1);
         let encoder = self.enter_blit();
         encoder.fillBuffer_range_value(&buffer.raw, conv::map_range(&range), 0);
     }
@@ -606,6 +619,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     {
         let encoder = self.enter_blit();
         for copy in regions {
+            self.state.blit_ops = self.state.blit_ops.saturating_add(1);
             unsafe {
                 encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                     &src.raw,
@@ -1804,6 +1818,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
         if count[0] > 0 && count[1] > 0 && count[2] > 0 {
+            self.state.compute_dispatches = self.state.compute_dispatches.saturating_add(1);
             let encoder = self.state.compute.as_ref().unwrap();
             let raw_count = MTLSize {
                 width: count[0] as usize,
@@ -1822,6 +1837,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         buffer: &super::Buffer,
         offset: wgt::BufferAddress,
     ) {
+        self.state.compute_dispatches = self.state.compute_dispatches.saturating_add(1);
         let encoder = self.state.compute.as_ref().unwrap();
         unsafe {
             encoder

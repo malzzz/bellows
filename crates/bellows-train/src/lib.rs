@@ -6,6 +6,7 @@ pub mod data;
 pub mod gemm_bench;
 pub mod generate;
 pub mod metal_linear;
+pub mod metal_trace;
 pub mod model;
 pub mod optim;
 pub mod rng;

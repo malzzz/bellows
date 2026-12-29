@@ -532,6 +532,7 @@ impl GlobalClipAdamW {
         };
         let global_norm_clip_ms = global_norm_ms + clip_scale_ms;
 
+        crate::metal_trace::set_trace_phase(crate::metal_trace::TracePhase::AdamW);
         let adamw_t0 = Instant::now();
         let mut grad_iter = extracted.into_iter();
         let lr = self.config.lr;

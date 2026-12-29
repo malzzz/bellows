@@ -61,6 +61,105 @@ use parking_lot::{Condvar, Mutex, RwLock};
 #[derive(Clone, Debug)]
 pub struct Api;
 
+/// Kind of Metal command buffer submitted by `wgpu-hal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MetalCbKind {
+    Work = 0,
+    EmptySignal = 1,
+    Wait = 2,
+}
+
+/// CPU-side metadata recorded immediately before committing a Metal command buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct MetalCbPreCommit {
+    pub kind: MetalCbKind,
+    pub cb_index_in_submit: u32,
+    pub cb_count_in_submit: u32,
+    pub compute_dispatches: u32,
+    pub blit_ops: u32,
+    pub cpu_pre_commit_s: f64,
+}
+
+/// Hardware completion timestamps recorded when a Metal command buffer finishes.
+#[derive(Clone, Copy, Debug)]
+pub struct MetalCbComplete {
+    pub seq_id: u64,
+    pub kernel_start_s: f64,
+    pub kernel_end_s: f64,
+    pub gpu_start_s: f64,
+    pub gpu_end_s: f64,
+    pub status: u64,
+}
+
+/// Opt-in trace hooks for Metal command buffers (zero overhead when uninstalled).
+#[derive(Clone, Copy)]
+pub struct MetalCbTraceHooks {
+    pub on_pre_commit: fn(MetalCbPreCommit) -> u64,
+    pub on_post_commit: fn(u64, f64),
+    pub on_complete: fn(MetalCbComplete),
+}
+
+impl fmt::Debug for MetalCbTraceHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalCbTraceHooks").finish_non_exhaustive()
+    }
+}
+
+static METAL_TRACE_ENABLED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static METAL_TRACE_HOOKS: RwLock<Option<MetalCbTraceHooks>> = RwLock::new(None);
+static METAL_TRACE_TIMER: OnceLock<time::PresentationTimer> = OnceLock::new();
+
+/// Current monotonic host timestamp in seconds matching Metal's `GPUStartTime`/`GPUEndTime`.
+pub fn metal_trace_now_s() -> f64 {
+    let timer = METAL_TRACE_TIMER.get_or_init(time::PresentationTimer::new);
+    (timer.get_timestamp_ns() as f64) * 1e-9
+}
+
+/// Install or remove the global Metal command-buffer trace hooks.
+pub fn set_metal_cb_trace_hooks(hooks: Option<MetalCbTraceHooks>) {
+    let enabled = hooks.is_some();
+    *METAL_TRACE_HOOKS.write() = hooks;
+    METAL_TRACE_ENABLED.store(enabled, atomic::Ordering::Release);
+}
+
+#[inline]
+fn active_metal_trace_hooks() -> Option<MetalCbTraceHooks> {
+    if !METAL_TRACE_ENABLED.load(atomic::Ordering::Acquire) {
+        return None;
+    }
+    *METAL_TRACE_HOOKS.read()
+}
+
+fn attach_metal_cb_trace(
+    hooks: MetalCbTraceHooks,
+    raw: &ProtocolObject<dyn MTLCommandBuffer>,
+    info: MetalCbPreCommit,
+) -> u64 {
+    let seq_id = (hooks.on_pre_commit)(info);
+    let on_complete = hooks.on_complete;
+    let block = block2::RcBlock::new(
+        move |cb_ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            let cb_ref = unsafe { cb_ptr.as_ref() };
+            let kernel_start_s: f64 = unsafe { objc2::msg_send![cb_ref, kernelStartTime] };
+            let kernel_end_s: f64 = unsafe { objc2::msg_send![cb_ref, kernelEndTime] };
+            let gpu_start_s: f64 = unsafe { objc2::msg_send![cb_ref, GPUStartTime] };
+            let gpu_end_s: f64 = unsafe { objc2::msg_send![cb_ref, GPUEndTime] };
+            let status = cb_ref.status().0 as u64;
+            on_complete(MetalCbComplete {
+                seq_id,
+                kernel_start_s,
+                kernel_end_s,
+                gpu_start_s,
+                gpu_end_s,
+                status,
+            });
+        },
+    );
+    unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+    seq_id
+}
+
 type ResourceIndex = u32;
 
 impl crate::Api for Api {
@@ -685,6 +784,7 @@ impl crate::Queue for Queue {
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         autoreleasepool(|_| {
+            let trace_hooks = active_metal_trace_hooks();
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
             //
@@ -730,7 +830,24 @@ impl crate::Queue for Queue {
                             .fetch_add(1, atomic::Ordering::AcqRel);
                         wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
                     }
+                    let wait_seq = trace_hooks.map(|hooks| {
+                        attach_metal_cb_trace(
+                            hooks,
+                            &wait_cb,
+                            MetalCbPreCommit {
+                                kind: MetalCbKind::Wait,
+                                cb_index_in_submit: 0,
+                                cb_count_in_submit: 1,
+                                compute_dispatches: 0,
+                                blit_ops: 0,
+                                cpu_pre_commit_s: metal_trace_now_s(),
+                            },
+                        )
+                    });
                     wait_cb.commit();
+                    if let (Some(hooks), Some(seq_id)) = (trace_hooks, wait_seq) {
+                        (hooks.on_post_commit)(seq_id, metal_trace_now_s());
+                    }
                 }
             }
 
@@ -781,8 +898,26 @@ impl crate::Queue for Queue {
                 }
             };
 
-            for cmd_buffer in command_buffers {
+            let total_cbs = command_buffers.len() as u32;
+            for (cb_idx, cmd_buffer) in command_buffers.iter().enumerate() {
+                let seq_id = trace_hooks.map(|hooks| {
+                    attach_metal_cb_trace(
+                        hooks,
+                        &cmd_buffer.raw,
+                        MetalCbPreCommit {
+                            kind: MetalCbKind::Work,
+                            cb_index_in_submit: cb_idx as u32,
+                            cb_count_in_submit: total_cbs,
+                            compute_dispatches: cmd_buffer.compute_dispatches,
+                            blit_ops: cmd_buffer.blit_ops,
+                            cpu_pre_commit_s: metal_trace_now_s(),
+                        },
+                    )
+                });
                 cmd_buffer.raw.commit();
+                if let (Some(hooks), Some(seq_id)) = (trace_hooks, seq_id) {
+                    (hooks.on_post_commit)(seq_id, metal_trace_now_s());
+                }
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
                 // set, so update the counter.
@@ -794,7 +929,24 @@ impl crate::Queue for Queue {
             }
 
             if let Some(raw) = extra_command_buffer {
+                let seq_id = trace_hooks.map(|hooks| {
+                    attach_metal_cb_trace(
+                        hooks,
+                        &raw,
+                        MetalCbPreCommit {
+                            kind: MetalCbKind::EmptySignal,
+                            cb_index_in_submit: 0,
+                            cb_count_in_submit: 0,
+                            compute_dispatches: 0,
+                            blit_ops: 0,
+                            cpu_pre_commit_s: metal_trace_now_s(),
+                        },
+                    )
+                });
                 raw.commit();
+                if let (Some(hooks), Some(seq_id)) = (trace_hooks, seq_id) {
+                    (hooks.on_post_commit)(seq_id, metal_trace_now_s());
+                }
             }
             Ok(())
         })
@@ -1351,6 +1503,9 @@ struct CommandState {
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
+
+    compute_dispatches: u32,
+    blit_ops: u32,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must
@@ -1379,6 +1534,8 @@ unsafe impl Sync for CommandEncoder {}
 pub struct CommandBuffer {
     raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     queue_shared: Arc<QueueShared>,
+    compute_dispatches: u32,
+    blit_ops: u32,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}

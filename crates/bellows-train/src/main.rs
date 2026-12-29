@@ -15,7 +15,10 @@ use bellows_train::data::ByteDataset;
 use bellows_train::gemm_bench::run_burn_gemm_benchmark;
 use bellows_train::generate::generate_greedy;
 use bellows_train::metal_linear::{
-    LinearAccelMode, linear_accel_mode_from_env, set_linear_accel_mode,
+    LinearAccelMode, MetalOpMode, attn_accel_mode_from_env, bias_grad_accel_mode_from_env,
+    emb_bwd_accel_mode_from_env, linear_accel_mode_from_env, set_attn_accel_mode,
+    set_bias_grad_accel_mode, set_emb_bwd_accel_mode, set_linear_accel_mode,
+    set_skip_empty_submits, skip_empty_submits_from_env,
 };
 use bellows_train::model::{CausalLm, CausalRuntimeCache};
 #[cfg(feature = "metal")]
@@ -30,6 +33,10 @@ struct CliArgs {
     cmd: String,
     backend: String,
     linear_backend: Option<String>,
+    attn_backend: Option<String>,
+    bias_grad_backend: Option<String>,
+    emb_bwd_backend: Option<String>,
+    skip_empty_submits: bool,
     gpu_index: usize,
     out_dir: Option<PathBuf>,
     out_file: Option<PathBuf>,
@@ -59,6 +66,8 @@ struct CliArgs {
     group: Option<String>,
     warmup_iters: Option<usize>,
     bench_iters: Option<usize>,
+    metal_trace: Option<PathBuf>,
+    metal_trace_steps: Option<usize>,
 }
 
 fn gpu_index_from_env() -> Result<usize, String> {
@@ -80,6 +89,10 @@ fn parse_args() -> Result<CliArgs, String> {
     let cmd = it.next().ok_or_else(usage)?;
     let mut backend = "wgpu".to_string();
     let mut linear_backend = None;
+    let mut attn_backend = None;
+    let mut bias_grad_backend = None;
+    let mut emb_bwd_backend = None;
+    let mut skip_empty_submits = skip_empty_submits_from_env();
     let mut gpu_index = gpu_index_from_env()?;
     let mut out_dir = None;
     let mut out_file = None;
@@ -109,6 +122,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut group = None;
     let mut warmup_iters = None;
     let mut bench_iters = None;
+    let mut metal_trace = None;
+    let mut metal_trace_steps = None;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -116,6 +131,16 @@ fn parse_args() -> Result<CliArgs, String> {
             "--linear-backend" => {
                 linear_backend = Some(it.next().ok_or("missing value for --linear-backend")?)
             }
+            "--attn-backend" => {
+                attn_backend = Some(it.next().ok_or("missing value for --attn-backend")?)
+            }
+            "--bias-grad-backend" => {
+                bias_grad_backend = Some(it.next().ok_or("missing value for --bias-grad-backend")?)
+            }
+            "--emb-bwd-backend" => {
+                emb_bwd_backend = Some(it.next().ok_or("missing value for --emb-bwd-backend")?)
+            }
+            "--skip-empty-submits" => skip_empty_submits = true,
             "--gpu-index" => {
                 gpu_index = it
                     .next()
@@ -297,6 +322,19 @@ fn parse_args() -> Result<CliArgs, String> {
                         .map_err(|_| "invalid --bench-iters")?,
                 );
             }
+            "--metal-trace" => {
+                metal_trace = Some(PathBuf::from(
+                    it.next().ok_or("missing value for --metal-trace")?,
+                ));
+            }
+            "--metal-trace-steps" => {
+                metal_trace_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --metal-trace-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --metal-trace-steps")?,
+                );
+            }
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
@@ -306,6 +344,10 @@ fn parse_args() -> Result<CliArgs, String> {
         cmd,
         backend,
         linear_backend,
+        attn_backend,
+        bias_grad_backend,
+        emb_bwd_backend,
+        skip_empty_submits,
         gpu_index,
         out_dir,
         out_file,
@@ -335,6 +377,8 @@ fn parse_args() -> Result<CliArgs, String> {
         group,
         warmup_iters,
         bench_iters,
+        metal_trace,
+        metal_trace_steps,
     })
 }
 
@@ -357,6 +401,10 @@ Commands:
 Options:
   --backend <wgpu|metal|flex> Backend (default: wgpu; metal requires --features metal)
   --linear-backend <MODE>     Linear GEMM backend: stock, mps, mps-splitk (default: env BELLOWS_LINEAR_BACKEND or stock)
+  --attn-backend <MODE>       Causal attention backend: stock, metal (default: env BELLOWS_ATTN_BACKEND or stock)
+  --bias-grad-backend <MODE>  Linear bias grad backend: stock, metal (default: env BELLOWS_BIAS_GRAD_BACKEND or stock)
+  --emb-bwd-backend <MODE>    Token embedding backward backend: stock, metal (default: env BELLOWS_EMB_BWD_BACKEND or stock)
+  --skip-empty-submits        Ablation: omit wgpu empty submit([]) fences around Metal CBs (default: false)
   --gpu-index <N>             Discrete GPU adapter index (default: env BELLOWS_TRAIN_GPU_INDEX / BELLOWS_GPU_INDEX or 0)
   --out-dir <DIR>             Output directory (default: artifacts/baseline or artifacts/overfit)
   --out <FILE>                Output JSON file path (for manifest/checks/bench)
@@ -385,7 +433,9 @@ Options:
   --dump-dir <DIR>            Optional directory to save raw FP32 GEMM outputs for cross-backend comparison
   --group <NAME>              Filter bench-gemm cases by group name
   --warmup-iters <N>          GEMM benchmark warmup iterations (default: 5)
-  --bench-iters <N>           GEMM benchmark measured iterations (default: 20)"
+  --bench-iters <N>           GEMM benchmark measured iterations (default: 20)
+  --metal-trace <FILE>        Write T5a hardware Metal command-buffer timeline trace JSON (bench only)
+  --metal-trace-steps <N>     Uninterrupted steady steps to capture when --metal-trace is set (default: 8)"
         .to_string()
 }
 
@@ -488,7 +538,27 @@ fn run() -> Result<(), String> {
         None => linear_accel_mode_from_env()?,
     };
     set_linear_accel_mode(linear_mode)?;
-    if linear_mode != LinearAccelMode::Stock {
+    let attn_mode = match &args.attn_backend {
+        Some(raw) => MetalOpMode::from_str(raw)?,
+        None => attn_accel_mode_from_env()?,
+    };
+    set_attn_accel_mode(attn_mode)?;
+    let bias_mode = match &args.bias_grad_backend {
+        Some(raw) => MetalOpMode::from_str(raw)?,
+        None => bias_grad_accel_mode_from_env()?,
+    };
+    set_bias_grad_accel_mode(bias_mode)?;
+    let emb_mode = match &args.emb_bwd_backend {
+        Some(raw) => MetalOpMode::from_str(raw)?,
+        None => emb_bwd_accel_mode_from_env()?,
+    };
+    set_emb_bwd_accel_mode(emb_mode)?;
+    set_skip_empty_submits(args.skip_empty_submits);
+    if linear_mode != LinearAccelMode::Stock
+        || attn_mode != MetalOpMode::Stock
+        || bias_mode != MetalOpMode::Stock
+        || emb_mode != MetalOpMode::Stock
+    {
         let effective_backend = if args.cmd == "check-reference" && args.backend == "flex" {
             "wgpu"
         } else {
@@ -496,8 +566,7 @@ fn run() -> Result<(), String> {
         };
         if effective_backend != "wgpu" {
             eprintln!(
-                "warning: --linear-backend {} only accelerates --backend wgpu; `--backend {}` will fall back to stock linear ops",
-                linear_mode.as_str(),
+                "warning: Metal extensions only accelerate --backend wgpu; `--backend {}` will fall back to stock ops",
                 effective_backend
             );
         }
@@ -798,8 +867,28 @@ fn run() -> Result<(), String> {
             }
             cfg.consume_grads = args.consume_grads;
             cfg.flush_after_step = args.flush_step;
+            if args.metal_trace.is_some() {
+                cfg.metal_trace_steps = args.metal_trace_steps.unwrap_or(8);
+            }
             let ds = ByteDataset::load(&cfg.data)?;
-            let report = run_benchmark(&cfg, &ds, &device, &args.backend)?;
+            let mut report = run_benchmark(&cfg, &ds, &device, &args.backend)?;
+            if let Some(trace_path) = args.metal_trace {
+                if let Some(trace_report) = report.metal_trace.take() {
+                    write_json(&trace_path, &trace_report)?;
+                    println!(
+                        "metal_trace -> {} (uninstr={:.2} ms, traced={:.2} ms, overhead={:+.2} ms / {:+.2}%)",
+                        trace_path.display(),
+                        trace_report.uninstrumented_steady_ms_per_step,
+                        trace_report.traced_steady_ms_per_step,
+                        trace_report.tracing_overhead_ms_per_step,
+                        trace_report.tracing_overhead_pct
+                    );
+                } else {
+                    eprintln!(
+                        "warning: --metal-trace requested, but metal tracing is unavailable on this build"
+                    );
+                }
+            }
             let arm_tag = match (
                 report.device_probe.fusion_enabled,
                 report.device_probe.autotune_enabled,
@@ -819,25 +908,36 @@ fn run() -> Result<(), String> {
 
             println!("=== T1 BENCHMARK SUMMARY ({}) ===", out.display());
             println!(
-                "backend={} fusion={} autotune={} linear_accel={} interop={} die={:?}",
+                "backend={} fusion={} autotune={} linear_accel={} attn={} bias_grad={} emb_bwd={} skip_empty={} interop={} die={:?}",
                 report.device_probe.backend_name,
                 report.device_probe.fusion_enabled,
                 report.device_probe.autotune_enabled,
                 report.device_probe.linear_accel_mode,
+                report.device_probe.attn_accel_mode,
+                report.device_probe.bias_grad_accel_mode,
+                report.device_probe.emb_bwd_accel_mode,
+                report.device_probe.skip_empty_submits,
                 report.device_probe.wgpu_metal_interop_registered,
                 report.device_probe.registry_entry_id_hex
             );
             let ls = &report.steady_linear_accel_stats;
-            if ls.total_accelerated_calls() > 0 || ls.stock_fallbacks > 0 {
+            if ls.total_accelerated_calls() > 0 || ls.stock_fallbacks > 0 || ls.t5_op_fallbacks > 0
+            {
                 println!(
-                    "steady linear dispatch: fwd={} dx={} dw_mps={} dw_swap_t={} dw_w64_sk={} contig_copies={} fallbacks={}",
+                    "steady dispatch: fwd={} dx={} dw_mps={} dw_swap_t={} dw_w64_sk={} attn_fwd={} attn_bwd={} bias_fused={} bias_solo={} emb_bwd={} contig={} fb={} t5_fb={}",
                     ls.mps_f32_fwd,
                     ls.mps_f32_dx,
                     ls.mps_f32_dw,
                     ls.mps_f32_swap_t_dw,
                     ls.w64_splitk_dw,
+                    ls.metal_attn_fwd,
+                    ls.metal_attn_bwd,
+                    ls.metal_bias_grad_fused,
+                    ls.metal_bias_grad_standalone,
+                    ls.metal_emb_bwd,
                     ls.contiguous_copies,
-                    ls.stock_fallbacks
+                    ls.stock_fallbacks,
+                    ls.t5_op_fallbacks
                 );
             }
             println!(
