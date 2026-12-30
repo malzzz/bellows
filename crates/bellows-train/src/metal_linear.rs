@@ -179,6 +179,7 @@ static BIAS_GRAD_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
 static EMB_BWD_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
 static LN_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
 static GELU_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
+static OPTIM_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
 static PRECISION_MODE: AtomicU8 = AtomicU8::new(0);
 static SKIP_EMPTY_SUBMITS: AtomicBool = AtomicBool::new(false);
 
@@ -206,6 +207,12 @@ static STAT_AMP_LINEAR_BWD: AtomicU64 = AtomicU64::new(0);
 static STAT_AMP_QKV_FWD: AtomicU64 = AtomicU64::new(0);
 static STAT_AMP_QKV_BWD: AtomicU64 = AtomicU64::new(0);
 static STAT_T4_OP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_GLOBAL_NORM: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_ADAMW: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_ADAMW_INPLACE: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_ADAMW_OUTOFPLACE: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_GRAD_ACCUM: AtomicU64 = AtomicU64::new(0);
+static STAT_T6_OPTIM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
 pub(crate) fn record_metal_ln_fwd() {
@@ -246,6 +253,23 @@ pub(crate) fn record_amp_qkv_fwd() {
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
 pub(crate) fn record_amp_qkv_bwd() {
     STAT_AMP_QKV_BWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_global_norm() {
+    STAT_METAL_GLOBAL_NORM.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_adamw() {
+    STAT_METAL_ADAMW.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_adamw_inplace(inplace: u64, out_of_place: u64) {
+    STAT_METAL_ADAMW_INPLACE.fetch_add(inplace, Ordering::Relaxed);
+    STAT_METAL_ADAMW_OUTOFPLACE.fetch_add(out_of_place, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_grad_accum() {
+    STAT_METAL_GRAD_ACCUM.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Snapshot of runtime dispatch counters proving which kernels executed.
@@ -292,6 +316,18 @@ pub struct LinearAccelStats {
     pub amp_qkv_bwd: u64,
     #[serde(default)]
     pub t4_op_fallbacks: u64,
+    #[serde(default)]
+    pub metal_global_norm: u64,
+    #[serde(default)]
+    pub metal_adamw: u64,
+    #[serde(default)]
+    pub metal_adamw_inplace_tensors: u64,
+    #[serde(default)]
+    pub metal_adamw_outofplace_tensors: u64,
+    #[serde(default)]
+    pub metal_grad_accum: u64,
+    #[serde(default)]
+    pub t6_optim_fallbacks: u64,
 }
 
 impl LinearAccelStats {
@@ -316,6 +352,9 @@ impl LinearAccelStats {
             + self.amp_linear_bwd
             + self.amp_qkv_fwd
             + self.amp_qkv_bwd
+            + self.metal_global_norm
+            + self.metal_adamw
+            + self.metal_grad_accum
     }
 }
 
@@ -456,6 +495,28 @@ pub fn gelu_accel_mode_from_env() -> Result<MetalOpMode, String> {
     }
 }
 
+pub fn optim_accel_mode() -> MetalOpMode {
+    MetalOpMode::from_u8(OPTIM_ACCEL_MODE.load(Ordering::Relaxed))
+}
+
+pub fn set_optim_accel_mode(mode: MetalOpMode) -> Result<(), String> {
+    if mode != MetalOpMode::Stock && !mps_linear_compiled() {
+        return Err(
+            "metal optimizer acceleration requires macOS and `--features mps-linear` on bellows-train"
+                .into(),
+        );
+    }
+    OPTIM_ACCEL_MODE.store(mode as u8, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn optim_accel_mode_from_env() -> Result<MetalOpMode, String> {
+    match std::env::var("BELLOWS_OPTIM_BACKEND") {
+        Ok(val) if !val.trim().is_empty() => MetalOpMode::from_str(&val),
+        _ => Ok(MetalOpMode::Stock),
+    }
+}
+
 pub fn precision_mode() -> PrecisionMode {
     PrecisionMode::from_u8(PRECISION_MODE.load(Ordering::Relaxed))
 }
@@ -543,6 +604,12 @@ pub fn linear_accel_stats() -> LinearAccelStats {
         amp_qkv_fwd: STAT_AMP_QKV_FWD.load(Ordering::Relaxed),
         amp_qkv_bwd: STAT_AMP_QKV_BWD.load(Ordering::Relaxed),
         t4_op_fallbacks: STAT_T4_OP_FALLBACKS.load(Ordering::Relaxed),
+        metal_global_norm: STAT_METAL_GLOBAL_NORM.load(Ordering::Relaxed),
+        metal_adamw: STAT_METAL_ADAMW.load(Ordering::Relaxed),
+        metal_adamw_inplace_tensors: STAT_METAL_ADAMW_INPLACE.load(Ordering::Relaxed),
+        metal_adamw_outofplace_tensors: STAT_METAL_ADAMW_OUTOFPLACE.load(Ordering::Relaxed),
+        metal_grad_accum: STAT_METAL_GRAD_ACCUM.load(Ordering::Relaxed),
+        t6_optim_fallbacks: STAT_T6_OPTIM_FALLBACKS.load(Ordering::Relaxed),
     }
 }
 
@@ -571,6 +638,12 @@ pub fn reset_linear_accel_stats() {
     STAT_AMP_QKV_FWD.store(0, Ordering::Relaxed);
     STAT_AMP_QKV_BWD.store(0, Ordering::Relaxed);
     STAT_T4_OP_FALLBACKS.store(0, Ordering::Relaxed);
+    STAT_METAL_GLOBAL_NORM.store(0, Ordering::Relaxed);
+    STAT_METAL_ADAMW.store(0, Ordering::Relaxed);
+    STAT_METAL_ADAMW_INPLACE.store(0, Ordering::Relaxed);
+    STAT_METAL_ADAMW_OUTOFPLACE.store(0, Ordering::Relaxed);
+    STAT_METAL_GRAD_ACCUM.store(0, Ordering::Relaxed);
+    STAT_T6_OPTIM_FALLBACKS.store(0, Ordering::Relaxed);
 }
 
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
@@ -1251,6 +1324,106 @@ fn amp_qkv_attn_bwd_fallback<B: Backend>(
     (dx, dwq, dwk, dwv, db)
 }
 
+fn global_sq_norm_fallback<B: Backend>(
+    grads: Vec<FloatTensor<B>>,
+    inv_scale: f32,
+) -> FloatTensor<B> {
+    let mut acc: Option<FloatTensor<B>> = None;
+    for g in grads {
+        let g_scaled = if inv_scale != 1.0 {
+            B::float_mul_scalar(g, inv_scale.into())
+        } else {
+            g
+        };
+        let sq = B::float_sum(B::float_mul(g_scaled.clone(), g_scaled));
+        acc = Some(match acc {
+            Some(prev) => B::float_add(prev, sq),
+            None => sq,
+        });
+    }
+    acc.expect("global_sq_norm requires at least one gradient tensor")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adamw_multi_fallback<B: Backend>(
+    ws: Vec<FloatTensor<B>>,
+    gs: Vec<FloatTensor<B>>,
+    m1s: Vec<FloatTensor<B>>,
+    m2s: Vec<FloatTensor<B>>,
+    wd_factors: Vec<f32>,
+    first_step: bool,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    inv_bias_corr1: f32,
+    inv_bias_corr2: f32,
+    eps: f32,
+    grad_scale: f32,
+) -> Vec<FloatTensor<B>> {
+    let n = ws.len();
+    let one_minus_b1 = 1.0_f32 - beta1;
+    let one_minus_b2 = 1.0_f32 - beta2;
+    let mut w_outs = Vec::with_capacity(n);
+    let mut m1_outs = Vec::with_capacity(n);
+    let mut m2_outs = Vec::with_capacity(n);
+    let mut m1_iter = m1s.into_iter();
+    let mut m2_iter = m2s.into_iter();
+    for ((w, g_raw), wd_factor) in ws.into_iter().zip(gs).zip(wd_factors) {
+        let g = if grad_scale != 1.0 {
+            B::float_mul_scalar(g_raw, grad_scale.into())
+        } else {
+            g_raw
+        };
+        let g_sq = B::float_mul(g.clone(), g.clone());
+        let (m1, m2) = if first_step {
+            (
+                B::float_mul_scalar(g, one_minus_b1.into()),
+                B::float_mul_scalar(g_sq, one_minus_b2.into()),
+            )
+        } else {
+            let m1_prev = m1_iter.next().expect("missing m1");
+            let m2_prev = m2_iter.next().expect("missing m2");
+            let m1 = B::float_add(
+                B::float_mul_scalar(m1_prev, beta1.into()),
+                B::float_mul_scalar(g, one_minus_b1.into()),
+            );
+            let m2 = B::float_add(
+                B::float_mul_scalar(m2_prev, beta2.into()),
+                B::float_mul_scalar(g_sq, one_minus_b2.into()),
+            );
+            (m1, m2)
+        };
+        let m1_hat = B::float_mul_scalar(m1.clone(), inv_bias_corr1.into());
+        let m2_hat = B::float_mul_scalar(m2.clone(), inv_bias_corr2.into());
+        let denom = B::float_add_scalar(B::float_sqrt(m2_hat), eps.into());
+        let update = B::float_mul_scalar(B::float_div(m1_hat, denom), lr.into());
+        let w_dec = if wd_factor != 1.0 {
+            B::float_mul_scalar(w, wd_factor.into())
+        } else {
+            w
+        };
+        let w_new = B::float_sub(w_dec, update);
+        w_outs.push(w_new);
+        m1_outs.push(m1);
+        m2_outs.push(m2);
+    }
+    let mut out = Vec::with_capacity(n * 3);
+    out.extend(w_outs);
+    out.extend(m1_outs);
+    out.extend(m2_outs);
+    out
+}
+
+fn grad_accum_multi_fallback<B: Backend>(
+    dsts: Vec<FloatTensor<B>>,
+    srcs: Vec<FloatTensor<B>>,
+) -> Vec<FloatTensor<B>> {
+    dsts.into_iter()
+        .zip(srcs)
+        .map(|(a, b)| B::float_add(a, b))
+        .collect()
+}
+
 #[backend_extension(Autodiff, Cube, Flex)]
 pub trait BellowsLinearBackend: Backend {
     fn bellows_linear_no_bias(x: FloatTensor<Self>, weight: FloatTensor<Self>)
@@ -1536,6 +1709,33 @@ pub trait BellowsLinearBackend: Backend {
         FloatTensor<Self>,
         FloatTensor<Self>,
     );
+}
+
+pub trait BellowsOptimBackend: Backend {
+    // ---- T6: Multi-Tensor Strict-FP32 Metal Global Norm, AdamW, and Grad Accumulation ----
+    fn bellows_global_sq_norm(grads: Vec<FloatTensor<Self>>, inv_scale: f32) -> FloatTensor<Self>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn bellows_adamw_multi(
+        ws: Vec<FloatTensor<Self>>,
+        gs: Vec<FloatTensor<Self>>,
+        m1s: Vec<FloatTensor<Self>>,
+        m2s: Vec<FloatTensor<Self>>,
+        wd_factors: Vec<f32>,
+        first_step: bool,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        inv_bias_corr1: f32,
+        inv_bias_corr2: f32,
+        eps: f32,
+        grad_scale: f32,
+    ) -> Vec<FloatTensor<Self>>;
+
+    fn bellows_grad_accum_multi(
+        dsts: Vec<FloatTensor<Self>>,
+        srcs: Vec<FloatTensor<Self>>,
+    ) -> Vec<FloatTensor<Self>>;
 }
 
 impl BellowsLinearBackend for Flex {
@@ -1898,6 +2098,51 @@ impl BellowsLinearBackend for Flex {
             amp_qkv_attn_bwd_fallback::<Flex>(x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, true);
         let [dbq, dbk, dbv] = db.unwrap();
         (dx, dwq, dwk, dwv, dbq, dbk, dbv)
+    }
+}
+
+impl BellowsOptimBackend for Flex {
+    fn bellows_global_sq_norm(grads: Vec<FloatTensor<Self>>, inv_scale: f32) -> FloatTensor<Self> {
+        global_sq_norm_fallback::<Flex>(grads, inv_scale)
+    }
+
+    fn bellows_adamw_multi(
+        ws: Vec<FloatTensor<Self>>,
+        gs: Vec<FloatTensor<Self>>,
+        m1s: Vec<FloatTensor<Self>>,
+        m2s: Vec<FloatTensor<Self>>,
+        wd_factors: Vec<f32>,
+        first_step: bool,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        inv_bias_corr1: f32,
+        inv_bias_corr2: f32,
+        eps: f32,
+        grad_scale: f32,
+    ) -> Vec<FloatTensor<Self>> {
+        adamw_multi_fallback::<Flex>(
+            ws,
+            gs,
+            m1s,
+            m2s,
+            wd_factors,
+            first_step,
+            lr,
+            beta1,
+            beta2,
+            inv_bias_corr1,
+            inv_bias_corr2,
+            eps,
+            grad_scale,
+        )
+    }
+
+    fn bellows_grad_accum_multi(
+        dsts: Vec<FloatTensor<Self>>,
+        srcs: Vec<FloatTensor<Self>>,
+    ) -> Vec<FloatTensor<Self>> {
+        grad_accum_multi_fallback::<Flex>(dsts, srcs)
     }
 }
 
@@ -4602,6 +4847,207 @@ impl<B: burn_fusion::FusionBackend + BellowsLinearBackend> BellowsLinearBackend
     }
 }
 
+#[cfg(feature = "fusion")]
+impl<B: burn_fusion::FusionBackend + BellowsOptimBackend> BellowsOptimBackend
+    for burn_fusion::Fusion<B>
+{
+    fn bellows_global_sq_norm(grads: Vec<FloatTensor<Self>>, inv_scale: f32) -> FloatTensor<Self> {
+        use burn_fusion::custom as fusion;
+        assert!(
+            !grads.is_empty(),
+            "bellows_global_sq_norm requires >= 1 grad"
+        );
+        let client = grads[0].client.clone();
+        let g_irs: Vec<fusion::TensorIr> = grads.into_iter().map(|g| g.into_ir()).collect();
+        let out_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_global_sq_norm_n{}", g_irs.len()),
+            inputs: g_irs.clone(),
+            outputs: vec![fusion::TensorIr::uninit(
+                out_id,
+                Shape::new([1]),
+                DType::F32,
+            )],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let gs: Vec<_> = g_irs
+                    .iter()
+                    .map(|ir| handles.get_float_tensor::<B>(ir))
+                    .collect();
+                let out = B::bellows_global_sq_norm(gs, inv_scale);
+                handles.register_float_tensor::<B>(&out_id, out);
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn bellows_adamw_multi(
+        ws: Vec<FloatTensor<Self>>,
+        gs: Vec<FloatTensor<Self>>,
+        m1s: Vec<FloatTensor<Self>>,
+        m2s: Vec<FloatTensor<Self>>,
+        wd_factors: Vec<f32>,
+        first_step: bool,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        inv_bias_corr1: f32,
+        inv_bias_corr2: f32,
+        eps: f32,
+        grad_scale: f32,
+    ) -> Vec<FloatTensor<Self>> {
+        use burn_fusion::custom as fusion;
+        let n = ws.len();
+        assert!(n > 0 && gs.len() == n && wd_factors.len() == n);
+        let client = ws[0].client.clone();
+        let shapes: Vec<Shape> = ws.iter().map(|w| w.shape.clone()).collect();
+        let w_irs: Vec<fusion::TensorIr> = ws.into_iter().map(|t| t.into_ir()).collect();
+        let g_irs: Vec<fusion::TensorIr> = gs.into_iter().map(|t| t.into_ir()).collect();
+        let m1_irs: Vec<fusion::TensorIr> = m1s.into_iter().map(|t| t.into_ir()).collect();
+        let m2_irs: Vec<fusion::TensorIr> = m2s.into_iter().map(|t| t.into_ir()).collect();
+
+        let mut inputs = Vec::with_capacity(n * 4);
+        inputs.extend(w_irs.iter().cloned());
+        inputs.extend(g_irs.iter().cloned());
+        inputs.extend(m1_irs.iter().cloned());
+        inputs.extend(m2_irs.iter().cloned());
+
+        let mut out_ids = Vec::with_capacity(n * 3);
+        let mut outputs = Vec::with_capacity(n * 3);
+        for _ in 0..3 {
+            for shape in &shapes {
+                let id = client.create_empty_handle();
+                out_ids.push(id);
+                outputs.push(fusion::TensorIr::uninit(id, shape.clone(), DType::F32));
+            }
+        }
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_adamw_multi_n{n}_fs{}", u8::from(first_step)),
+            inputs,
+            outputs,
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let wt: Vec<_> = w_irs
+                    .iter()
+                    .map(|ir| handles.get_float_tensor::<B>(ir))
+                    .collect();
+                let gt: Vec<_> = g_irs
+                    .iter()
+                    .map(|ir| handles.get_float_tensor::<B>(ir))
+                    .collect();
+                let m1t: Vec<_> = m1_irs
+                    .iter()
+                    .map(|ir| handles.get_float_tensor::<B>(ir))
+                    .collect();
+                let m2t: Vec<_> = m2_irs
+                    .iter()
+                    .map(|ir| handles.get_float_tensor::<B>(ir))
+                    .collect();
+                let res = B::bellows_adamw_multi(
+                    wt,
+                    gt,
+                    m1t,
+                    m2t,
+                    wd_factors.clone(),
+                    first_step,
+                    lr,
+                    beta1,
+                    beta2,
+                    inv_bias_corr1,
+                    inv_bias_corr2,
+                    eps,
+                    grad_scale,
+                );
+                for (id, t) in out_ids.iter().zip(res) {
+                    handles.register_float_tensor::<B>(id, t);
+                }
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .collect()
+    }
+
+    fn bellows_grad_accum_multi(
+        dsts: Vec<FloatTensor<Self>>,
+        srcs: Vec<FloatTensor<Self>>,
+    ) -> Vec<FloatTensor<Self>> {
+        use burn_fusion::custom as fusion;
+        let n = dsts.len();
+        assert!(n > 0 && srcs.len() == n);
+        let client = dsts[0].client.clone();
+        let shapes: Vec<Shape> = dsts.iter().map(|t| t.shape.clone()).collect();
+        let d_irs: Vec<fusion::TensorIr> = dsts.into_iter().map(|t| t.into_ir()).collect();
+        let s_irs: Vec<fusion::TensorIr> = srcs.into_iter().map(|t| t.into_ir()).collect();
+        let mut inputs = Vec::with_capacity(n * 2);
+        inputs.extend(d_irs.iter().cloned());
+        inputs.extend(s_irs.iter().cloned());
+        let mut out_ids = Vec::with_capacity(n);
+        let mut outputs = Vec::with_capacity(n);
+        for shape in &shapes {
+            let id = client.create_empty_handle();
+            out_ids.push(id);
+            outputs.push(fusion::TensorIr::uninit(id, shape.clone(), DType::F32));
+        }
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_grad_accum_multi_n{n}"),
+            inputs,
+            outputs,
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let dt: Vec<_> = d_irs
+                    .iter()
+                    .map(|ir| handles.get_float_tensor::<B>(ir))
+                    .collect();
+                let st: Vec<_> = s_irs
+                    .iter()
+                    .map(|ir| handles.get_float_tensor::<B>(ir))
+                    .collect();
+                let res = B::bellows_grad_accum_multi(dt, st);
+                for (id, t) in out_ids.iter().zip(res) {
+                    handles.register_float_tensor::<B>(id, t);
+                }
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .collect()
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
 pub(crate) fn lookup_wgpu_interop(
     device: &burn_cubecl::CubeDevice,
@@ -7282,6 +7728,321 @@ impl BellowsLinearBackend for CubeBackend {
             );
             let [dbq, dbk, dbv] = db.unwrap();
             (dx, dwq, dwk, dwv, dbq, dbk, dbv)
+        }
+    }
+}
+
+impl BellowsOptimBackend for CubeBackend {
+    fn bellows_global_sq_norm(grads: Vec<FloatTensor<Self>>, inv_scale: f32) -> FloatTensor<Self> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t6::try_wgpu_metal_global_sq_norm(grads, inv_scale) {
+                Ok(out) => out,
+                Err(gs) => {
+                    STAT_T6_OPTIM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    global_sq_norm_fallback::<CubeBackend>(gs, inv_scale)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T6_OPTIM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            global_sq_norm_fallback::<CubeBackend>(grads, inv_scale)
+        }
+    }
+
+    fn bellows_adamw_multi(
+        ws: Vec<FloatTensor<Self>>,
+        gs: Vec<FloatTensor<Self>>,
+        m1s: Vec<FloatTensor<Self>>,
+        m2s: Vec<FloatTensor<Self>>,
+        wd_factors: Vec<f32>,
+        first_step: bool,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        inv_bias_corr1: f32,
+        inv_bias_corr2: f32,
+        eps: f32,
+        grad_scale: f32,
+    ) -> Vec<FloatTensor<Self>> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            let hyper = bellows_metal::RawAdamWHyper {
+                lr,
+                beta1,
+                beta2,
+                one_minus_beta1: 1.0_f32 - beta1,
+                one_minus_beta2: 1.0_f32 - beta2,
+                inv_bias_corr1,
+                inv_bias_corr2,
+                eps,
+                grad_scale,
+            };
+            match crate::metal_t6::try_wgpu_metal_adamw_multi(crate::metal_t6::MetalAdamWArgs {
+                ws,
+                gs,
+                m1s,
+                m2s,
+                wd_factors,
+                first_step,
+                hyper,
+            }) {
+                Ok(out) => out,
+                Err(boxed) => {
+                    STAT_T6_OPTIM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    adamw_multi_fallback::<CubeBackend>(
+                        boxed.ws,
+                        boxed.gs,
+                        boxed.m1s,
+                        boxed.m2s,
+                        boxed.wd_factors,
+                        boxed.first_step,
+                        lr,
+                        beta1,
+                        beta2,
+                        inv_bias_corr1,
+                        inv_bias_corr2,
+                        eps,
+                        grad_scale,
+                    )
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T6_OPTIM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            adamw_multi_fallback::<CubeBackend>(
+                ws,
+                gs,
+                m1s,
+                m2s,
+                wd_factors,
+                first_step,
+                lr,
+                beta1,
+                beta2,
+                inv_bias_corr1,
+                inv_bias_corr2,
+                eps,
+                grad_scale,
+            )
+        }
+    }
+
+    fn bellows_grad_accum_multi(
+        dsts: Vec<FloatTensor<Self>>,
+        srcs: Vec<FloatTensor<Self>>,
+    ) -> Vec<FloatTensor<Self>> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t6::try_wgpu_metal_grad_accum_multi(dsts, srcs) {
+                Ok(out) => out,
+                Err(boxed) => {
+                    let (dsts, srcs) = *boxed;
+                    STAT_T6_OPTIM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    grad_accum_multi_fallback::<CubeBackend>(dsts, srcs)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T6_OPTIM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            grad_accum_multi_fallback::<CubeBackend>(dsts, srcs)
+        }
+    }
+}
+
+#[cfg(feature = "fusion")]
+type DispatchCubeBackend = burn_fusion::Fusion<CubeBackend>;
+#[cfg(not(feature = "fusion"))]
+type DispatchCubeBackend = CubeBackend;
+
+impl BellowsOptimBackend for Dispatch {
+    fn bellows_global_sq_norm(grads: Vec<FloatTensor<Self>>, inv_scale: f32) -> FloatTensor<Self> {
+        use burn::backend::{
+            BackendTensor, DispatchAutodiffContext, DispatchTensor, DispatchTensorKind,
+        };
+        match grads.first().map(|t| &t.kind) {
+            Some(DispatchTensorKind::Cube(_)) => {
+                let inner = grads
+                    .into_iter()
+                    .map(|t| match t.kind {
+                        DispatchTensorKind::Cube(bt) => bt.float(),
+                        _ => panic!("mixed backend tensors in bellows_global_sq_norm"),
+                    })
+                    .collect();
+                let out = <DispatchCubeBackend as BellowsOptimBackend>::bellows_global_sq_norm(
+                    inner, inv_scale,
+                );
+                DispatchTensor {
+                    kind: DispatchTensorKind::Cube(BackendTensor::Float(out)),
+                    autodiff: DispatchAutodiffContext::Disabled,
+                }
+            }
+            Some(DispatchTensorKind::Flex(_)) => {
+                let inner = grads
+                    .into_iter()
+                    .map(|t| match t.kind {
+                        DispatchTensorKind::Flex(bt) => bt.float(),
+                        _ => panic!("mixed backend tensors in bellows_global_sq_norm"),
+                    })
+                    .collect();
+                let out = <Flex as BellowsOptimBackend>::bellows_global_sq_norm(inner, inv_scale);
+                DispatchTensor {
+                    kind: DispatchTensorKind::Flex(BackendTensor::Float(out)),
+                    autodiff: DispatchAutodiffContext::Disabled,
+                }
+            }
+            _ => global_sq_norm_fallback::<Dispatch>(grads, inv_scale),
+        }
+    }
+
+    fn bellows_adamw_multi(
+        ws: Vec<FloatTensor<Self>>,
+        gs: Vec<FloatTensor<Self>>,
+        m1s: Vec<FloatTensor<Self>>,
+        m2s: Vec<FloatTensor<Self>>,
+        wd_factors: Vec<f32>,
+        first_step: bool,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        inv_bias_corr1: f32,
+        inv_bias_corr2: f32,
+        eps: f32,
+        grad_scale: f32,
+    ) -> Vec<FloatTensor<Self>> {
+        use burn::backend::{
+            BackendTensor, DispatchAutodiffContext, DispatchTensor, DispatchTensorKind,
+        };
+        match ws.first().map(|t| &t.kind) {
+            Some(DispatchTensorKind::Cube(_)) => {
+                let unwrap = |v: Vec<FloatTensor<Self>>| -> Vec<FloatTensor<DispatchCubeBackend>> {
+                    v.into_iter()
+                        .map(|t| match t.kind {
+                            DispatchTensorKind::Cube(bt) => bt.float(),
+                            _ => panic!("mixed backend tensors in bellows_adamw_multi"),
+                        })
+                        .collect()
+                };
+                <DispatchCubeBackend as BellowsOptimBackend>::bellows_adamw_multi(
+                    unwrap(ws),
+                    unwrap(gs),
+                    unwrap(m1s),
+                    unwrap(m2s),
+                    wd_factors,
+                    first_step,
+                    lr,
+                    beta1,
+                    beta2,
+                    inv_bias_corr1,
+                    inv_bias_corr2,
+                    eps,
+                    grad_scale,
+                )
+                .into_iter()
+                .map(|out| DispatchTensor {
+                    kind: DispatchTensorKind::Cube(BackendTensor::Float(out)),
+                    autodiff: DispatchAutodiffContext::Disabled,
+                })
+                .collect()
+            }
+            Some(DispatchTensorKind::Flex(_)) => {
+                let unwrap = |v: Vec<FloatTensor<Self>>| -> Vec<FloatTensor<Flex>> {
+                    v.into_iter()
+                        .map(|t| match t.kind {
+                            DispatchTensorKind::Flex(bt) => bt.float(),
+                            _ => panic!("mixed backend tensors in bellows_adamw_multi"),
+                        })
+                        .collect()
+                };
+                <Flex as BellowsOptimBackend>::bellows_adamw_multi(
+                    unwrap(ws),
+                    unwrap(gs),
+                    unwrap(m1s),
+                    unwrap(m2s),
+                    wd_factors,
+                    first_step,
+                    lr,
+                    beta1,
+                    beta2,
+                    inv_bias_corr1,
+                    inv_bias_corr2,
+                    eps,
+                    grad_scale,
+                )
+                .into_iter()
+                .map(|out| DispatchTensor {
+                    kind: DispatchTensorKind::Flex(BackendTensor::Float(out)),
+                    autodiff: DispatchAutodiffContext::Disabled,
+                })
+                .collect()
+            }
+            _ => adamw_multi_fallback::<Dispatch>(
+                ws,
+                gs,
+                m1s,
+                m2s,
+                wd_factors,
+                first_step,
+                lr,
+                beta1,
+                beta2,
+                inv_bias_corr1,
+                inv_bias_corr2,
+                eps,
+                grad_scale,
+            ),
+        }
+    }
+
+    fn bellows_grad_accum_multi(
+        dsts: Vec<FloatTensor<Self>>,
+        srcs: Vec<FloatTensor<Self>>,
+    ) -> Vec<FloatTensor<Self>> {
+        use burn::backend::{
+            BackendTensor, DispatchAutodiffContext, DispatchTensor, DispatchTensorKind,
+        };
+        match dsts.first().map(|t| &t.kind) {
+            Some(DispatchTensorKind::Cube(_)) => {
+                let unwrap = |v: Vec<FloatTensor<Self>>| -> Vec<FloatTensor<DispatchCubeBackend>> {
+                    v.into_iter()
+                        .map(|t| match t.kind {
+                            DispatchTensorKind::Cube(bt) => bt.float(),
+                            _ => panic!("mixed backend tensors in bellows_grad_accum_multi"),
+                        })
+                        .collect()
+                };
+                <DispatchCubeBackend as BellowsOptimBackend>::bellows_grad_accum_multi(
+                    unwrap(dsts),
+                    unwrap(srcs),
+                )
+                .into_iter()
+                .map(|out| DispatchTensor {
+                    kind: DispatchTensorKind::Cube(BackendTensor::Float(out)),
+                    autodiff: DispatchAutodiffContext::Disabled,
+                })
+                .collect()
+            }
+            Some(DispatchTensorKind::Flex(_)) => {
+                let unwrap = |v: Vec<FloatTensor<Self>>| -> Vec<FloatTensor<Flex>> {
+                    v.into_iter()
+                        .map(|t| match t.kind {
+                            DispatchTensorKind::Flex(bt) => bt.float(),
+                            _ => panic!("mixed backend tensors in bellows_grad_accum_multi"),
+                        })
+                        .collect()
+                };
+                <Flex as BellowsOptimBackend>::bellows_grad_accum_multi(unwrap(dsts), unwrap(srcs))
+                    .into_iter()
+                    .map(|out| DispatchTensor {
+                        kind: DispatchTensorKind::Flex(BackendTensor::Float(out)),
+                        autodiff: DispatchAutodiffContext::Disabled,
+                    })
+                    .collect()
+            }
+            _ => grad_accum_multi_fallback::<Dispatch>(dsts, srcs),
         }
     }
 }

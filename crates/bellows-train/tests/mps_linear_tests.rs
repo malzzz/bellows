@@ -3666,3 +3666,639 @@ fn test_t4_adversarial_edge_cases_on_vega() {
     );
     assert_eq!(wgpu_metal_async_error_count(0), 0);
 }
+
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+#[test]
+#[ignore = "GPU test: run sequentially on headless Vega II 0x0000000100000c47 with -- --ignored --test-threads=1"]
+fn gpu_t6_optim_grad_accum_and_mps_tiling_on_vega() {
+    use bellows_metal::MetalExternalContext;
+    use bellows_train::config::{ModelConfig, OptimConfig};
+    use bellows_train::data::TrainSampler;
+    use bellows_train::metal_linear::set_optim_accel_mode;
+    use bellows_train::model::{CausalLm, CausalRuntimeCache};
+    use bellows_train::optim::{
+        ExtractedGrad, GlobalClipAdamW, GradAccumulator, GradScalerConfig, extract_grads_consuming,
+    };
+    use bellows_train::telemetry::{make_wgpu_device, probe_device};
+    use burn::tensor::DType;
+    use cubecl_wgpu::wgpu;
+    use std::ffi::c_void;
+
+    let device = make_wgpu_device(0);
+    let probe = probe_device(&device, "wgpu", Some(0));
+    assert_eq!(
+        probe.registry_entry_id_hex.as_deref(),
+        Some("0x0000000100000c47")
+    );
+    let flex = make_flex_device();
+
+    // 1. Audit all 4 T6 wave64 PSOs (th_width == 64, th_max >= 512).
+    {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapters = pollster_block_on(instance.enumerate_adapters(wgpu::Backends::METAL));
+        let adapter = adapters
+            .into_iter()
+            .find(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu)
+            .expect("discrete Vega II adapter");
+        let (wdev, wqueue) =
+            pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("request wgpu device");
+        let ctx = unsafe {
+            let raw_dev = {
+                let h = wdev.as_hal::<wgpu_hal::api::Metal>().unwrap();
+                (&**h.raw_device()) as *const _ as *mut c_void
+            };
+            let raw_q = {
+                let h = wqueue.as_hal::<wgpu_hal::api::Metal>().unwrap();
+                h.as_raw() as *const _ as *mut c_void
+            };
+            MetalExternalContext::from_raw_device_and_queue(raw_dev, raw_q).expect("external ctx")
+        };
+        for name in [
+            "t6_sq_norm_partial_f32_w64",
+            "t6_sq_norm_finalize_f32_w64",
+            "t6_adamw_step_f32_w64",
+            "t6_grad_accum_add_f32_w64",
+        ] {
+            let (th_max, th_width) = ctx
+                .audit_pipeline(name)
+                .unwrap_or_else(|e| panic!("failed to audit {name}: {e}"));
+            eprintln!("[t6-pso] {name}: th_max={th_max} th_width={th_width}");
+            assert_eq!(th_width, 64, "{name} expected wave64");
+            assert!(th_max >= 512, "{name} unexpected low th_max={th_max}");
+        }
+    }
+
+    // 2. Multi-step AdamW + global sq-norm parity (Metal vs Stock Burn on Vega II),
+    //    including non-multiple-of-4 tensor lengths, GradScaler inv_scale, clipping,
+    //    2D decay vs 1D no-decay, and true in-place zero-copy buffer updates.
+    set_precision_mode(PrecisionMode::Fp32);
+    set_linear_accel_mode(LinearAccelMode::Stock).unwrap();
+    set_attn_accel_mode(MetalOpMode::Stock).unwrap();
+    set_bias_grad_accel_mode(MetalOpMode::Stock).unwrap();
+    set_emb_bwd_accel_mode(MetalOpMode::Stock).unwrap();
+
+    let model_cfg = ModelConfig {
+        vocab_size: 257, // non-multiple-of-4
+        max_seq_len: 16,
+        n_layers: 2,
+        d_model: 66, // non-multiple-of-4
+        n_heads: 2,
+        d_ff: 134, // non-multiple-of-4
+        ln_eps: 1e-5,
+        init_seed: 42,
+        init_std: 0.02,
+        linear_bias: true,
+    };
+    let optim_cfg = OptimConfig {
+        lr: 1e-3,
+        grad_clip_norm: 0.05, // triggers clipping
+        ..OptimConfig::baseline()
+    };
+    let scaler_cfg = GradScalerConfig::fixed(1024.0).unwrap();
+    let synth: Vec<u8> = (0..4096).map(|i| ((i * 47 + 13) % 256) as u8).collect();
+    let cache = CausalRuntimeCache::new(model_cfg.max_seq_len, &device);
+
+    let mut model_stock = CausalLm::init_seeded(&model_cfg, &device);
+    let mut model_metal = CausalLm::init_seeded(&model_cfg, &device);
+    let mut optim_stock = GlobalClipAdamW::new_with_scaler(&optim_cfg, scaler_cfg.clone());
+    let mut optim_metal = GlobalClipAdamW::new_with_scaler(&optim_cfg, scaler_cfg);
+    let mut sampler_stock = TrainSampler::new(77);
+    let mut sampler_metal = TrainSampler::new(77);
+
+    // Run 5 steps with Stock optimizer on Vega II.
+    set_optim_accel_mode(MetalOpMode::Stock).unwrap();
+    let mut stock_stats = Vec::new();
+    for _ in 0..5usize {
+        let batch = sampler_stock.next_batch(&synth, 4, model_cfg.max_seq_len);
+        let (x, y) = batch.to_tensors(&device);
+        let loss = model_stock.forward_loss_only(x, y, &cache);
+        let grads = optim_stock.scale_loss(loss.clone()).backward();
+        let st = optim_stock
+            .step_with_loss_consuming(&mut model_stock, loss, grads, &device, true)
+            .unwrap();
+        stock_stats.push(st);
+    }
+    device.sync().expect("sync after stock 5 steps");
+
+    // Run 5 identical steps with Metal optimizer on Vega II.
+    set_optim_accel_mode(MetalOpMode::Metal).unwrap();
+    reset_linear_accel_stats();
+    let mut metal_stats = Vec::new();
+    for _ in 0..5usize {
+        let batch = sampler_metal.next_batch(&synth, 4, model_cfg.max_seq_len);
+        let (x, y) = batch.to_tensors(&device);
+        let loss = model_metal.forward_loss_only(x, y, &cache);
+        let grads = optim_metal.scale_loss(loss.clone()).backward();
+        let st = optim_metal
+            .step_with_loss_consuming(&mut model_metal, loss, grads, &device, true)
+            .unwrap();
+        metal_stats.push(st);
+    }
+    device.sync().expect("sync after metal 5 steps");
+
+    let stats = linear_accel_stats();
+    eprintln!(
+        "[t6-optim] 5-step stats: gn={} adamw={} inpl={} oop={} fb={}",
+        stats.metal_global_norm,
+        stats.metal_adamw,
+        stats.metal_adamw_inplace_tensors,
+        stats.metal_adamw_outofplace_tensors,
+        stats.t6_optim_fallbacks
+    );
+    assert_eq!(stats.metal_global_norm, 5);
+    assert_eq!(stats.metal_adamw, 5);
+    assert_eq!(stats.t6_optim_fallbacks, 0);
+    assert!(
+        stats.metal_adamw_inplace_tensors > 0,
+        "expected true in-place updates when model is uniquely owned: {stats:?}"
+    );
+    assert_eq!(
+        stats.metal_adamw_outofplace_tensors, 0,
+        "unexpected out-of-place fallback for uniquely owned model: {stats:?}"
+    );
+
+    for (i, (ms, ss)) in metal_stats.iter().zip(stock_stats.iter()).enumerate() {
+        assert!(
+            (ms.loss - ss.loss).abs() < 2e-5,
+            "step {i} loss mismatch: metal={} stock={}",
+            ms.loss,
+            ss.loss
+        );
+        assert!(
+            (ms.pre_clip_grad_norm - ss.pre_clip_grad_norm).abs() < 2e-4,
+            "step {i} grad_norm mismatch: metal={} stock={}",
+            ms.pre_clip_grad_norm,
+            ss.pre_clip_grad_norm
+        );
+        assert!(
+            (ms.clip_scale - ss.clip_scale).abs() < 2e-5,
+            "step {i} clip_scale mismatch: metal={} stock={}",
+            ms.clip_scale,
+            ss.clip_scale
+        );
+    }
+
+    let w_stock = model_stock.export_host_weights();
+    let w_metal = model_metal.export_host_weights();
+    let mut max_w_diff = 0.0_f32;
+    for (name, ws) in &w_stock {
+        let wm = &w_metal[name];
+        for (&a, &b) in wm.data.iter().zip(ws.data.iter()) {
+            max_w_diff = max_w_diff.max((a - b).abs());
+        }
+    }
+    eprintln!("[t6-optim] 5-step Metal vs Stock max_w_diff={max_w_diff:.3e}");
+    assert!(
+        max_w_diff < 1e-5,
+        "5-step Metal vs Stock weight diff too large: {max_w_diff:.3e}"
+    );
+
+    // 3. Alias safety: clone model_metal (refcount >= 2 -> can_mut() == false) and verify
+    //    the cloned snapshot is BIT-EXACT unmodified while model_metal updates accurately.
+    {
+        let snapshot_model = model_metal.clone();
+        let snapshot_before = snapshot_model.export_host_weights();
+        reset_linear_accel_stats();
+
+        let batch_s = sampler_stock.next_batch(&synth, 4, model_cfg.max_seq_len);
+        let batch_m = sampler_metal.next_batch(&synth, 4, model_cfg.max_seq_len);
+        assert_eq!(batch_s.offsets, batch_m.offsets);
+
+        set_optim_accel_mode(MetalOpMode::Stock).unwrap();
+        let (xs, ys) = batch_s.to_tensors(&device);
+        let ls = model_stock.forward_loss_only(xs, ys, &cache);
+        let gs = optim_stock.scale_loss(ls.clone()).backward();
+        optim_stock
+            .step_with_loss_consuming(&mut model_stock, ls, gs, &device, true)
+            .unwrap();
+
+        set_optim_accel_mode(MetalOpMode::Metal).unwrap();
+        let (xm, ym) = batch_m.to_tensors(&device);
+        let lm = model_metal.forward_loss_only(xm, ym, &cache);
+        let gm = optim_metal.scale_loss(lm.clone()).backward();
+        optim_metal
+            .step_with_loss_consuming(&mut model_metal, lm, gm, &device, true)
+            .unwrap();
+        device.sync().expect("sync after aliased step");
+
+        let st_alias = linear_accel_stats();
+        assert_eq!(st_alias.metal_adamw, 1);
+        assert!(
+            st_alias.metal_adamw_outofplace_tensors > 0,
+            "aliased model must use out-of-place buffers: {st_alias:?}"
+        );
+        let snapshot_after = snapshot_model.export_host_weights();
+        for (name, before) in &snapshot_before {
+            let after = &snapshot_after[name];
+            assert_eq!(before.shape, after.shape);
+            for (idx, (&b, &a)) in before.data.iter().zip(after.data.iter()).enumerate() {
+                assert_eq!(
+                    b.to_bits(),
+                    a.to_bits(),
+                    "aliased snapshot corrupted at {name}[{idx}]: before={b} after={a}"
+                );
+            }
+        }
+        let ws6 = model_stock.export_host_weights();
+        let wm6 = model_metal.export_host_weights();
+        let mut max_alias_diff = 0.0_f32;
+        for (name, ws) in &ws6 {
+            for (&a, &b) in wm6[name].data.iter().zip(ws.data.iter()) {
+                max_alias_diff = max_alias_diff.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_alias_diff < 1e-5,
+            "aliased step Metal vs Stock diff={max_alias_diff:.3e}"
+        );
+        drop(snapshot_model);
+    }
+
+    // 4. Overflow skip test: inject Inf into a gradient tensor under Metal global sq-norm
+    //    with dynamic GradScaler -> must skip step, halve loss scale, and keep weights bit-exact!
+    {
+        set_optim_accel_mode(MetalOpMode::Metal).unwrap();
+        let mut m_ovf = CausalLm::init_seeded(&model_cfg, &device);
+        let mut opt_ovf =
+            GlobalClipAdamW::new_with_scaler(&optim_cfg, GradScalerConfig::amp_default());
+        let w_before = m_ovf.export_host_weights();
+        let batch = sampler_metal.next_batch(&synth, 2, model_cfg.max_seq_len);
+        let (x, y) = batch.to_tensors(&device);
+        let loss = m_ovf.forward_loss_only(x, y, &cache);
+        let grads = opt_ovf.scale_loss(loss.clone()).backward();
+        let mut extracted = extract_grads_consuming(&m_ovf, grads);
+        // Poison first gradient tensor with +inf.
+        if let ExtractedGrad::D1(ref mut t) = extracted[0].1 {
+            let n = t.dims()[0];
+            *t = Tensor::<1>::from_data(
+                TensorData::new(vec![f32::INFINITY; n], [n]),
+                &device.clone().without_autodiff(),
+            );
+        } else if let ExtractedGrad::D2(ref mut t) = extracted[0].1 {
+            let [r, c] = t.dims();
+            *t = Tensor::<2>::from_data(
+                TensorData::new(vec![f32::INFINITY; r * c], [r, c]),
+                &device.clone().without_autodiff(),
+            );
+        }
+        let st_ovf = opt_ovf
+            .step_with_extracted_grads(&mut m_ovf, loss, extracted, Some(&device), true, None)
+            .unwrap();
+        device.sync().expect("sync after overflow skip");
+        assert!(
+            st_ovf.skipped_overflow,
+            "expected overflow skip on +inf grad"
+        );
+        assert_eq!(opt_ovf.scaler_state.overflow_steps, 1);
+        assert_eq!(opt_ovf.current_loss_scale(), 512.0);
+        let w_after = m_ovf.export_host_weights();
+        for (name, wb) in &w_before {
+            for (&b, &a) in wb.data.iter().zip(w_after[name].data.iter()) {
+                assert_eq!(b.to_bits(), a.to_bits(), "overflow mutated weight {name}");
+            }
+        }
+    }
+
+    // 5. Gradient accumulation parity on Vega II (`B=2 x 3` with Metal grad_accum vs `B=6`).
+    {
+        set_optim_accel_mode(MetalOpMode::Metal).unwrap();
+        let mut m_big = CausalLm::init_seeded(&model_cfg, &device);
+        let mut m_acc = CausalLm::init_seeded(&model_cfg, &device);
+        let mut o_big = GlobalClipAdamW::new(&optim_cfg);
+        let mut o_acc = GlobalClipAdamW::new(&optim_cfg);
+        let mut s_big = TrainSampler::new(303);
+        let mut s_acc = TrainSampler::new(303);
+
+        let b_big = s_big.next_batch(&synth, 6, model_cfg.max_seq_len);
+        let (xb, yb) = b_big.to_tensors(&device);
+        let lb = m_big.forward_loss_only(xb, yb, &cache);
+        let gb = lb.clone().backward();
+        o_big
+            .step_with_loss_consuming(&mut m_big, lb, gb, &device, true)
+            .unwrap();
+
+        reset_linear_accel_stats();
+        let mut acc = GradAccumulator::new();
+        let mut loss_sum: Option<Tensor<1>> = None;
+        for _ in 0..3usize {
+            let bm = s_acc.next_batch(&synth, 2, model_cfg.max_seq_len);
+            let (xm, ym) = bm.to_tensors(&device);
+            let lm = m_acc.forward_loss_only(xm, ym, &cache);
+            let gm = o_acc.scale_loss_for_accum(lm.clone(), 3).backward();
+            acc.accumulate_consuming(&m_acc, gm);
+            loss_sum = Some(match loss_sum.take() {
+                Some(s) => s + lm,
+                None => lm,
+            });
+        }
+        let mean_l = loss_sum.unwrap().mul_scalar(1.0_f32 / 3.0_f32);
+        o_acc
+            .step_with_extracted_grads(
+                &mut m_acc,
+                mean_l,
+                acc.into_grads(),
+                Some(&device),
+                true,
+                None,
+            )
+            .unwrap();
+        device.sync().expect("sync after Metal grad accum");
+
+        let ga_stats = linear_accel_stats();
+        assert_eq!(ga_stats.metal_grad_accum, 2);
+        assert_eq!(ga_stats.t6_optim_fallbacks, 0);
+        let wb = m_big.export_host_weights();
+        let wa = m_acc.export_host_weights();
+        let mut max_ga_diff = 0.0_f32;
+        for (name, w1) in &wb {
+            for (&a, &b) in wa[name].data.iter().zip(w1.data.iter()) {
+                max_ga_diff = max_ga_diff.max((a - b).abs());
+            }
+        }
+        eprintln!("[t6-accum] GPU B=2x3 vs B=6 max_w_diff={max_ga_diff:.3e}");
+        assert!(max_ga_diff < 2e-5, "GPU grad accum diff={max_ga_diff:.3e}");
+    }
+
+    // 5b. Multi-microbatch GradScaler overflow injection (mb=0 +inf with finite mb=1..2,
+    //     and mb=0 +inf with mb=1 -inf -> NaN in t6_grad_accum_add_f32_w64): must propagate
+    //     through grad_accum and global sq-norm, skip update, halve scale, and keep weights bit-exact.
+    for poison_mb1_neg_inf in [false, true] {
+        set_optim_accel_mode(MetalOpMode::Metal).unwrap();
+        let mut m_mo = CausalLm::init_seeded(&model_cfg, &device);
+        let mut opt_mo =
+            GlobalClipAdamW::new_with_scaler(&optim_cfg, GradScalerConfig::amp_default());
+        let w_before = m_mo.export_host_weights();
+
+        let mut acc = GradAccumulator::new();
+        let mut loss_sum: Option<Tensor<1>> = None;
+        for mb in 0..3usize {
+            let bm = sampler_metal.next_batch(&synth, 2, model_cfg.max_seq_len);
+            let (xm, ym) = bm.to_tensors(&device);
+            let lm = m_mo.forward_loss_only(xm, ym, &cache);
+            let l_inner = lm.clone().inner();
+            let gm = opt_mo.scale_loss_for_accum(lm, 3).backward();
+            let mut ex = extract_grads_consuming(&m_mo, gm);
+            if mb == 0 || (mb == 1 && poison_mb1_neg_inf) {
+                let val = if mb == 0 {
+                    f32::INFINITY
+                } else {
+                    f32::NEG_INFINITY
+                };
+                match &mut ex[0].1 {
+                    ExtractedGrad::D1(t) => {
+                        let n = t.dims()[0];
+                        *t = Tensor::<1>::from_data(
+                            TensorData::new(vec![val; n], [n]),
+                            &device.clone().without_autodiff(),
+                        );
+                    }
+                    ExtractedGrad::D2(t) => {
+                        let [r, c] = t.dims();
+                        *t = Tensor::<2>::from_data(
+                            TensorData::new(vec![val; r * c], [r, c]),
+                            &device.clone().without_autodiff(),
+                        );
+                    }
+                }
+            }
+            // Merge poisoned/normal microbatch through Metal GradAccumulator.
+            acc.accumulate_extracted(ex);
+            loss_sum = Some(match loss_sum.take() {
+                Some(s) => s + l_inner,
+                None => l_inner,
+            });
+            if mb + 1 < 3 {
+                device.sync().expect("sync between overflow microbatches");
+            }
+        }
+        let mean_l = loss_sum.unwrap().mul_scalar(1.0_f32 / 3.0_f32);
+        let st_mo = opt_mo
+            .step_with_extracted_grads(
+                &mut m_mo,
+                mean_l,
+                acc.into_grads(),
+                Some(&device),
+                true,
+                None,
+            )
+            .unwrap();
+        device.sync().expect("sync after multi-mb overflow skip");
+        assert!(
+            st_mo.skipped_overflow,
+            "expected multi-microbatch overflow skip (neg_inf={poison_mb1_neg_inf})"
+        );
+        assert_eq!(opt_mo.scaler_state.overflow_steps, 1);
+        assert_eq!(opt_mo.current_loss_scale(), 512.0);
+        let w_after = m_mo.export_host_weights();
+        for (name, wb) in &w_before {
+            for (&b, &a) in wb.data.iter().zip(w_after[name].data.iter()) {
+                assert_eq!(
+                    b.to_bits(),
+                    a.to_bits(),
+                    "multi-mb overflow mutated weight {name} (neg_inf={poison_mb1_neg_inf})"
+                );
+            }
+        }
+    }
+
+    // 5c. Sub-4-element (count = 1, 3) and non-16B-aligned offset (offset = 4B via slice)
+    //     paths in t6_sq_norm_partial_f32_w64, t6_adamw_step_f32_w64, t6_grad_accum_add_f32_w64.
+    {
+        use bellows_train::metal_linear::BellowsOptimBackend;
+        use burn::backend::Dispatch;
+
+        set_optim_accel_mode(MetalOpMode::Metal).unwrap();
+        let inner_dev = device.clone().without_autodiff();
+        let inner_flex = flex.clone().without_autodiff();
+
+        let mk_pair = |data: &[f32], slice_start: usize, len: usize| {
+            #[allow(clippy::single_range_in_vec_init)]
+            let range = [slice_start..(slice_start + len)];
+            let td_g =
+                Tensor::<1>::from_data(TensorData::new(data.to_vec(), [data.len()]), &inner_dev)
+                    .slice(range.clone());
+            let td_f =
+                Tensor::<1>::from_data(TensorData::new(data.to_vec(), [data.len()]), &inner_flex)
+                    .slice(range);
+            (td_g, td_f)
+        };
+        let (w1_g, w1_f) = mk_pair(&[0.5, -0.25, 0.75, 0.125, -0.6], 1, 1); // count=1, sliced
+        let (g1_g, g1_f) = mk_pair(&[0.1, 0.2, -0.3, 0.4, 0.5], 1, 1);
+        let (w3_g, w3_f) = mk_pair(&[1.0, -0.5, 0.25, -0.75, 0.5], 1, 3); // count=3, sliced
+        let (g3_g, g3_f) = mk_pair(&[0.2, -0.4, 0.6, -0.8, 0.1], 1, 3);
+        let (g3b_g, g3b_f) = mk_pair(&[0.05, 0.15, -0.25, 0.35, -0.45], 1, 3);
+
+        // Grad accum on count=1 and count=3
+        reset_linear_accel_stats();
+        let ga_g = Dispatch::bellows_grad_accum_multi(
+            vec![g1_g.clone().into_dispatch(), g3_g.clone().into_dispatch()],
+            vec![g1_g.clone().into_dispatch(), g3b_g.clone().into_dispatch()],
+        );
+        let ga_f = Dispatch::bellows_grad_accum_multi(
+            vec![g1_f.clone().into_dispatch(), g3_f.clone().into_dispatch()],
+            vec![g1_f.clone().into_dispatch(), g3b_f.clone().into_dispatch()],
+        );
+        // Global sq-norm on count=1 and count=3
+        let sn_g = Tensor::<1>::from_dispatch(Dispatch::bellows_global_sq_norm(
+            vec![g1_g.clone().into_dispatch(), g3_g.clone().into_dispatch()],
+            0.5_f32,
+        ));
+        let sn_f = Tensor::<1>::from_dispatch(Dispatch::bellows_global_sq_norm(
+            vec![g1_f.clone().into_dispatch(), g3_f.clone().into_dispatch()],
+            0.5_f32,
+        ));
+        // AdamW on count=1 and count=3 (first_step=true, then step 2 in-place)
+        let inv_bc1 = 1.0_f32 / (1.0 - 0.9);
+        let inv_bc2 = 1.0_f32 / (1.0 - 0.99);
+        let aw1_g = Dispatch::bellows_adamw_multi(
+            vec![w1_g.into_dispatch(), w3_g.into_dispatch()],
+            vec![g1_g.into_dispatch(), g3_g.into_dispatch()],
+            Vec::new(),
+            Vec::new(),
+            vec![1.0, 0.999],
+            true,
+            1e-3,
+            0.9,
+            0.99,
+            inv_bc1,
+            inv_bc2,
+            1e-8,
+            0.5,
+        );
+        let aw1_f = Dispatch::bellows_adamw_multi(
+            vec![w1_f.into_dispatch(), w3_f.into_dispatch()],
+            vec![g1_f.into_dispatch(), g3_f.into_dispatch()],
+            Vec::new(),
+            Vec::new(),
+            vec![1.0, 0.999],
+            true,
+            1e-3,
+            0.9,
+            0.99,
+            inv_bc1,
+            inv_bc2,
+            1e-8,
+            0.5,
+        );
+        inner_dev.sync().expect("sync after sub-4 T6 edge test");
+
+        let st_sub = linear_accel_stats();
+        assert_eq!(st_sub.metal_grad_accum, 1);
+        assert_eq!(st_sub.metal_global_norm, 1);
+        assert_eq!(st_sub.metal_adamw, 1);
+        assert_eq!(st_sub.t6_optim_fallbacks, 0);
+
+        for (ag, af) in ga_g.into_iter().zip(ga_f) {
+            let vg = to_vec_f32(&Tensor::<1>::from_dispatch(ag));
+            let vf = to_vec_f32(&Tensor::<1>::from_dispatch(af));
+            assert_eq!(vg.len(), vf.len());
+            for (a, b) in vg.iter().zip(vf.iter()) {
+                assert!((a - b).abs() < 1e-6, "sub-4 grad_accum diff: {a} vs {b}");
+            }
+        }
+        let sng = to_vec_f32(&sn_g)[0];
+        let snf = to_vec_f32(&sn_f)[0];
+        assert!(
+            (sng - snf).abs() < 1e-6,
+            "sub-4 sq_norm diff: {sng} vs {snf}"
+        );
+        for (ag, af) in aw1_g.into_iter().zip(aw1_f) {
+            let vg = to_vec_f32(&Tensor::<1>::from_dispatch(ag));
+            let vf = to_vec_f32(&Tensor::<1>::from_dispatch(af));
+            assert_eq!(vg.len(), vf.len());
+            for (a, b) in vg.iter().zip(vf.iter()) {
+                assert!((a - b).abs() < 1e-6, "sub-4 adamw diff: {a} vs {b}");
+            }
+        }
+    }
+
+    // 6. T6 MPS > 3072 disjoint tiling (N=4096, rM=4096, 4096x4096 2D dW, uneven remainder N=3074)
+    //    AND extended Batched Split-K (768x768 sk=8 at M=4096, 1024x1024 sk=4 at M=2048) vs CPU FP32!
+    {
+        set_optim_accel_mode(MetalOpMode::Stock).unwrap();
+        set_precision_mode(PrecisionMode::AmpFp16);
+        let mut rng = DetRng::new(0x7600_4096);
+
+        // 6a: fc1 shape [64, 1024] @ [1024, 4096] (out_f16=true, store_w_transposed=true -> tileN=2048 fwd, tileM=2048 dW)
+        // 6b: fc2 shape [64, 4096] @ [4096, 1024] (out_f16=false, store_w_transposed=false -> tileN=2048 dX, tileM=2048 dW)
+        // 6c: uneven remainder [64, 512] @ [512, 3074] (tile0=2048 + tile1=1026 in fwd & dW!)
+        // 6d: 2D >3072x>3072 [64, 3074] @ [3074, 3074] (tiles BOTH rM and rN in dW!)
+        // 6e: attn proj [4096, 768] @ [768, 768] (extended Split-K sk=8 on dW)
+        // 6f: attn proj [2048, 1024] @ [1024, 1024] (extended Split-K sk=4 on dW)
+        for &(m, k, n, out_f16) in &[
+            (64usize, 1024usize, 4096usize, true),
+            (64usize, 4096usize, 1024usize, false),
+            (64usize, 512usize, 3074usize, false),
+            (64usize, 3074usize, 3074usize, false),
+            (4096usize, 768usize, 768usize, false),
+            (2048usize, 1024usize, 1024usize, false),
+        ] {
+            let xv = rng.fill_vec(m * k, 0.3);
+            let wv = rng.fill_vec(k * n, 0.04);
+            let bv = rng.fill_vec(n, 0.02);
+            let gv = rng.fill_vec(m * n, 0.1);
+
+            let xr =
+                Tensor::<2>::from_data(TensorData::new(xv.clone(), [m, k]), &flex).require_grad();
+            let wr =
+                Tensor::<2>::from_data(TensorData::new(wv.clone(), [k, n]), &flex).require_grad();
+            let br = Tensor::<1>::from_data(TensorData::new(bv.clone(), [n]), &flex).require_grad();
+            let gr = Tensor::<2>::from_data(TensorData::new(gv.clone(), [m, n]), &flex);
+            let yr = burn::tensor::module::linear(xr.clone(), wr.clone(), Some(br.clone()));
+            let gsr = (yr.clone() * gr).sum().backward();
+
+            reset_linear_accel_stats();
+            let xe = Tensor::<2>::from_data(TensorData::new(xv, [m, k]), &device)
+                .cast(DType::F16)
+                .require_grad();
+            let we = Tensor::<2>::from_data(TensorData::new(wv, [k, n]), &device).require_grad();
+            let be = Tensor::<1>::from_data(TensorData::new(bv, [n]), &device).require_grad();
+            let ge_f32 = Tensor::<2>::from_data(TensorData::new(gv, [m, n]), &device);
+            let ge = if out_f16 {
+                ge_f32.cast(DType::F16)
+            } else {
+                ge_f32
+            };
+            let ye = bellows_amp_linear_tensor(xe.clone(), we.clone(), Some(be.clone()), out_f16);
+            let gse = (ye.clone() * ge).sum().backward();
+            device
+                .sync()
+                .expect("sync after T6 tiled/splitk amp linear");
+
+            let st = linear_accel_stats();
+            assert_eq!(st.amp_linear_fwd, 1, "shape {m}x{k}x{n}: {st:?}");
+            assert_eq!(st.amp_linear_bwd, 1, "shape {m}x{k}x{n}: {st:?}");
+            assert_eq!(st.t4_op_fallbacks, 0, "shape {m}x{k}x{n}: {st:?}");
+
+            let ye_f32 = if out_f16 { ye.cast(DType::F32) } else { ye };
+            let (_, y_rel) = rel_l2_diff(&to_vec_f32(&ye_f32), &to_vec_f32(&yr));
+            let (_, dx_rel) = rel_l2_diff(
+                &to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32)),
+                &to_vec_f32(&xr.grad(&gsr).unwrap()),
+            );
+            let (_, dw_rel) = rel_l2_diff(
+                &to_vec_f32(&we.grad(&gse).unwrap()),
+                &to_vec_f32(&wr.grad(&gsr).unwrap()),
+            );
+            let (_, db_rel) = rel_l2_diff(
+                &to_vec_f32(&be.grad(&gse).unwrap()),
+                &to_vec_f32(&br.grad(&gsr).unwrap()),
+            );
+            eprintln!(
+                "[t6-mps-tile] {m}x{k}x{n} out_f16={out_f16}: y_rel={y_rel:.2e} dx_rel={dx_rel:.2e} dw_rel={dw_rel:.2e} db_rel={db_rel:.2e}"
+            );
+            assert!(
+                y_rel < 3e-3 && dx_rel < 3e-3 && dw_rel < 3e-3 && db_rel < 3e-3,
+                "T6 tiled/splitk AMP mismatch on {m}x{k}x{n}: y={y_rel} dx={dx_rel} dw={dw_rel} db={db_rel}"
+            );
+        }
+    }
+
+    set_optim_accel_mode(MetalOpMode::Stock).unwrap();
+    set_precision_mode(PrecisionMode::Fp32);
+    assert_eq!(wgpu_metal_async_error_count(0), 0);
+}

@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::{ModelConfig, OptimConfig, TrainConfig};
 use crate::data::{DatasetFingerprint, SamplerState, sha256_hex};
@@ -181,25 +182,40 @@ pub fn save_checkpoint(
 
     let meta_bytes = serde_json::to_vec(&meta)
         .map_err(|e| format!("failed to serialize checkpoint meta: {e}"))?;
-    let mut full = Vec::with_capacity(8 + 8 + meta_bytes.len() + blob.len());
-    full.extend_from_slice(MAGIC);
-    full.extend_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
-    full.extend_from_slice(&meta_bytes);
-    full.extend_from_slice(&blob);
+    let meta_len_le = (meta_bytes.len() as u64).to_le_bytes();
 
-    let file_hash = sha256_hex(&full);
+    // Stream directly to disk with incremental SHA-256 (avoids doubling host RAM for 250M+ models).
+    let mut hasher = Sha256::new();
+    hasher.update(MAGIC);
+    hasher.update(meta_len_le);
+    hasher.update(&meta_bytes);
+    hasher.update(&blob);
+    let digest = hasher.finalize();
+    let mut file_hash = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut file_hash, "{b:02x}");
+    }
 
     let tmp_path = path.with_extension("ckpt.tmp");
     {
-        let mut f = File::create(&tmp_path).map_err(|e| {
+        let file = File::create(&tmp_path).map_err(|e| {
             format!(
                 "failed to create temp checkpoint {}: {e}",
                 tmp_path.display()
             )
         })?;
-        f.write_all(&full)
+        let mut f = BufWriter::new(file);
+        f.write_all(MAGIC)
+            .and_then(|()| f.write_all(&meta_len_le))
+            .and_then(|()| f.write_all(&meta_bytes))
+            .and_then(|()| f.write_all(&blob))
+            .and_then(|()| f.flush())
             .map_err(|e| format!("failed to write temp checkpoint: {e}"))?;
-        f.sync_all()
+        let file = f
+            .into_inner()
+            .map_err(|e| format!("failed to flush temp checkpoint: {e}"))?;
+        file.sync_all()
             .map_err(|e| format!("failed to fsync temp checkpoint: {e}"))?;
     }
     fs::rename(&tmp_path, path)

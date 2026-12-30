@@ -1,13 +1,216 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use burn::backend::Dispatch;
+use burn::backend::tensor::FloatTensor;
 use burn::module::Param;
 use burn::optim::{AdamW, AdamWConfig, AdamWState, AdaptiveMomentumState, Optimizer};
 use burn::tensor::{Device, Gradients, Tensor};
 use serde::{Deserialize, Serialize};
 
 use crate::config::OptimConfig;
+use crate::metal_linear::{BellowsOptimBackend, MetalOpMode, optim_accel_mode};
 use crate::model::{CausalLm, HostTensor, ParamTensorMut, ParamTensorRef, param_uses_weight_decay};
+
+pub enum ExtractedGrad {
+    D1(Tensor<1>),
+    D2(Tensor<2>),
+}
+
+/// Accumulates parameter gradients across `K >= 1` microbatches in deterministic named-parameter
+/// order, releasing each microbatch's autodiff graph before the next microbatch executes.
+pub struct GradAccumulator {
+    grads: Option<Vec<(String, ExtractedGrad)>>,
+    microbatches: usize,
+}
+
+impl Default for GradAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GradAccumulator {
+    pub fn new() -> Self {
+        Self {
+            grads: None,
+            microbatches: 0,
+        }
+    }
+
+    pub fn microbatches(&self) -> usize {
+        self.microbatches
+    }
+
+    pub fn accumulate_consuming(&mut self, model: &CausalLm, grads: Gradients) {
+        let extracted = extract_grads_consuming(model, grads);
+        self.accumulate_extracted(extracted);
+    }
+
+    pub fn accumulate_borrowing(&mut self, model: &CausalLm, grads: &Gradients) {
+        let extracted = extract_grads_borrowing(model, grads);
+        self.accumulate_extracted(extracted);
+    }
+
+    pub fn accumulate_extracted(&mut self, incoming: Vec<(String, ExtractedGrad)>) {
+        self.microbatches += 1;
+        let Some(existing) = self.grads.take() else {
+            self.grads = Some(incoming);
+            return;
+        };
+        assert_eq!(
+            existing.len(),
+            incoming.len(),
+            "gradient count mismatch during microbatch accumulation"
+        );
+        if optim_accel_mode() == MetalOpMode::Metal {
+            let mut meta = Vec::with_capacity(existing.len());
+            let mut dst_prims: Vec<FloatTensor<Dispatch>> = Vec::with_capacity(existing.len());
+            let mut src_prims: Vec<FloatTensor<Dispatch>> = Vec::with_capacity(incoming.len());
+            for ((name, d), (inc_name, s)) in existing.into_iter().zip(incoming) {
+                debug_assert_eq!(name, inc_name);
+                match (d, s) {
+                    (ExtractedGrad::D1(dt), ExtractedGrad::D1(st)) => {
+                        meta.push((name, 1usize));
+                        dst_prims.push(dt.into_dispatch());
+                        src_prims.push(st.into_dispatch());
+                    }
+                    (ExtractedGrad::D2(dt), ExtractedGrad::D2(st)) => {
+                        meta.push((name, 2usize));
+                        dst_prims.push(dt.into_dispatch());
+                        src_prims.push(st.into_dispatch());
+                    }
+                    _ => unreachable!("gradient rank mismatch during accumulation"),
+                }
+            }
+            let out_prims = Dispatch::bellows_grad_accum_multi(dst_prims, src_prims);
+            let merged = meta
+                .into_iter()
+                .zip(out_prims)
+                .map(|((name, rank), prim)| {
+                    let g = if rank == 1 {
+                        ExtractedGrad::D1(Tensor::<1>::from_dispatch(prim))
+                    } else {
+                        ExtractedGrad::D2(Tensor::<2>::from_dispatch(prim))
+                    };
+                    (name, g)
+                })
+                .collect();
+            self.grads = Some(merged);
+        } else {
+            let merged = existing
+                .into_iter()
+                .zip(incoming)
+                .map(|((name, d), (inc_name, s))| {
+                    debug_assert_eq!(name, inc_name);
+                    match (d, s) {
+                        (ExtractedGrad::D1(a), ExtractedGrad::D1(b)) => {
+                            (name, ExtractedGrad::D1(a + b))
+                        }
+                        (ExtractedGrad::D2(a), ExtractedGrad::D2(b)) => {
+                            (name, ExtractedGrad::D2(a + b))
+                        }
+                        _ => unreachable!("gradient rank mismatch during accumulation"),
+                    }
+                })
+                .collect();
+            self.grads = Some(merged);
+        }
+    }
+
+    pub fn into_grads(self) -> Vec<(String, ExtractedGrad)> {
+        self.grads
+            .expect("GradAccumulator::into_grads called with zero accumulated microbatches")
+    }
+}
+
+pub fn extract_grads_borrowing(
+    model: &CausalLm,
+    grads: &Gradients,
+) -> Vec<(String, ExtractedGrad)> {
+    let mut extracted = Vec::new();
+    model.visit_named_params(|name, param| match param {
+        ParamTensorRef::D1(p) => {
+            let g = p
+                .grad(grads)
+                .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
+            extracted.push((name, ExtractedGrad::D1(g)));
+        }
+        ParamTensorRef::D2(p) => {
+            let g = p
+                .grad(grads)
+                .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
+            extracted.push((name, ExtractedGrad::D2(g)));
+        }
+    });
+    extracted
+}
+
+pub fn extract_grads_consuming(
+    model: &CausalLm,
+    mut grads: Gradients,
+) -> Vec<(String, ExtractedGrad)> {
+    let mut extracted = Vec::new();
+    model.visit_named_params(|name, param| match param {
+        ParamTensorRef::D1(p) => {
+            let g = p
+                .grad_remove(&mut grads)
+                .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
+            extracted.push((name, ExtractedGrad::D1(g)));
+        }
+        ParamTensorRef::D2(p) => {
+            let g = p
+                .grad_remove(&mut grads)
+                .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
+            extracted.push((name, ExtractedGrad::D2(g)));
+        }
+    });
+    drop(grads);
+    extracted
+}
+
+fn compute_global_sq_norm_tensor(
+    extracted: &[(String, ExtractedGrad)],
+    has_loss_scale: bool,
+    inv_scale: f32,
+) -> Tensor<1> {
+    if optim_accel_mode() == MetalOpMode::Metal {
+        let prims: Vec<FloatTensor<Dispatch>> = extracted
+            .iter()
+            .map(|(_, g)| match g {
+                ExtractedGrad::D1(t) => t.clone().into_dispatch(),
+                ExtractedGrad::D2(t) => t.clone().into_dispatch(),
+            })
+            .collect();
+        let eff_inv = if has_loss_scale { inv_scale } else { 1.0_f32 };
+        return Tensor::<1>::from_dispatch(Dispatch::bellows_global_sq_norm(prims, eff_inv));
+    }
+
+    let mut total_sq_norm: Option<Tensor<1>> = None;
+    for (_, g) in extracted {
+        let sq = match g {
+            ExtractedGrad::D1(t) => {
+                if has_loss_scale {
+                    t.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    t.clone().square().sum()
+                }
+            }
+            ExtractedGrad::D2(t) => {
+                if has_loss_scale {
+                    t.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    t.clone().square().sum()
+                }
+            }
+        };
+        total_sq_norm = Some(match total_sq_norm.take() {
+            Some(acc) => acc + sq,
+            None => sq,
+        });
+    }
+    total_sq_norm.expect("model has no trainable parameters")
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PhasedOptimTiming {
@@ -231,12 +434,259 @@ impl GlobalClipAdamW {
 
     /// Scale `loss` before calling `.backward()`. No-op when `GradScaler` is disabled or scale == 1.0.
     pub fn scale_loss(&self, loss: Tensor<1>) -> Tensor<1> {
-        let scale = self.current_loss_scale();
-        if self.scaler_config.enabled && scale != 1.0 {
+        self.scale_loss_for_accum(loss, 1)
+    }
+
+    /// Scale `loss` by `loss_scale / grad_accum_steps` before `.backward()` so accumulated
+    /// microbatch gradients match the mean gradient scaled by `loss_scale`.
+    pub fn scale_loss_for_accum(&self, loss: Tensor<1>, grad_accum_steps: usize) -> Tensor<1> {
+        assert!(grad_accum_steps >= 1, "grad_accum_steps must be >= 1");
+        let scale = self.current_loss_scale() / (grad_accum_steps as f32);
+        if scale != 1.0 {
             loss.mul_scalar(scale)
         } else {
             loss
         }
+    }
+
+    fn apply_adamw_update(
+        &mut self,
+        model: &mut CausalLm,
+        extracted: Vec<(String, ExtractedGrad)>,
+        effective_grad_scale: f32,
+        lr: f64,
+        force_mul_scalar: bool,
+    ) {
+        if optim_accel_mode() == MetalOpMode::Metal {
+            let n = extracted.len();
+            let next_t = self.step + 1;
+            let first_step = self.step == 0 && self.states.is_empty();
+            let w_dev = model.tok_emb.weight.val().device();
+            let dummy_1d = Tensor::<1>::zeros([1], &w_dev);
+            let dummy_2d = Tensor::<2>::zeros([1, 1], &w_dev);
+
+            let mut meta = Vec::with_capacity(n);
+            let mut ws: Vec<FloatTensor<Dispatch>> = Vec::with_capacity(n);
+            let mut gs: Vec<FloatTensor<Dispatch>> = Vec::with_capacity(n);
+            let mut m1s: Vec<FloatTensor<Dispatch>> = if first_step {
+                Vec::new()
+            } else {
+                Vec::with_capacity(n)
+            };
+            let mut m2s: Vec<FloatTensor<Dispatch>> = if first_step {
+                Vec::new()
+            } else {
+                Vec::with_capacity(n)
+            };
+            let mut wd_factors = Vec::with_capacity(n);
+
+            let mut grad_iter = extracted.into_iter();
+            let states = &mut self.states;
+            let wd_cfg = self.config.weight_decay as f64;
+
+            model.map_named_params_mut(|name, param| {
+                let (g_name, g_enum) = grad_iter
+                    .next()
+                    .expect("gradient count mismatch during Metal AdamW update");
+                debug_assert_eq!(name, g_name);
+                match (param, g_enum) {
+                    (ParamTensorMut::D1(p), ExtractedGrad::D1(g)) => {
+                        let id = p.id;
+                        let w_inner = p.val().inner();
+                        // Release Param's reference to `w` so `w_inner` is uniquely owned
+                        // (`TensorStatus::ReadWrite` in burn-fusion -> true in-place update).
+                        *p = Param::initialized(id, dummy_1d.clone());
+                        ws.push(w_inner.into_dispatch());
+                        gs.push(g.into_dispatch());
+                        if !first_step {
+                            let prev = states
+                                .remove(&name)
+                                .unwrap_or_else(|| panic!("missing AdamW state for {name}"));
+                            match prev {
+                                ParamAdamState::D1(st) => {
+                                    m1s.push(st.momentum.moment_1.into_dispatch());
+                                    m2s.push(st.momentum.moment_2.into_dispatch());
+                                }
+                                ParamAdamState::D2(_) => {
+                                    panic!("rank mismatch in AdamW state for {name}")
+                                }
+                            }
+                        }
+                        let wd = if param_uses_weight_decay(&name, 1) {
+                            wd_cfg
+                        } else {
+                            0.0
+                        };
+                        wd_factors.push((1.0_f64 - lr * wd) as f32);
+                        meta.push((name, 1usize, id));
+                    }
+                    (ParamTensorMut::D2(p), ExtractedGrad::D2(g)) => {
+                        let id = p.id;
+                        let w_inner = p.val().inner();
+                        *p = Param::initialized(id, dummy_2d.clone());
+                        ws.push(w_inner.into_dispatch());
+                        gs.push(g.into_dispatch());
+                        if !first_step {
+                            let prev = states
+                                .remove(&name)
+                                .unwrap_or_else(|| panic!("missing AdamW state for {name}"));
+                            match prev {
+                                ParamAdamState::D2(st) => {
+                                    m1s.push(st.momentum.moment_1.into_dispatch());
+                                    m2s.push(st.momentum.moment_2.into_dispatch());
+                                }
+                                ParamAdamState::D1(_) => {
+                                    panic!("rank mismatch in AdamW state for {name}")
+                                }
+                            }
+                        }
+                        let wd = if param_uses_weight_decay(&name, 2) {
+                            wd_cfg
+                        } else {
+                            0.0
+                        };
+                        wd_factors.push((1.0_f64 - lr * wd) as f32);
+                        meta.push((name, 2usize, id));
+                    }
+                    _ => unreachable!("parameter rank mismatch"),
+                }
+            });
+            assert!(grad_iter.next().is_none(), "leftover gradients after step");
+
+            let t_i32 = next_t as i32;
+            let inv_bc1 = (1.0_f64 / (1.0_f64 - (self.config.beta1 as f64).powi(t_i32))) as f32;
+            let inv_bc2 = (1.0_f64 / (1.0_f64 - (self.config.beta2 as f64).powi(t_i32))) as f32;
+            let mut outs = Dispatch::bellows_adamw_multi(
+                ws,
+                gs,
+                m1s,
+                m2s,
+                wd_factors,
+                first_step,
+                lr as f32,
+                self.config.beta1,
+                self.config.beta2,
+                inv_bc1,
+                inv_bc2,
+                self.config.epsilon,
+                effective_grad_scale,
+            );
+            assert_eq!(
+                outs.len(),
+                n * 3,
+                "bellows_adamw_multi output length mismatch"
+            );
+            let m2_outs = outs.split_off(n * 2);
+            let m1_outs = outs.split_off(n);
+            let w_outs = outs;
+
+            let mut w_iter = w_outs.into_iter();
+            let mut m1_iter = m1_outs.into_iter();
+            let mut m2_iter = m2_outs.into_iter();
+            let mut meta_iter = meta.into_iter();
+
+            model.map_named_params_mut(|name, param| {
+                let (m_name, rank, id) = meta_iter.next().expect("meta mismatch");
+                debug_assert_eq!(name, m_name);
+                let w_p = w_iter.next().expect("w_out mismatch");
+                let m1_p = m1_iter.next().expect("m1_out mismatch");
+                let m2_p = m2_iter.next().expect("m2_out mismatch");
+                match (param, rank) {
+                    (ParamTensorMut::D1(p), 1) => {
+                        let w_new =
+                            Tensor::from_inner(Tensor::<1>::from_dispatch(w_p)).require_grad();
+                        *p = Param::initialized(id, w_new);
+                        states.insert(
+                            name,
+                            ParamAdamState::D1(AdamWState::new(AdaptiveMomentumState {
+                                time: next_t,
+                                moment_1: Tensor::<1>::from_dispatch(m1_p),
+                                moment_2: Tensor::<1>::from_dispatch(m2_p),
+                                max_moment_2: None,
+                            })),
+                        );
+                    }
+                    (ParamTensorMut::D2(p), 2) => {
+                        let w_new =
+                            Tensor::from_inner(Tensor::<2>::from_dispatch(w_p)).require_grad();
+                        *p = Param::initialized(id, w_new);
+                        states.insert(
+                            name,
+                            ParamAdamState::D2(AdamWState::new(AdaptiveMomentumState {
+                                time: next_t,
+                                moment_1: Tensor::<2>::from_dispatch(m1_p),
+                                moment_2: Tensor::<2>::from_dispatch(m2_p),
+                                max_moment_2: None,
+                            })),
+                        );
+                    }
+                    _ => unreachable!("parameter rank mismatch during Metal AdamW restore"),
+                }
+            });
+            return;
+        }
+
+        // Stock Burn per-parameter AdamW update on GPU.
+        let mut grad_iter = extracted.into_iter();
+        let decay_opt = &self.adamw_decay;
+        let no_decay_opt = &self.adamw_no_decay;
+        let states = &mut self.states;
+
+        model.map_named_params_mut(|name, param| {
+            let (g_name, g_enum) = grad_iter
+                .next()
+                .expect("gradient count mismatch during optimizer update");
+            debug_assert_eq!(name, g_name);
+
+            match (param, g_enum) {
+                (ParamTensorMut::D1(p), ExtractedGrad::D1(mut g)) => {
+                    if force_mul_scalar || effective_grad_scale != 1.0 {
+                        g = g.mul_scalar(effective_grad_scale);
+                    }
+                    let opt = if param_uses_weight_decay(&name, 1) {
+                        decay_opt
+                    } else {
+                        no_decay_opt
+                    };
+                    let prev = states.remove(&name).map(|s| match s {
+                        ParamAdamState::D1(st) => st,
+                        ParamAdamState::D2(_) => panic!("rank mismatch in AdamW state for {name}"),
+                    });
+                    let w_inner = p.val().inner();
+                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
+                    if let Some(st) = next_state {
+                        states.insert(name, ParamAdamState::D1(st));
+                    }
+                    let id = p.id;
+                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
+                    *p = Param::initialized(id, w_new);
+                }
+                (ParamTensorMut::D2(p), ExtractedGrad::D2(mut g)) => {
+                    if force_mul_scalar || effective_grad_scale != 1.0 {
+                        g = g.mul_scalar(effective_grad_scale);
+                    }
+                    let opt = if param_uses_weight_decay(&name, 2) {
+                        decay_opt
+                    } else {
+                        no_decay_opt
+                    };
+                    let prev = states.remove(&name).map(|s| match s {
+                        ParamAdamState::D2(st) => st,
+                        ParamAdamState::D1(_) => panic!("rank mismatch in AdamW state for {name}"),
+                    });
+                    let w_inner = p.val().inner();
+                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
+                    if let Some(st) = next_state {
+                        states.insert(name, ParamAdamState::D2(st));
+                    }
+                    let id = p.id;
+                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
+                    *p = Param::initialized(id, w_new);
+                }
+                _ => unreachable!("parameter rank mismatch"),
+            }
+        });
+        assert!(grad_iter.next().is_none(), "leftover gradients after step");
     }
 
     pub fn restore_scaler(
@@ -280,172 +730,15 @@ impl GlobalClipAdamW {
     /// 1. Compute global squared gradient L2 norm on GPU across all trainable parameters.
     /// 2. Read back combined 2-element `[loss, total_sq_norm]` (8 bytes) once to host.
     /// 3. Verify finiteness and compute global clip multiplier `min(1.0, max_norm / grad_norm)`.
-    /// 4. Scale gradients on GPU and apply stock Burn `AdamW::step` per parameter on GPU.
+    /// 4. Scale gradients on GPU and apply `AdamW` update per parameter on GPU.
     pub fn step_with_loss(
         &mut self,
         model: &mut CausalLm,
         loss: Tensor<1>,
         grads: &Gradients,
     ) -> Result<StepStats, String> {
-        enum ExtractedGrad {
-            D1(Tensor<1>),
-            D2(Tensor<2>),
-        }
-
-        let mut extracted: Vec<(String, ExtractedGrad)> = Vec::new();
-        let mut total_sq_norm: Option<Tensor<1>> = None;
-        let used_scale = self.current_loss_scale();
-        let inv_scale = 1.0_f32 / used_scale;
-        let has_loss_scale = self.scaler_config.enabled && used_scale != 1.0;
-
-        // Pass 1: extract every parameter's gradient and accumulate unscaled squared L2 norm on GPU.
-        model.visit_named_params(|name, param| match param {
-            ParamTensorRef::D1(p) => {
-                let g = p
-                    .grad(grads)
-                    .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
-                let sq = if has_loss_scale {
-                    g.clone().mul_scalar(inv_scale).square().sum()
-                } else {
-                    g.clone().square().sum()
-                };
-                total_sq_norm = Some(match total_sq_norm.take() {
-                    Some(acc) => acc + sq,
-                    None => sq,
-                });
-                extracted.push((name, ExtractedGrad::D1(g)));
-            }
-            ParamTensorRef::D2(p) => {
-                let g = p
-                    .grad(grads)
-                    .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
-                let sq = if has_loss_scale {
-                    g.clone().mul_scalar(inv_scale).square().sum()
-                } else {
-                    g.clone().square().sum()
-                };
-                total_sq_norm = Some(match total_sq_norm.take() {
-                    Some(acc) => acc + sq,
-                    None => sq,
-                });
-                extracted.push((name, ExtractedGrad::D2(g)));
-            }
-        });
-
-        let sq_norm_tensor = total_sq_norm.expect("model has no trainable parameters");
-        // Single 8-byte host readback combining [loss, total_sq_norm] (both inner non-autodiff GPU tensors).
-        let diag = Tensor::<1>::cat(vec![loss.inner(), sq_norm_tensor], 0)
-            .to_data()
-            .try_to_vec::<f32>()
-            .map_err(|e| format!("failed to read [loss, sq_norm]: {e:?}"))?;
-        let loss_val = diag[0];
-        let sq_norm_val = diag[1];
-        if !loss_val.is_finite() {
-            return Err(format!("non-finite loss detected: {loss_val}"));
-        }
-        let grad_overflow =
-            !sq_norm_val.is_finite() || sq_norm_val < 0.0 || !sq_norm_val.sqrt().is_finite();
-        if grad_overflow {
-            if self.scaler_config.enabled {
-                drop(extracted);
-                self.record_overflow_skip();
-                return Ok(StepStats {
-                    loss: loss_val,
-                    pre_clip_grad_norm: f32::INFINITY,
-                    clip_scale: 0.0,
-                    lr: self.config.lr,
-                    optimizer_step: self.step,
-                    loss_scale: used_scale,
-                    skipped_overflow: true,
-                });
-            }
-            return Err(format!(
-                "invalid squared gradient norm detected: {sq_norm_val}"
-            ));
-        }
-
-        let pre_clip_grad_norm = sq_norm_val.sqrt();
-        let max_norm = self.config.grad_clip_norm;
-        let clip_scale = if max_norm > 0.0 && pre_clip_grad_norm > max_norm {
-            max_norm / pre_clip_grad_norm
-        } else {
-            1.0_f32
-        };
-        let effective_grad_scale = inv_scale * clip_scale;
-
-        // Pass 2: apply combined unscale * clip multiplier + stock Burn AdamW update on GPU.
-        let mut grad_iter = extracted.into_iter();
-        let lr = self.config.lr;
-        let decay_opt = &self.adamw_decay;
-        let no_decay_opt = &self.adamw_no_decay;
-        let states = &mut self.states;
-
-        model.map_named_params_mut(|name, param| {
-            let (g_name, g_enum) = grad_iter
-                .next()
-                .expect("gradient count mismatch during optimizer update");
-            debug_assert_eq!(name, g_name);
-
-            match (param, g_enum) {
-                (ParamTensorMut::D1(p), ExtractedGrad::D1(mut g)) => {
-                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
-                        g = g.mul_scalar(effective_grad_scale);
-                    }
-                    let opt = if param_uses_weight_decay(&name, 1) {
-                        decay_opt
-                    } else {
-                        no_decay_opt
-                    };
-                    let prev = states.remove(&name).map(|s| match s {
-                        ParamAdamState::D1(st) => st,
-                        ParamAdamState::D2(_) => panic!("rank mismatch in AdamW state for {name}"),
-                    });
-                    let w_inner = p.val().inner();
-                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
-                    if let Some(st) = next_state {
-                        states.insert(name, ParamAdamState::D1(st));
-                    }
-                    let id = p.id;
-                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
-                    *p = Param::initialized(id, w_new);
-                }
-                (ParamTensorMut::D2(p), ExtractedGrad::D2(mut g)) => {
-                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
-                        g = g.mul_scalar(effective_grad_scale);
-                    }
-                    let opt = if param_uses_weight_decay(&name, 2) {
-                        decay_opt
-                    } else {
-                        no_decay_opt
-                    };
-                    let prev = states.remove(&name).map(|s| match s {
-                        ParamAdamState::D2(st) => st,
-                        ParamAdamState::D1(_) => panic!("rank mismatch in AdamW state for {name}"),
-                    });
-                    let w_inner = p.val().inner();
-                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
-                    if let Some(st) = next_state {
-                        states.insert(name, ParamAdamState::D2(st));
-                    }
-                    let id = p.id;
-                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
-                    *p = Param::initialized(id, w_new);
-                }
-                _ => unreachable!("parameter rank mismatch"),
-            }
-        });
-        assert!(grad_iter.next().is_none(), "leftover gradients after step");
-
-        self.record_clean_step();
-        Ok(StepStats {
-            loss: loss_val,
-            pre_clip_grad_norm,
-            clip_scale,
-            lr,
-            optimizer_step: self.step,
-            loss_scale: used_scale,
-            skipped_overflow: false,
-        })
+        let extracted = extract_grads_borrowing(model, grads);
+        self.step_with_extracted_grads(model, loss, extracted, None, false, None)
     }
 
     /// Mathematically equivalent to `step_with_loss`, but consumes `grads` via `grad_remove`
@@ -457,57 +750,31 @@ impl GlobalClipAdamW {
         &mut self,
         model: &mut CausalLm,
         loss: Tensor<1>,
-        mut grads: Gradients,
+        grads: Gradients,
         device: &Device,
         flush_after_step: bool,
     ) -> Result<StepStats, String> {
-        enum ExtractedGrad {
-            D1(Tensor<1>),
-            D2(Tensor<2>),
-        }
+        let extracted = extract_grads_consuming(model, grads);
+        self.step_with_extracted_grads(model, loss, extracted, Some(device), flush_after_step, None)
+    }
 
-        let mut extracted: Vec<(String, ExtractedGrad)> = Vec::new();
-        let mut total_sq_norm: Option<Tensor<1>> = None;
+    /// Execute one optimization step from pre-extracted (single or microbatch-accumulated)
+    /// gradients with an optional per-step learning-rate override.
+    pub fn step_with_extracted_grads(
+        &mut self,
+        model: &mut CausalLm,
+        loss: Tensor<1>,
+        extracted: Vec<(String, ExtractedGrad)>,
+        device: Option<&Device>,
+        flush_after_step: bool,
+        lr_override: Option<f64>,
+    ) -> Result<StepStats, String> {
         let used_scale = self.current_loss_scale();
         let inv_scale = 1.0_f32 / used_scale;
         let has_loss_scale = self.scaler_config.enabled && used_scale != 1.0;
+        let lr = lr_override.unwrap_or(self.config.lr);
 
-        // Pass 1: remove every parameter's gradient in deterministic order and accumulate sq norm.
-        model.visit_named_params(|name, param| match param {
-            ParamTensorRef::D1(p) => {
-                let g = p
-                    .grad_remove(&mut grads)
-                    .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
-                let sq = if has_loss_scale {
-                    g.clone().mul_scalar(inv_scale).square().sum()
-                } else {
-                    g.clone().square().sum()
-                };
-                total_sq_norm = Some(match total_sq_norm.take() {
-                    Some(acc) => acc + sq,
-                    None => sq,
-                });
-                extracted.push((name, ExtractedGrad::D1(g)));
-            }
-            ParamTensorRef::D2(p) => {
-                let g = p
-                    .grad_remove(&mut grads)
-                    .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
-                let sq = if has_loss_scale {
-                    g.clone().mul_scalar(inv_scale).square().sum()
-                } else {
-                    g.clone().square().sum()
-                };
-                total_sq_norm = Some(match total_sq_norm.take() {
-                    Some(acc) => acc + sq,
-                    None => sq,
-                });
-                extracted.push((name, ExtractedGrad::D2(g)));
-            }
-        });
-        drop(grads);
-
-        let sq_norm_tensor = total_sq_norm.expect("model has no trainable parameters");
+        let sq_norm_tensor = compute_global_sq_norm_tensor(&extracted, has_loss_scale, inv_scale);
         let diag = Tensor::<1>::cat(vec![loss.inner(), sq_norm_tensor], 0)
             .to_data()
             .try_to_vec::<f32>()
@@ -522,9 +789,8 @@ impl GlobalClipAdamW {
         if grad_overflow {
             if self.scaler_config.enabled {
                 drop(extracted);
-                if flush_after_step {
-                    device
-                        .flush()
+                if flush_after_step && let Some(dev) = device {
+                    dev.flush()
                         .map_err(|e| format!("post-overflow flush failed: {e:?}"))?;
                 }
                 self.record_overflow_skip();
@@ -532,7 +798,7 @@ impl GlobalClipAdamW {
                     loss: loss_val,
                     pre_clip_grad_norm: f32::INFINITY,
                     clip_scale: 0.0,
-                    lr: self.config.lr,
+                    lr,
                     optimizer_step: self.step,
                     loss_scale: used_scale,
                     skipped_overflow: true,
@@ -552,72 +818,16 @@ impl GlobalClipAdamW {
         };
         let effective_grad_scale = inv_scale * clip_scale;
 
-        // Pass 2: apply combined unscale * clip multiplier + stock Burn AdamW update on GPU.
-        let mut grad_iter = extracted.into_iter();
-        let lr = self.config.lr;
-        let decay_opt = &self.adamw_decay;
-        let no_decay_opt = &self.adamw_no_decay;
-        let states = &mut self.states;
+        self.apply_adamw_update(
+            model,
+            extracted,
+            effective_grad_scale,
+            lr,
+            cfg!(feature = "fusion"),
+        );
 
-        model.map_named_params_mut(|name, param| {
-            let (g_name, g_enum) = grad_iter
-                .next()
-                .expect("gradient count mismatch during optimizer update");
-            debug_assert_eq!(name, g_name);
-
-            match (param, g_enum) {
-                (ParamTensorMut::D1(p), ExtractedGrad::D1(mut g)) => {
-                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
-                        g = g.mul_scalar(effective_grad_scale);
-                    }
-                    let opt = if param_uses_weight_decay(&name, 1) {
-                        decay_opt
-                    } else {
-                        no_decay_opt
-                    };
-                    let prev = states.remove(&name).map(|s| match s {
-                        ParamAdamState::D1(st) => st,
-                        ParamAdamState::D2(_) => panic!("rank mismatch in AdamW state for {name}"),
-                    });
-                    let w_inner = p.val().inner();
-                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
-                    if let Some(st) = next_state {
-                        states.insert(name, ParamAdamState::D1(st));
-                    }
-                    let id = p.id;
-                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
-                    *p = Param::initialized(id, w_new);
-                }
-                (ParamTensorMut::D2(p), ExtractedGrad::D2(mut g)) => {
-                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
-                        g = g.mul_scalar(effective_grad_scale);
-                    }
-                    let opt = if param_uses_weight_decay(&name, 2) {
-                        decay_opt
-                    } else {
-                        no_decay_opt
-                    };
-                    let prev = states.remove(&name).map(|s| match s {
-                        ParamAdamState::D2(st) => st,
-                        ParamAdamState::D1(_) => panic!("rank mismatch in AdamW state for {name}"),
-                    });
-                    let w_inner = p.val().inner();
-                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
-                    if let Some(st) = next_state {
-                        states.insert(name, ParamAdamState::D2(st));
-                    }
-                    let id = p.id;
-                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
-                    *p = Param::initialized(id, w_new);
-                }
-                _ => unreachable!("parameter rank mismatch"),
-            }
-        });
-        assert!(grad_iter.next().is_none(), "leftover gradients after step");
-
-        if flush_after_step {
-            device
-                .flush()
+        if flush_after_step && let Some(dev) = device {
+            dev.flush()
                 .map_err(|e| format!("post-step device flush failed: {e:?}"))?;
         }
 
@@ -636,10 +846,9 @@ impl GlobalClipAdamW {
     /// Mathematically equivalent to `step_with_loss`, inserting explicit device sync boundaries
     /// to measure per-phase GPU wall time.
     ///
-    /// When `fusion` is enabled, `mul_scalar(clip_scale)` is fused directly into the `AdamW`
-    /// loop (matching the uninterrupted fused training graph without introducing an artificial
-    /// sync barrier or separate clip fusion graph; `clip_scale_ms = 0.0`, `clip_fused_into_adamw = true`).
-    /// When `fusion` is disabled, `clip_scale_ms` is measured separately whenever `clip_scale < 1.0`.
+    /// When `fusion` or Metal optimizer is enabled, `mul_scalar(clip_scale)` is fused directly
+    /// into the `AdamW` update (`clip_scale_ms = 0.0`, `clip_fused_into_adamw = true`).
+    /// When neither is enabled, `clip_scale_ms` is measured separately whenever `clip_scale < 1.0`.
     pub fn step_with_loss_phased(
         &mut self,
         model: &mut CausalLm,
@@ -647,7 +856,8 @@ impl GlobalClipAdamW {
         grads: &Gradients,
         device: &Device,
     ) -> Result<(StepStats, PhasedOptimTiming), String> {
-        self.step_with_loss_phased_impl(model, loss, Some(grads), None, device, false)
+        let extracted = extract_grads_borrowing(model, grads);
+        self.step_with_extracted_grads_phased(model, loss, extracted, device, false, None)
     }
 
     /// Consuming/configurable variant of `step_with_loss_phased` that honors `consume_grads`
@@ -661,91 +871,40 @@ impl GlobalClipAdamW {
         consume_grads: bool,
         flush_after_step: bool,
     ) -> Result<(StepStats, PhasedOptimTiming), String> {
-        if consume_grads {
-            self.step_with_loss_phased_impl(
-                model,
-                loss,
-                None,
-                Some(grads),
-                device,
-                flush_after_step,
-            )
+        let extracted = if consume_grads {
+            extract_grads_consuming(model, grads)
         } else {
-            let res = self.step_with_loss_phased_impl(
-                model,
-                loss,
-                Some(&grads),
-                None,
-                device,
-                flush_after_step,
-            );
+            let ex = extract_grads_borrowing(model, &grads);
             drop(grads);
-            res
-        }
+            ex
+        };
+        self.step_with_extracted_grads_phased(
+            model,
+            loss,
+            extracted,
+            device,
+            flush_after_step,
+            None,
+        )
     }
 
-    fn step_with_loss_phased_impl(
+    /// Phase-synced optimizer step operating on pre-extracted (or microbatch-accumulated) gradients.
+    pub fn step_with_extracted_grads_phased(
         &mut self,
         model: &mut CausalLm,
         loss: Tensor<1>,
-        grads_ref: Option<&Gradients>,
-        mut grads_owned: Option<Gradients>,
+        extracted: Vec<(String, ExtractedGrad)>,
         device: &Device,
         flush_after_step: bool,
+        lr_override: Option<f64>,
     ) -> Result<(StepStats, PhasedOptimTiming), String> {
-        enum ExtractedGrad {
-            D1(Tensor<1>),
-            D2(Tensor<2>),
-        }
-
         let norm_t0 = Instant::now();
-        let mut extracted: Vec<(String, ExtractedGrad)> = Vec::new();
-        let mut total_sq_norm: Option<Tensor<1>> = None;
         let used_scale = self.current_loss_scale();
         let inv_scale = 1.0_f32 / used_scale;
         let has_loss_scale = self.scaler_config.enabled && used_scale != 1.0;
+        let lr = lr_override.unwrap_or(self.config.lr);
 
-        model.visit_named_params(|name, param| match param {
-            ParamTensorRef::D1(p) => {
-                let g = if let Some(ref mut owned) = grads_owned {
-                    p.grad_remove(owned)
-                } else {
-                    p.grad(grads_ref.expect("either grads_ref or grads_owned required"))
-                }
-                .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
-                let sq = if has_loss_scale {
-                    g.clone().mul_scalar(inv_scale).square().sum()
-                } else {
-                    g.clone().square().sum()
-                };
-                total_sq_norm = Some(match total_sq_norm.take() {
-                    Some(acc) => acc + sq,
-                    None => sq,
-                });
-                extracted.push((name, ExtractedGrad::D1(g)));
-            }
-            ParamTensorRef::D2(p) => {
-                let g = if let Some(ref mut owned) = grads_owned {
-                    p.grad_remove(owned)
-                } else {
-                    p.grad(grads_ref.expect("either grads_ref or grads_owned required"))
-                }
-                .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
-                let sq = if has_loss_scale {
-                    g.clone().mul_scalar(inv_scale).square().sum()
-                } else {
-                    g.clone().square().sum()
-                };
-                total_sq_norm = Some(match total_sq_norm.take() {
-                    Some(acc) => acc + sq,
-                    None => sq,
-                });
-                extracted.push((name, ExtractedGrad::D2(g)));
-            }
-        });
-        drop(grads_owned);
-
-        let sq_norm_tensor = total_sq_norm.expect("model has no trainable parameters");
+        let sq_norm_tensor = compute_global_sq_norm_tensor(&extracted, has_loss_scale, inv_scale);
         let diag = Tensor::<1>::cat(vec![loss.inner(), sq_norm_tensor], 0)
             .to_data()
             .try_to_vec::<f32>()
@@ -756,7 +915,8 @@ impl GlobalClipAdamW {
             return Err(format!("non-finite loss detected: {loss_val}"));
         }
         let global_norm_ms = norm_t0.elapsed().as_secs_f64() * 1000.0;
-        let clip_fused_into_adamw = cfg!(feature = "fusion");
+        let clip_fused_into_adamw =
+            cfg!(feature = "fusion") || optim_accel_mode() == MetalOpMode::Metal;
 
         let grad_overflow =
             !sq_norm_val.is_finite() || sq_norm_val < 0.0 || !sq_norm_val.sqrt().is_finite();
@@ -777,7 +937,7 @@ impl GlobalClipAdamW {
                         loss: loss_val,
                         pre_clip_grad_norm: f32::INFINITY,
                         clip_scale: 0.0,
-                        lr: self.config.lr,
+                        lr,
                         optimizer_step: self.step,
                         loss_scale: used_scale,
                         skipped_overflow: true,
@@ -805,91 +965,38 @@ impl GlobalClipAdamW {
         };
         let effective_grad_scale = inv_scale * clip_scale;
 
-        let (extracted, clip_scale_ms) = if !clip_fused_into_adamw && effective_grad_scale != 1.0 {
-            let clip_t0 = Instant::now();
-            let scaled: Vec<(String, ExtractedGrad)> = extracted
-                .into_iter()
-                .map(|(name, g)| match g {
-                    ExtractedGrad::D1(t) => {
-                        (name, ExtractedGrad::D1(t.mul_scalar(effective_grad_scale)))
-                    }
-                    ExtractedGrad::D2(t) => {
-                        (name, ExtractedGrad::D2(t.mul_scalar(effective_grad_scale)))
-                    }
-                })
-                .collect();
-            device
-                .sync()
-                .map_err(|e| format!("post-clip sync failed: {e:?}"))?;
-            (scaled, clip_t0.elapsed().as_secs_f64() * 1000.0)
-        } else {
-            (extracted, 0.0)
-        };
+        let (extracted, clip_scale_ms, adamw_grad_scale) =
+            if !clip_fused_into_adamw && effective_grad_scale != 1.0 {
+                let clip_t0 = Instant::now();
+                let scaled: Vec<(String, ExtractedGrad)> = extracted
+                    .into_iter()
+                    .map(|(name, g)| match g {
+                        ExtractedGrad::D1(t) => {
+                            (name, ExtractedGrad::D1(t.mul_scalar(effective_grad_scale)))
+                        }
+                        ExtractedGrad::D2(t) => {
+                            (name, ExtractedGrad::D2(t.mul_scalar(effective_grad_scale)))
+                        }
+                    })
+                    .collect();
+                device
+                    .sync()
+                    .map_err(|e| format!("post-clip sync failed: {e:?}"))?;
+                (scaled, clip_t0.elapsed().as_secs_f64() * 1000.0, 1.0_f32)
+            } else {
+                (extracted, 0.0, effective_grad_scale)
+            };
         let global_norm_clip_ms = global_norm_ms + clip_scale_ms;
 
         crate::metal_trace::set_trace_phase(crate::metal_trace::TracePhase::AdamW);
         let adamw_t0 = Instant::now();
-        let mut grad_iter = extracted.into_iter();
-        let lr = self.config.lr;
-        let decay_opt = &self.adamw_decay;
-        let no_decay_opt = &self.adamw_no_decay;
-        let states = &mut self.states;
-
-        model.map_named_params_mut(|name, param| {
-            let (g_name, g_enum) = grad_iter
-                .next()
-                .expect("gradient count mismatch during optimizer update");
-            debug_assert_eq!(name, g_name);
-
-            match (param, g_enum) {
-                (ParamTensorMut::D1(p), ExtractedGrad::D1(mut g)) => {
-                    if clip_fused_into_adamw {
-                        g = g.mul_scalar(effective_grad_scale);
-                    }
-                    let opt = if param_uses_weight_decay(&name, 1) {
-                        decay_opt
-                    } else {
-                        no_decay_opt
-                    };
-                    let prev = states.remove(&name).map(|s| match s {
-                        ParamAdamState::D1(st) => st,
-                        ParamAdamState::D2(_) => panic!("rank mismatch in AdamW state for {name}"),
-                    });
-                    let w_inner = p.val().inner();
-                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
-                    if let Some(st) = next_state {
-                        states.insert(name, ParamAdamState::D1(st));
-                    }
-                    let id = p.id;
-                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
-                    *p = Param::initialized(id, w_new);
-                }
-                (ParamTensorMut::D2(p), ExtractedGrad::D2(mut g)) => {
-                    if clip_fused_into_adamw {
-                        g = g.mul_scalar(effective_grad_scale);
-                    }
-                    let opt = if param_uses_weight_decay(&name, 2) {
-                        decay_opt
-                    } else {
-                        no_decay_opt
-                    };
-                    let prev = states.remove(&name).map(|s| match s {
-                        ParamAdamState::D2(st) => st,
-                        ParamAdamState::D1(_) => panic!("rank mismatch in AdamW state for {name}"),
-                    });
-                    let w_inner = p.val().inner();
-                    let (w_new_inner, next_state) = opt.step(lr, w_inner, g, prev);
-                    if let Some(st) = next_state {
-                        states.insert(name, ParamAdamState::D2(st));
-                    }
-                    let id = p.id;
-                    let w_new = Tensor::from_inner(w_new_inner).require_grad();
-                    *p = Param::initialized(id, w_new);
-                }
-                _ => unreachable!("parameter rank mismatch"),
-            }
-        });
-        assert!(grad_iter.next().is_none(), "leftover gradients after step");
+        self.apply_adamw_update(
+            model,
+            extracted,
+            adamw_grad_scale,
+            lr,
+            clip_fused_into_adamw,
+        );
         if flush_after_step {
             device
                 .flush()
@@ -898,6 +1005,9 @@ impl GlobalClipAdamW {
         device
             .sync()
             .map_err(|e| format!("post-adamw sync failed: {e:?}"))?;
+        if crate::metal_linear::skip_empty_submits() {
+            crate::metal_linear::wait_all_wgpu_metal_last_cbs()?;
+        }
         let adamw_ms = adamw_t0.elapsed().as_secs_f64() * 1000.0;
 
         self.record_clean_step();

@@ -14,12 +14,18 @@ use crate::metal_trace::{
     start_metal_trace_capture, stop_metal_trace_capture_and_take, summarize_window,
 };
 use crate::model::{CausalLm, CausalRuntimeCache};
-use crate::optim::{GlobalClipAdamW, GradScalerConfig};
+use crate::optim::{
+    GlobalClipAdamW, GradAccumulator, GradScalerConfig, PhasedOptimTiming, StepStats,
+};
 use crate::telemetry::{
     BackgroundGpuSampler, BurnPoolSnapshot, DeviceProbeInfo, MetricSummary, TelemetrySample,
     VegaDieTelemetry, is_gpu_backend, probe_device, query_macos_vega_telemetry, snapshot_burn_pool,
     summarize_f64, summarize_u64,
 };
+
+fn default_one() -> usize {
+    1
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchConfig {
@@ -43,6 +49,8 @@ pub struct BenchConfig {
     pub metal_trace_steps: usize,
     #[serde(default)]
     pub grad_scaler: GradScalerConfig,
+    #[serde(default = "default_one")]
+    pub grad_accum_steps: usize,
 }
 
 impl BenchConfig {
@@ -65,6 +73,7 @@ impl BenchConfig {
             flush_after_step: false,
             metal_trace_steps: 0,
             grad_scaler: GradScalerConfig::disabled(),
+            grad_accum_steps: 1,
         }
     }
 }
@@ -349,6 +358,9 @@ pub fn run_benchmark(
     if cfg.phase_steps == 0 {
         return Err("phase_steps must be >= 1".into());
     }
+    if cfg.grad_accum_steps == 0 {
+        return Err("grad_accum_steps must be >= 1".into());
+    }
     cfg.model.validate();
 
     let device_probe = probe_device(
@@ -373,8 +385,10 @@ pub fn run_benchmark(
     let (total_params, decayed_params, no_decay_params) = model.param_summary();
     let mut num_param_tensors = 0usize;
     model.visit_named_params(|_, _| num_param_tensors += 1);
-    let targets_per_step = cfg.data.batch_size * cfg.data.seq_len;
-    let est_flops = estimate_step_matmul_flops(&cfg.model, cfg.data.batch_size, cfg.data.seq_len);
+    let accum = cfg.grad_accum_steps;
+    let targets_per_step = cfg.data.batch_size * cfg.data.seq_len * accum;
+    let est_flops = estimate_step_matmul_flops(&cfg.model, cfg.data.batch_size, cfg.data.seq_len)
+        * (accum as f64);
 
     device
         .sync()
@@ -397,29 +411,19 @@ pub fn run_benchmark(
                 .map_err(|e| format!("warmup mid-sync failed: {e:?}"))?;
             tail_timer_start = Some(Instant::now());
         }
-        let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
-        let stats = {
-            let (x, y) = batch.to_tensors(device);
-            let loss = model.forward_loss_only(x, y, &cache);
-            let grads = optim.scale_loss(loss.clone()).backward();
-            if cfg.consume_grads {
-                optim.step_with_loss_consuming(
-                    &mut model,
-                    loss,
-                    grads,
-                    device,
-                    cfg.flush_after_step,
-                )?
-            } else {
-                let st = optim.step_with_loss(&mut model, loss, &grads)?;
-                if cfg.flush_after_step {
-                    device
-                        .flush()
-                        .map_err(|e| format!("post-step device flush failed: {e:?}"))?;
-                }
-                st
-            }
-        };
+        let stats = run_bench_step(
+            &mut model,
+            &mut optim,
+            &mut sampler,
+            &dataset.train,
+            &cache,
+            device,
+            cfg.data.batch_size,
+            cfg.data.seq_len,
+            accum,
+            cfg.consume_grads,
+            cfg.flush_after_step,
+        )?;
         if step <= trace_limit {
             initial_steps_trace.push(InitialStepRecord {
                 step,
@@ -435,6 +439,9 @@ pub fn run_benchmark(
     device
         .sync()
         .map_err(|e| format!("post-warmup sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
     let warmup_elapsed_secs = warmup_t0.elapsed().as_secs_f64();
     let warmup_ms_per_step = (warmup_elapsed_secs * 1000.0) / (cfg.warmup_steps as f64);
     let warmup_tail_ms_per_step = if let Some(t_tail) = tail_timer_start {
@@ -466,6 +473,9 @@ pub fn run_benchmark(
     device
         .sync()
         .map_err(|e| format!("pre-steady sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
     reset_linear_accel_stats();
     let poll_interval = Duration::from_millis(cfg.poll_ms.max(50));
     let initial_delay = Duration::from_millis((cfg.poll_ms.max(50) / 2).max(50));
@@ -480,29 +490,19 @@ pub fn run_benchmark(
     let mut steady_all_finite = true;
 
     for idx in 0..effective_steady_steps {
-        let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
-        let stats = {
-            let (x, y) = batch.to_tensors(device);
-            let loss = model.forward_loss_only(x, y, &cache);
-            let grads = optim.scale_loss(loss.clone()).backward();
-            if cfg.consume_grads {
-                optim.step_with_loss_consuming(
-                    &mut model,
-                    loss,
-                    grads,
-                    device,
-                    cfg.flush_after_step,
-                )?
-            } else {
-                let st = optim.step_with_loss(&mut model, loss, &grads)?;
-                if cfg.flush_after_step {
-                    device
-                        .flush()
-                        .map_err(|e| format!("post-step device flush failed: {e:?}"))?;
-                }
-                st
-            }
-        };
+        let stats = run_bench_step(
+            &mut model,
+            &mut optim,
+            &mut sampler,
+            &dataset.train,
+            &cache,
+            device,
+            cfg.data.batch_size,
+            cfg.data.seq_len,
+            accum,
+            cfg.consume_grads,
+            cfg.flush_after_step,
+        )?;
         if stats.skipped_overflow {
             steady_overflow_steps += 1;
             if !stats.loss.is_finite() {
@@ -523,6 +523,9 @@ pub fn run_benchmark(
     device
         .sync()
         .map_err(|e| format!("post-steady sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
     let steady_elapsed_secs = steady_t0.elapsed().as_secs_f64();
     let steady_linear_accel_stats = linear_accel_stats();
     let steady_ioreg_samples = bg_sampler.stop_and_collect();
@@ -553,27 +556,23 @@ pub fn run_benchmark(
     device
         .sync()
         .map_err(|e| format!("pre-phase sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
     for _ in 0..cfg.phase_warmup_steps {
-        let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
-        let (x, y) = batch.to_tensors(device);
-        device
-            .sync()
-            .map_err(|e| format!("phase-warmup post-h2d sync failed: {e:?}"))?;
-        let loss = model.forward_loss_only(x, y, &cache);
-        device
-            .sync()
-            .map_err(|e| format!("phase-warmup post-forward sync failed: {e:?}"))?;
-        let grads = optim.scale_loss(loss.clone()).backward();
-        device
-            .sync()
-            .map_err(|e| format!("phase-warmup post-backward sync failed: {e:?}"))?;
-        let _ = optim.step_with_loss_phased_opts(
+        let _ = run_bench_step_phased(
             &mut model,
-            loss,
-            grads,
+            &mut optim,
+            &mut sampler,
+            &dataset.train,
+            &cache,
             device,
+            cfg.data.batch_size,
+            cfg.data.seq_len,
+            accum,
             cfg.consume_grads,
             cfg.flush_after_step,
+            None,
         )?;
     }
 
@@ -585,43 +584,20 @@ pub fn run_benchmark(
 
     for idx in 0..cfg.phase_steps {
         let step_num = base_step_num + idx + 1;
-        let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
-
-        let (stats, data_h2d_ms, forward_ms, backward_ms, opt_timing) = {
-            let t_h2d = Instant::now();
-            let (x, y) = batch.to_tensors(device);
-            device
-                .sync()
-                .map_err(|e| format!("post-h2d sync failed: {e:?}"))?;
-            let data_h2d_ms = t_h2d.elapsed().as_secs_f64() * 1000.0;
-
-            let t_fwd = Instant::now();
-            let loss = model.forward_loss_only(x, y, &cache);
-            device
-                .sync()
-                .map_err(|e| format!("post-forward sync failed: {e:?}"))?;
-            let forward_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
-
-            let t_bwd = Instant::now();
-            let grads = optim.scale_loss(loss.clone()).backward();
-            device
-                .sync()
-                .map_err(|e| format!("post-backward sync failed: {e:?}"))?;
-            if skip_empty_submits() {
-                wait_all_wgpu_metal_last_cbs()?;
-            }
-            let backward_ms = t_bwd.elapsed().as_secs_f64() * 1000.0;
-
-            let (stats, opt_timing) = optim.step_with_loss_phased_opts(
-                &mut model,
-                loss,
-                grads,
-                device,
-                cfg.consume_grads,
-                cfg.flush_after_step,
-            )?;
-            (stats, data_h2d_ms, forward_ms, backward_ms, opt_timing)
-        };
+        let (stats, data_h2d_ms, forward_ms, backward_ms, opt_timing) = run_bench_step_phased(
+            &mut model,
+            &mut optim,
+            &mut sampler,
+            &dataset.train,
+            &cache,
+            device,
+            cfg.data.batch_size,
+            cfg.data.seq_len,
+            accum,
+            cfg.consume_grads,
+            cfg.flush_after_step,
+            None,
+        )?;
         clip_fused_into_adamw = opt_timing.clip_fused_into_adamw;
 
         if stats.skipped_overflow {
@@ -664,190 +640,156 @@ pub fn run_benchmark(
     // -------------------------------------------------------------------------
     // Optional Phase 4: Hardware Metal Command Buffer Timeline Trace (T5a)
     // -------------------------------------------------------------------------
-    let metal_trace = if cfg.metal_trace_steps > 0
-        && metal_trace_supported()
-        && backend_mode == "wgpu"
-    {
-        let trace_steady_steps = cfg.metal_trace_steps;
-        device
-            .sync()
-            .map_err(|e| format!("pre-trace steady sync failed: {e:?}"))?;
-        if skip_empty_submits() {
-            wait_all_wgpu_metal_last_cbs()?;
-        }
-        start_metal_trace_capture();
-        let tr_t0 = Instant::now();
-        for idx in 0..trace_steady_steps {
-            set_trace_context((idx + 1) as u32, TracePhase::Steady);
-            let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
-            let (x, y) = batch.to_tensors(device);
-            let loss = model.forward_loss_only(x, y, &cache);
-            let grads = optim.scale_loss(loss.clone()).backward();
-            let _ = if cfg.consume_grads {
-                optim.step_with_loss_consuming(
+    let metal_trace =
+        if cfg.metal_trace_steps > 0 && metal_trace_supported() && backend_mode == "wgpu" {
+            let trace_steady_steps = cfg.metal_trace_steps;
+            device
+                .sync()
+                .map_err(|e| format!("pre-trace steady sync failed: {e:?}"))?;
+            if skip_empty_submits() {
+                wait_all_wgpu_metal_last_cbs()?;
+            }
+            start_metal_trace_capture();
+            let tr_t0 = Instant::now();
+            for idx in 0..trace_steady_steps {
+                set_trace_context((idx + 1) as u32, TracePhase::Steady);
+                let _ = run_bench_step(
                     &mut model,
-                    loss,
-                    grads,
+                    &mut optim,
+                    &mut sampler,
+                    &dataset.train,
+                    &cache,
                     device,
+                    cfg.data.batch_size,
+                    cfg.data.seq_len,
+                    accum,
+                    cfg.consume_grads,
                     cfg.flush_after_step,
-                )?
+                )?;
+            }
+            device
+                .sync()
+                .map_err(|e| format!("post-trace steady sync failed: {e:?}"))?;
+            if skip_empty_submits() {
+                wait_all_wgpu_metal_last_cbs()?;
+            }
+            let traced_steady_wall_ms = tr_t0.elapsed().as_secs_f64() * 1000.0;
+            let steady_records = stop_metal_trace_capture_and_take();
+
+            // Capture 2 phased steps with per-stage tags for stage-by-stage GPU attribution.
+            let trace_phased_steps = 2usize;
+            device
+                .sync()
+                .map_err(|e| format!("pre-trace phased sync failed: {e:?}"))?;
+            if skip_empty_submits() {
+                wait_all_wgpu_metal_last_cbs()?;
+            }
+            start_metal_trace_capture();
+            let ph_t0 = Instant::now();
+            let mut stage_wall_ms = [0.0_f64; 5]; // h2d, fwd, bwd, norm, adamw
+            for idx in 0..trace_phased_steps {
+                let step_id = (idx + 1) as u32;
+                let (_, h2d_ms, fwd_ms, bwd_ms, opt_t) = run_bench_step_phased(
+                    &mut model,
+                    &mut optim,
+                    &mut sampler,
+                    &dataset.train,
+                    &cache,
+                    device,
+                    cfg.data.batch_size,
+                    cfg.data.seq_len,
+                    accum,
+                    cfg.consume_grads,
+                    cfg.flush_after_step,
+                    Some(step_id),
+                )?;
+                stage_wall_ms[0] += h2d_ms;
+                stage_wall_ms[1] += fwd_ms;
+                stage_wall_ms[2] += bwd_ms;
+                stage_wall_ms[3] += opt_t.global_norm_clip_ms;
+                stage_wall_ms[4] += opt_t.adamw_ms;
+            }
+            device
+                .sync()
+                .map_err(|e| format!("post-trace phased sync failed: {e:?}"))?;
+            if skip_empty_submits() {
+                wait_all_wgpu_metal_last_cbs()?;
+            }
+            let traced_phased_wall_ms = ph_t0.elapsed().as_secs_f64() * 1000.0;
+            let phased_records = stop_metal_trace_capture_and_take();
+
+            let traced_steady_ms_per_step = traced_steady_wall_ms / (trace_steady_steps as f64);
+            let tracing_overhead_ms_per_step = traced_steady_ms_per_step - steady_ms_per_step;
+            let tracing_overhead_pct = if steady_ms_per_step > 0.0 {
+                (tracing_overhead_ms_per_step / steady_ms_per_step) * 100.0
             } else {
-                let st = optim.step_with_loss(&mut model, loss, &grads)?;
-                if cfg.flush_after_step {
-                    device
-                        .flush()
-                        .map_err(|e| format!("post-trace-step flush failed: {e:?}"))?;
-                }
-                st
+                0.0
             };
-        }
-        device
-            .sync()
-            .map_err(|e| format!("post-trace steady sync failed: {e:?}"))?;
-        if skip_empty_submits() {
-            wait_all_wgpu_metal_last_cbs()?;
-        }
-        let traced_steady_wall_ms = tr_t0.elapsed().as_secs_f64() * 1000.0;
-        let steady_records = stop_metal_trace_capture_and_take();
 
-        // Capture 2 phased steps with per-stage tags for stage-by-stage GPU attribution.
-        let trace_phased_steps = 2usize;
-        device
-            .sync()
-            .map_err(|e| format!("pre-trace phased sync failed: {e:?}"))?;
-        if skip_empty_submits() {
-            wait_all_wgpu_metal_last_cbs()?;
-        }
-        start_metal_trace_capture();
-        let ph_t0 = Instant::now();
-        let mut stage_wall_ms = [0.0_f64; 5]; // h2d, fwd, bwd, norm, adamw
-        for idx in 0..trace_phased_steps {
-            let step_id = (idx + 1) as u32;
-            let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
+            let steady_summary = summarize_window(
+                "steady_traced",
+                &steady_records,
+                trace_steady_steps,
+                traced_steady_wall_ms,
+            );
+            let phased_summary = summarize_window(
+                "phased_traced",
+                &phased_records,
+                trace_phased_steps,
+                traced_phased_wall_ms,
+            );
 
-            set_trace_context(step_id, TracePhase::H2d);
-            let t = Instant::now();
-            let (x, y) = batch.to_tensors(device);
-            device
-                .sync()
-                .map_err(|e| format!("trace post-h2d sync failed: {e:?}"))?;
-            stage_wall_ms[0] += t.elapsed().as_secs_f64() * 1000.0;
-
-            set_trace_context(step_id, TracePhase::Forward);
-            let t = Instant::now();
-            let loss = model.forward_loss_only(x, y, &cache);
-            device
-                .sync()
-                .map_err(|e| format!("trace post-fwd sync failed: {e:?}"))?;
-            if skip_empty_submits() {
-                wait_all_wgpu_metal_last_cbs()?;
+            let stage_specs = [
+                ("h2d", stage_wall_ms[0]),
+                ("forward", stage_wall_ms[1]),
+                ("backward", stage_wall_ms[2]),
+                ("global_norm", stage_wall_ms[3]),
+                ("adamw", stage_wall_ms[4]),
+            ];
+            let mut phased_by_stage = Vec::new();
+            for (stage_name, stage_wall) in stage_specs {
+                let filtered: Vec<_> = phased_records
+                    .iter()
+                    .filter(|r| r.phase == stage_name)
+                    .cloned()
+                    .collect();
+                phased_by_stage.push(summarize_window(
+                    stage_name,
+                    &filtered,
+                    trace_phased_steps,
+                    stage_wall,
+                ));
             }
-            stage_wall_ms[1] += t.elapsed().as_secs_f64() * 1000.0;
 
-            set_trace_context(step_id, TracePhase::Backward);
-            let t = Instant::now();
-            let grads = optim.scale_loss(loss.clone()).backward();
-            device
-                .sync()
-                .map_err(|e| format!("trace post-bwd sync failed: {e:?}"))?;
-            if skip_empty_submits() {
-                wait_all_wgpu_metal_last_cbs()?;
-            }
-            stage_wall_ms[2] += t.elapsed().as_secs_f64() * 1000.0;
-
-            set_trace_context(step_id, TracePhase::GlobalNorm);
-            let (_, opt_t) = optim.step_with_loss_phased_opts(
-                &mut model,
-                loss,
-                grads,
-                device,
-                cfg.consume_grads,
-                cfg.flush_after_step,
-            )?;
-            stage_wall_ms[3] += opt_t.global_norm_clip_ms;
-            stage_wall_ms[4] += opt_t.adamw_ms;
-        }
-        device
-            .sync()
-            .map_err(|e| format!("post-trace phased sync failed: {e:?}"))?;
-        if skip_empty_submits() {
-            wait_all_wgpu_metal_last_cbs()?;
-        }
-        let traced_phased_wall_ms = ph_t0.elapsed().as_secs_f64() * 1000.0;
-        let phased_records = stop_metal_trace_capture_and_take();
-
-        let traced_steady_ms_per_step = traced_steady_wall_ms / (trace_steady_steps as f64);
-        let tracing_overhead_ms_per_step = traced_steady_ms_per_step - steady_ms_per_step;
-        let tracing_overhead_pct = if steady_ms_per_step > 0.0 {
-            (tracing_overhead_ms_per_step / steady_ms_per_step) * 100.0
-        } else {
-            0.0
-        };
-
-        let steady_summary = summarize_window(
-            "steady_traced",
-            &steady_records,
-            trace_steady_steps,
-            traced_steady_wall_ms,
-        );
-        let phased_summary = summarize_window(
-            "phased_traced",
-            &phased_records,
-            trace_phased_steps,
-            traced_phased_wall_ms,
-        );
-
-        let stage_specs = [
-            ("h2d", stage_wall_ms[0]),
-            ("forward", stage_wall_ms[1]),
-            ("backward", stage_wall_ms[2]),
-            ("global_norm", stage_wall_ms[3]),
-            ("adamw", stage_wall_ms[4]),
-        ];
-        let mut phased_by_stage = Vec::new();
-        for (stage_name, stage_wall) in stage_specs {
-            let filtered: Vec<_> = phased_records
+            let sample_steady_idx = ((trace_steady_steps / 2).max(1)) as u32;
+            let sample_steady_recs: Vec<_> = steady_records
                 .iter()
-                .filter(|r| r.phase == stage_name)
+                .filter(|r| r.step_idx == sample_steady_idx)
                 .cloned()
                 .collect();
-            phased_by_stage.push(summarize_window(
-                stage_name,
-                &filtered,
-                trace_phased_steps,
-                stage_wall,
-            ));
-        }
+            let sample_phased_idx = trace_phased_steps as u32;
+            let sample_phased_recs: Vec<_> = phased_records
+                .iter()
+                .filter(|r| r.step_idx == sample_phased_idx)
+                .cloned()
+                .collect();
 
-        let sample_steady_idx = ((trace_steady_steps / 2).max(1)) as u32;
-        let sample_steady_recs: Vec<_> = steady_records
-            .iter()
-            .filter(|r| r.step_idx == sample_steady_idx)
-            .cloned()
-            .collect();
-        let sample_phased_idx = trace_phased_steps as u32;
-        let sample_phased_recs: Vec<_> = phased_records
-            .iter()
-            .filter(|r| r.step_idx == sample_phased_idx)
-            .cloned()
-            .collect();
-
-        Some(MetalTraceReport {
-            uninstrumented_steady_ms_per_step: steady_ms_per_step,
-            traced_steady_ms_per_step,
-            tracing_overhead_ms_per_step,
-            tracing_overhead_pct,
-            steady_summary,
-            phased_summary,
-            phased_by_stage,
-            sample_steady_step_idx: sample_steady_idx,
-            sample_steady_step_events: build_relative_events(&sample_steady_recs),
-            sample_phased_step_idx: sample_phased_idx,
-            sample_phased_step_events: build_relative_events(&sample_phased_recs),
-        })
-    } else {
-        None
-    };
+            Some(MetalTraceReport {
+                uninstrumented_steady_ms_per_step: steady_ms_per_step,
+                traced_steady_ms_per_step,
+                tracing_overhead_ms_per_step,
+                tracing_overhead_pct,
+                steady_summary,
+                phased_summary,
+                phased_by_stage,
+                sample_steady_step_idx: sample_steady_idx,
+                sample_steady_step_events: build_relative_events(&sample_steady_recs),
+                sample_phased_step_idx: sample_phased_idx,
+                sample_phased_step_events: build_relative_events(&sample_phased_recs),
+            })
+        } else {
+            None
+        };
 
     let totals: Vec<f64> = per_step_phases.iter().map(|p| p.total_phased_ms).collect();
     let total_stats = summarize_f64(&totals).expect("phase_steps >= 1");
@@ -959,4 +901,207 @@ pub fn run_benchmark(
         steady_ioreg_samples,
         metal_trace,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_step(
+    model: &mut CausalLm,
+    optim: &mut GlobalClipAdamW,
+    sampler: &mut TrainSampler,
+    train_bytes: &[u8],
+    cache: &CausalRuntimeCache,
+    device: &Device,
+    batch_size: usize,
+    seq_len: usize,
+    grad_accum_steps: usize,
+    consume_grads: bool,
+    flush_after_step: bool,
+) -> Result<StepStats, String> {
+    if grad_accum_steps == 1 {
+        let batch = sampler.next_batch(train_bytes, batch_size, seq_len);
+        let (x, y) = batch.to_tensors(device);
+        let loss = model.forward_loss_only(x, y, cache);
+        let loss_inner = loss.clone().inner();
+        let grads = optim.scale_loss(loss).backward();
+        return if consume_grads {
+            optim.step_with_loss_consuming(model, loss_inner, grads, device, flush_after_step)
+        } else {
+            let st = optim.step_with_loss(model, loss_inner, &grads)?;
+            if flush_after_step {
+                device
+                    .flush()
+                    .map_err(|e| format!("post-step device flush failed: {e:?}"))?;
+            }
+            Ok(st)
+        };
+    }
+
+    let mut acc = GradAccumulator::new();
+    let mut loss_sum: Option<burn::tensor::Tensor<1>> = None;
+    for mb in 0..grad_accum_steps {
+        let batch = sampler.next_batch(train_bytes, batch_size, seq_len);
+        let (x, y) = batch.to_tensors(device);
+        let loss = model.forward_loss_only(x, y, cache);
+        // Detach scalar loss from the autodiff tape BEFORE backward so moving `loss`
+        // into `.backward()` releases 100% of this microbatch's saved activations!
+        let loss_inner = loss.clone().inner();
+        let grads = optim
+            .scale_loss_for_accum(loss, grad_accum_steps)
+            .backward();
+        if consume_grads {
+            acc.accumulate_consuming(model, grads);
+        } else {
+            acc.accumulate_borrowing(model, &grads);
+            drop(grads);
+        }
+        loss_sum = Some(match loss_sum.take() {
+            Some(s) => s + loss_inner,
+            None => loss_inner,
+        });
+        if mb + 1 < grad_accum_steps {
+            // Drain this microbatch on GPU so Metal CB completion handlers release its
+            // pinned activation slices back into CubeCL's pool before the next microbatch.
+            device
+                .sync()
+                .map_err(|e| format!("inter-microbatch device sync failed: {e:?}"))?;
+            if skip_empty_submits() {
+                wait_all_wgpu_metal_last_cbs()?;
+            }
+        } else if flush_after_step {
+            device
+                .flush()
+                .map_err(|e| format!("post-microbatch device flush failed: {e:?}"))?;
+        }
+    }
+    let mean_loss = loss_sum
+        .expect("grad_accum_steps >= 1")
+        .mul_scalar(1.0_f32 / (grad_accum_steps as f32));
+    optim.step_with_extracted_grads(
+        model,
+        mean_loss,
+        acc.into_grads(),
+        Some(device),
+        flush_after_step,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_step_phased(
+    model: &mut CausalLm,
+    optim: &mut GlobalClipAdamW,
+    sampler: &mut TrainSampler,
+    train_bytes: &[u8],
+    cache: &CausalRuntimeCache,
+    device: &Device,
+    batch_size: usize,
+    seq_len: usize,
+    grad_accum_steps: usize,
+    consume_grads: bool,
+    flush_after_step: bool,
+    trace_step_id: Option<u32>,
+) -> Result<(StepStats, f64, f64, f64, PhasedOptimTiming), String> {
+    let mut data_h2d_ms = 0.0_f64;
+    let mut forward_ms = 0.0_f64;
+    let mut backward_ms = 0.0_f64;
+    let mut acc = GradAccumulator::new();
+    let mut loss_sum: Option<burn::tensor::Tensor<1>> = None;
+
+    for _ in 0..grad_accum_steps {
+        let batch = sampler.next_batch(train_bytes, batch_size, seq_len);
+
+        if let Some(sid) = trace_step_id {
+            set_trace_context(sid, TracePhase::H2d);
+        }
+        let t_h2d = Instant::now();
+        let (x, y) = batch.to_tensors(device);
+        device
+            .sync()
+            .map_err(|e| format!("post-h2d sync failed: {e:?}"))?;
+        data_h2d_ms += t_h2d.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(sid) = trace_step_id {
+            set_trace_context(sid, TracePhase::Forward);
+        }
+        let t_fwd = Instant::now();
+        let loss = model.forward_loss_only(x, y, cache);
+        device
+            .sync()
+            .map_err(|e| format!("post-forward sync failed: {e:?}"))?;
+        if skip_empty_submits() {
+            wait_all_wgpu_metal_last_cbs()?;
+        }
+        forward_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(sid) = trace_step_id {
+            set_trace_context(sid, TracePhase::Backward);
+        }
+        let t_bwd = Instant::now();
+        if grad_accum_steps > 1 {
+            let loss_inner = loss.clone().inner();
+            let grads = optim
+                .scale_loss_for_accum(loss, grad_accum_steps)
+                .backward();
+            if consume_grads {
+                acc.accumulate_consuming(model, grads);
+            } else {
+                acc.accumulate_borrowing(model, &grads);
+                drop(grads);
+            }
+            loss_sum = Some(match loss_sum.take() {
+                Some(s) => s + loss_inner,
+                None => loss_inner,
+            });
+            if flush_after_step {
+                device
+                    .flush()
+                    .map_err(|e| format!("post-microbatch device flush failed: {e:?}"))?;
+            }
+        } else {
+            let loss_inner = loss.clone().inner();
+            let grads = optim.scale_loss(loss).backward();
+            device
+                .sync()
+                .map_err(|e| format!("post-backward sync failed: {e:?}"))?;
+            if skip_empty_submits() {
+                wait_all_wgpu_metal_last_cbs()?;
+            }
+            backward_ms += t_bwd.elapsed().as_secs_f64() * 1000.0;
+            if let Some(sid) = trace_step_id {
+                set_trace_context(sid, TracePhase::GlobalNorm);
+            }
+            let (stats, opt_timing) = optim.step_with_loss_phased_opts(
+                model,
+                loss_inner,
+                grads,
+                device,
+                consume_grads,
+                flush_after_step,
+            )?;
+            return Ok((stats, data_h2d_ms, forward_ms, backward_ms, opt_timing));
+        }
+        device
+            .sync()
+            .map_err(|e| format!("post-backward sync failed: {e:?}"))?;
+        if skip_empty_submits() {
+            wait_all_wgpu_metal_last_cbs()?;
+        }
+        backward_ms += t_bwd.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    let mean_loss = loss_sum
+        .expect("grad_accum_steps >= 1")
+        .mul_scalar(1.0_f32 / (grad_accum_steps as f32));
+    if let Some(sid) = trace_step_id {
+        set_trace_context(sid, TracePhase::GlobalNorm);
+    }
+    let (stats, opt_timing) = optim.step_with_extracted_grads_phased(
+        model,
+        mean_loss,
+        acc.into_grads(),
+        device,
+        flush_after_step,
+        None,
+    )?;
+    Ok((stats, data_h2d_ms, forward_ms, backward_ms, opt_timing))
 }

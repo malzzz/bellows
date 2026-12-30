@@ -11,8 +11,8 @@ pub use bellows_hw::{
 
 use crate::metal_linear::{
     attn_accel_mode, bias_grad_accel_mode, emb_bwd_accel_mode, ensure_wgpu_metal_interop,
-    gelu_accel_mode, linear_accel_mode, ln_accel_mode, mps_linear_compiled, precision_mode,
-    skip_empty_submits, wgpu_metal_interop_registered,
+    gelu_accel_mode, linear_accel_mode, ln_accel_mode, mps_linear_compiled, optim_accel_mode,
+    precision_mode, skip_empty_submits, wgpu_metal_interop_registered,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +37,8 @@ pub struct DeviceProbeInfo {
     pub ln_accel_mode: String,
     #[serde(default)]
     pub gelu_accel_mode: String,
+    #[serde(default)]
+    pub optim_accel_mode: String,
     #[serde(default)]
     pub precision_mode: String,
     #[serde(default)]
@@ -149,6 +151,7 @@ pub fn probe_device(device: &Device, mode: &str, index: Option<usize>) -> Device
         emb_bwd_accel_mode: emb_bwd_accel_mode().as_str().to_string(),
         ln_accel_mode: ln_accel_mode().as_str().to_string(),
         gelu_accel_mode: gelu_accel_mode().as_str().to_string(),
+        optim_accel_mode: optim_accel_mode().as_str().to_string(),
         precision_mode: precision_mode().as_str().to_string(),
         skip_empty_submits: skip_empty_submits(),
         wgpu_metal_interop_registered: (mode == "wgpu")

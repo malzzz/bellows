@@ -17,6 +17,8 @@ const LLAMA_W64_MSL: &str = concat!(include_str!("kernels/bellows_llama_w64.meta
 const T5_OPS_W64_MSL: &str = concat!(include_str!("kernels/t5_ops_w64.metal"), "\0");
 #[cfg(target_os = "macos")]
 const T4_OPS_W64_MSL: &str = concat!(include_str!("kernels/t4_ops_w64.metal"), "\0");
+#[cfg(target_os = "macos")]
+const T6_OPTIM_W64_MSL: &str = concat!(include_str!("kernels/t6_optim_w64.metal"), "\0");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
@@ -312,6 +314,7 @@ unsafe extern "C" {
         gemm_w64_src: *const c_char,
         t5_ops_w64_src: *const c_char,
         t4_ops_w64_src: *const c_char,
+        t6_optim_w64_src: *const c_char,
         out_info: *mut FfiMetalDeviceInfo,
         err_buf: *mut c_char,
         err_cap: usize,
@@ -768,6 +771,43 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> i32;
 
+    fn bellows_metal_exec_global_sq_norm_raw(
+        ctx_ptr: *mut c_void,
+        ops: *const RawSqNormOp,
+        num_ops: usize,
+        inv_scale: f32,
+        buf_out_ptr: *mut c_void,
+        out_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_adamw_multi_raw(
+        ctx_ptr: *mut c_void,
+        ops: *const RawAdamWOp,
+        num_ops: usize,
+        hyper: *const RawAdamWHyper,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_grad_accum_multi_raw(
+        ctx_ptr: *mut c_void,
+        ops: *const RawGradAccumOp,
+        num_ops: usize,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
     fn bellows_metal_wait_last_cb(
         ctx_ptr: *mut c_void,
         err_buf: *mut c_char,
@@ -1133,6 +1173,66 @@ unsafe extern "C" fn drop_boxed_pin(ptr: *mut c_void) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawSqNormOp {
+    pub count: u32,
+    pub buf_g_ptr: *mut c_void,
+    pub g_offset: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawAdamWOp {
+    pub count: u32,
+    pub first_step: u32,
+    pub wd_factor: f32,
+    pub buf_w_in_ptr: *mut c_void,
+    pub w_in_offset: u64,
+    pub buf_g_in_ptr: *mut c_void,
+    pub g_in_offset: u64,
+    pub buf_m1_in_ptr: *mut c_void,
+    pub m1_in_offset: u64,
+    pub buf_m2_in_ptr: *mut c_void,
+    pub m2_in_offset: u64,
+    pub buf_w_out_ptr: *mut c_void,
+    pub w_out_offset: u64,
+    pub buf_m1_out_ptr: *mut c_void,
+    pub m1_out_offset: u64,
+    pub buf_m2_out_ptr: *mut c_void,
+    pub m2_out_offset: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawAdamWHyper {
+    pub lr: f32,
+    pub beta1: f32,
+    pub beta2: f32,
+    pub one_minus_beta1: f32,
+    pub one_minus_beta2: f32,
+    pub inv_bias_corr1: f32,
+    pub inv_bias_corr2: f32,
+    pub eps: f32,
+    pub grad_scale: f32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawGradAccumOp {
+    pub count: u32,
+    pub buf_a_ptr: *mut c_void,
+    pub a_offset: u64,
+    pub buf_b_ptr: *mut c_void,
+    pub b_offset: u64,
+    pub buf_out_ptr: *mut c_void,
+    pub out_offset: u64,
+}
+
 /// Zero-copy Metal GEMM context bound to an externally owned `id<MTLDevice>` and `id<MTLCommandQueue>`
 /// (such as `wgpu`'s Metal queue obtained via `wgpu_hal::api::Metal`).
 ///
@@ -1178,6 +1278,7 @@ impl MetalExternalContext {
                 GEMM_W64_MSL.as_ptr() as *const c_char,
                 T5_OPS_W64_MSL.as_ptr() as *const c_char,
                 T4_OPS_W64_MSL.as_ptr() as *const c_char,
+                T6_OPTIM_W64_MSL.as_ptr() as *const c_char,
                 &mut raw_info,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
@@ -2688,6 +2789,106 @@ impl MetalExternalContext {
             return Err(c_char_buf_to_string(&err_buf));
         }
         Ok(())
+    }
+
+    /// Compute deterministic strict-FP32 global squared L2 gradient norm across all `ops` in
+    /// one `MTLCommandBuffer` (fusing optional `GradScaler` `inv_scale`).
+    ///
+    /// # Safety
+    ///
+    /// Every raw `id<MTLBuffer>` pointer in `ops` and `buf_out_ptr` must be a valid Metal buffer
+    /// owned by the same device and remain alive until GPU completion (pinned via `on_complete`).
+    #[cfg(target_os = "macos")]
+    pub unsafe fn exec_global_sq_norm_raw(
+        &mut self,
+        ops: &[RawSqNormOp],
+        inv_scale: f32,
+        buf_out_ptr: *mut c_void,
+        out_offset: u64,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_global_sq_norm_raw(
+                self.ptr,
+                ops.as_ptr(),
+                ops.len(),
+                inv_scale,
+                buf_out_ptr,
+                out_offset,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Execute strict-FP32 decoupled `AdamW` across all `ops` in one `MTLCommandBuffer`
+    /// (supports in-place `w`/`m1`/`m2` updates or alias-safe out-of-place buffers).
+    ///
+    /// # Safety
+    ///
+    /// Every non-null raw `id<MTLBuffer>` pointer in `ops` must be a valid Metal buffer on the
+    /// same device and remain alive until GPU completion (pinned via `on_complete`).
+    #[cfg(target_os = "macos")]
+    pub unsafe fn exec_adamw_multi_raw(
+        &mut self,
+        ops: &[RawAdamWOp],
+        hyper: &RawAdamWHyper,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_adamw_multi_raw(
+                self.ptr,
+                ops.as_ptr(),
+                ops.len(),
+                hyper as *const RawAdamWHyper,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Accumulate `dst += src` in-place across all `ops` in one `MTLCommandBuffer`.
+    ///
+    /// # Safety
+    ///
+    /// Every raw `id<MTLBuffer>` pointer in `ops` must be a valid Metal buffer on the same device
+    /// and remain alive until GPU completion (pinned via `on_complete`).
+    #[cfg(target_os = "macos")]
+    pub unsafe fn exec_grad_accum_multi_raw(
+        &mut self,
+        ops: &[RawGradAccumOp],
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_grad_accum_multi_raw(
+                self.ptr,
+                ops.as_ptr(),
+                ops.len(),
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
     }
 
     #[cfg(target_os = "macos")]

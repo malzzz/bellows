@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::optim::GradScalerConfig;
@@ -95,6 +97,75 @@ impl ModelConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LrSchedule {
+    #[default]
+    Constant,
+    Cosine,
+}
+
+impl LrSchedule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Constant => "constant",
+            Self::Cosine => "cosine",
+        }
+    }
+}
+
+impl FromStr for LrSchedule {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "constant" | "const" => Ok(Self::Constant),
+            "cosine" | "cos" => Ok(Self::Cosine),
+            other => Err(format!(
+                "invalid --lr-schedule `{other}`; expected constant or cosine"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointPolicy {
+    #[default]
+    All,
+    Final,
+    None,
+}
+
+impl CheckpointPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Final => "final",
+            Self::None => "none",
+        }
+    }
+}
+
+impl FromStr for CheckpointPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "final" => Ok(Self::Final),
+            "none" | "off" => Ok(Self::None),
+            other => Err(format!(
+                "invalid --save-checkpoints `{other}`; expected all, final, or none"
+            )),
+        }
+    }
+}
+
+fn default_one() -> usize {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct OptimConfig {
     pub lr: f64,
@@ -103,6 +174,12 @@ pub struct OptimConfig {
     pub epsilon: f32,
     pub weight_decay: f32,
     pub grad_clip_norm: f32,
+    #[serde(default)]
+    pub lr_schedule: LrSchedule,
+    #[serde(default)]
+    pub lr_warmup_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lr_min: Option<f64>,
 }
 
 impl OptimConfig {
@@ -114,6 +191,34 @@ impl OptimConfig {
             epsilon: 1e-8,
             weight_decay: 0.01,
             grad_clip_norm: 1.0,
+            lr_schedule: LrSchedule::Constant,
+            lr_warmup_steps: 0,
+            lr_min: None,
+        }
+    }
+
+    /// Compute scheduled learning rate for 1-indexed optimizer step `step` out of `total_steps`.
+    /// When `lr_warmup_steps == 0` and `lr_schedule == LrSchedule::Constant`, returns `self.lr`
+    /// identically (preserving T0-T5 bit-exactness).
+    pub fn lr_for_step(&self, step: usize, total_steps: usize) -> f64 {
+        if self.lr_warmup_steps == 0 && self.lr_schedule == LrSchedule::Constant {
+            return self.lr;
+        }
+        if self.lr_warmup_steps > 0 && step <= self.lr_warmup_steps {
+            let frac = (step.max(1) as f64) / (self.lr_warmup_steps as f64);
+            return self.lr * frac;
+        }
+        match self.lr_schedule {
+            LrSchedule::Constant => self.lr,
+            LrSchedule::Cosine => {
+                let min_lr = self.lr_min.unwrap_or(self.lr * 0.1);
+                let decay_steps = total_steps.saturating_sub(self.lr_warmup_steps).max(1);
+                let progress = ((step.saturating_sub(self.lr_warmup_steps)) as f64
+                    / (decay_steps as f64))
+                    .clamp(0.0, 1.0);
+                let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
+                min_lr + (self.lr - min_lr) * cosine
+            }
         }
     }
 }
@@ -161,6 +266,14 @@ pub struct TrainConfig {
     pub gpu_index: usize,
     #[serde(default)]
     pub grad_scaler: GradScalerConfig,
+    #[serde(default = "default_one")]
+    pub grad_accum_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_val_bpb: Option<f64>,
+    #[serde(default)]
+    pub stop_at_target: bool,
+    #[serde(default)]
+    pub save_checkpoints: CheckpointPolicy,
 }
 
 impl TrainConfig {
@@ -177,6 +290,10 @@ impl TrainConfig {
             sample_new_bytes: 160,
             gpu_index,
             grad_scaler: GradScalerConfig::disabled(),
+            grad_accum_steps: 1,
+            target_val_bpb: None,
+            stop_at_target: false,
+            save_checkpoints: CheckpointPolicy::All,
         }
     }
 }

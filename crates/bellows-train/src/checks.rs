@@ -9,8 +9,14 @@ use serde::{Deserialize, Serialize};
 use crate::checkpoint::{load_checkpoint, save_checkpoint};
 use crate::config::{ModelConfig, OptimConfig, TrainConfig};
 use crate::data::{ByteBatch, ByteDataset, TrainSampler, extract_batch};
+use crate::metal_linear::{
+    BellowsOptimBackend, MetalOpMode, optim_accel_mode, skip_empty_submits,
+    wait_all_wgpu_metal_last_cbs,
+};
 use crate::model::{CausalLm, CausalRuntimeCache, HostTensor, generate_initial_weights};
-use crate::optim::GlobalClipAdamW;
+use crate::optim::{
+    GlobalClipAdamW, GradAccumulator, extract_grads_borrowing, extract_grads_consuming,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CausalityReport {
@@ -607,6 +613,9 @@ fn run_single_step_from_checkpoint(
     device
         .sync()
         .map_err(|e| format!("device sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
     optim.audit_device_placement(device);
     model.audit_device_placement(device, true);
 
@@ -621,17 +630,87 @@ fn run_single_step_from_checkpoint(
     })
 }
 
-/// Run stock Burn AdamW step on `device` given IDENTICAL host weights and IDENTICAL host gradients,
+/// Run one AdamW step on `device` given IDENTICAL host weights and IDENTICAL host gradients,
 /// isolating the AdamW GPU math from upstream FP32 matmul/GELU reduction order differences.
+/// When `use_active_optim_backend` is true and `--optim-backend metal` is active, exercises the
+/// batched Metal AdamW kernel (`bellows_adamw_multi`); otherwise uses stock Burn `AdamW`.
 fn run_isolated_adamw_on_device(
     weights: &BTreeMap<String, HostTensor>,
     grads: &BTreeMap<String, HostTensor>,
     clip_scale: f32,
     optim_cfg: &OptimConfig,
     device: &Device,
+    use_active_optim_backend: bool,
 ) -> Result<BTreeMap<String, HostTensor>, String> {
+    use burn::backend::Dispatch;
+    use burn::backend::tensor::FloatTensor;
     use burn::optim::{AdamWConfig, Optimizer};
     let inner = device.clone().without_autodiff();
+
+    if use_active_optim_backend && optim_accel_mode() == MetalOpMode::Metal {
+        let n = weights.len();
+        let mut meta = Vec::with_capacity(n);
+        let mut ws: Vec<FloatTensor<Dispatch>> = Vec::with_capacity(n);
+        let mut gs: Vec<FloatTensor<Dispatch>> = Vec::with_capacity(n);
+        let mut wd_factors = Vec::with_capacity(n);
+        for (name, w) in weights {
+            let g = &grads[name];
+            let rank = w.shape.len();
+            let wd = if crate::model::param_uses_weight_decay(name, rank) {
+                optim_cfg.weight_decay as f64
+            } else {
+                0.0
+            };
+            wd_factors.push((1.0_f64 - optim_cfg.lr * wd) as f32);
+            match rank {
+                1 => {
+                    ws.push(w.to_tensor_1d(&inner).into_dispatch());
+                    gs.push(g.to_tensor_1d(&inner).into_dispatch());
+                }
+                2 => {
+                    ws.push(w.to_tensor_2d(&inner).into_dispatch());
+                    gs.push(g.to_tensor_2d(&inner).into_dispatch());
+                }
+                r => return Err(format!("unexpected rank {r} for {name}")),
+            }
+            meta.push((name.clone(), rank));
+        }
+        let inv_bc1 = (1.0_f64 / (1.0_f64 - optim_cfg.beta1 as f64)) as f32;
+        let inv_bc2 = (1.0_f64 / (1.0_f64 - optim_cfg.beta2 as f64)) as f32;
+        let mut outs = Dispatch::bellows_adamw_multi(
+            ws,
+            gs,
+            Vec::new(),
+            Vec::new(),
+            wd_factors,
+            true,
+            optim_cfg.lr as f32,
+            optim_cfg.beta1,
+            optim_cfg.beta2,
+            inv_bc1,
+            inv_bc2,
+            optim_cfg.epsilon,
+            clip_scale,
+        );
+        outs.truncate(n);
+        inner
+            .sync()
+            .map_err(|e| format!("isolated metal adamw sync failed: {e:?}"))?;
+        if skip_empty_submits() {
+            wait_all_wgpu_metal_last_cbs()?;
+        }
+        let mut out = BTreeMap::new();
+        for ((name, rank), w_prim) in meta.into_iter().zip(outs) {
+            let ht = match rank {
+                1 => HostTensor::from_tensor_1d(&Tensor::<1>::from_dispatch(w_prim)),
+                2 => HostTensor::from_tensor_2d(&Tensor::<2>::from_dispatch(w_prim)),
+                _ => unreachable!(),
+            };
+            out.insert(name, ht);
+        }
+        return Ok(out);
+    }
+
     let opt_decay = AdamWConfig::new()
         .with_beta_1(optim_cfg.beta1)
         .with_beta_2(optim_cfg.beta2)
@@ -846,13 +925,15 @@ pub fn run_reference_check(
             .extend_from_slice(&dwv);
     }
 
-    // Run isolated AdamW comparison feeding IDENTICAL Flex gradients to both Flex and Vega.
+    // Run isolated AdamW comparison feeding IDENTICAL Flex gradients to both Flex (stock ref)
+    // and Vega (active optimizer backend: stock Burn AdamW or Metal t6_adamw_step_f32_w64).
     let iso_flex = run_isolated_adamw_on_device(
         &init_weights,
         &flex.grads,
         flex.clip_scale,
         &optim_cfg,
         flex_device,
+        false,
     )?;
     let iso_vega = run_isolated_adamw_on_device(
         &init_weights,
@@ -860,6 +941,7 @@ pub fn run_reference_check(
         flex.clip_scale,
         &optim_cfg,
         vega_device,
+        true,
     )?;
     let mut isolated_adamw_max_abs = 0.0_f64;
     let mut isolated_adamw_rel_l2 = 0.0_f64;
@@ -1101,6 +1183,9 @@ fn run_multistep_reference_trajectory(
     vega_device
         .sync()
         .map_err(|e| format!("multistep vega sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
 
     let probe = last_batch.expect("steps >= 1");
     let eval_f = flex_device.clone().without_autodiff();
@@ -1238,6 +1323,9 @@ pub fn run_overfit_one_batch(
     device
         .sync()
         .map_err(|e| format!("device sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
     fs::write(csv_out_path, csv).map_err(|e| format!("failed to write overfit CSV: {e}"))?;
 
     let reduction_fraction = 1.0 - (final_loss as f64 / initial_loss as f64);
@@ -1365,24 +1453,93 @@ pub fn run_restart_verification(
     let mut max_grad_norm_abs_diff = 0.0_f64;
     let mut per_step_loss_diffs = Vec::with_capacity(reference.steps.len());
 
+    let grad_accum_steps = train_cfg.grad_accum_steps.max(1);
     for expected in &reference.steps {
-        let batch = sampler.next_batch(
-            &dataset.train,
-            train_cfg.data.batch_size,
-            train_cfg.data.seq_len,
-        );
-        if batch.offsets != expected.batch_offsets {
-            batch_ids_exact_match = false;
-        }
-        let stats = {
+        let step_lr = train_cfg
+            .optim
+            .lr_for_step(expected.step, train_cfg.total_steps);
+        let stats = if grad_accum_steps == 1 {
+            let batch = sampler.next_batch(
+                &dataset.train,
+                train_cfg.data.batch_size,
+                train_cfg.data.seq_len,
+            );
+            if batch.offsets != expected.batch_offsets {
+                batch_ids_exact_match = false;
+            }
             let (x, y) = batch.to_tensors(device);
             let loss = model.forward_loss_only(x, y, &cache);
-            let grads = optim.scale_loss(loss.clone()).backward();
-            if cfg!(feature = "fusion") {
-                optim.step_with_loss_consuming(&mut model, loss, grads, device, true)?
+            let loss_inner = loss.clone().inner();
+            let grads = optim.scale_loss(loss).backward();
+            let extracted = if cfg!(feature = "fusion") {
+                extract_grads_consuming(&model, grads)
             } else {
-                optim.step_with_loss(&mut model, loss, &grads)?
+                let ex = extract_grads_borrowing(&model, &grads);
+                drop(grads);
+                ex
+            };
+            optim.step_with_extracted_grads(
+                &mut model,
+                loss_inner,
+                extracted,
+                Some(device),
+                cfg!(feature = "fusion"),
+                Some(step_lr),
+            )?
+        } else {
+            let mut acc = GradAccumulator::new();
+            let mut loss_sum: Option<Tensor<1>> = None;
+            let mut step_offsets = Vec::with_capacity(train_cfg.data.batch_size * grad_accum_steps);
+            for mb in 0..grad_accum_steps {
+                let batch = sampler.next_batch(
+                    &dataset.train,
+                    train_cfg.data.batch_size,
+                    train_cfg.data.seq_len,
+                );
+                step_offsets.extend_from_slice(&batch.offsets);
+                let (x, y) = batch.to_tensors(device);
+                let loss = model.forward_loss_only(x, y, &cache);
+                let loss_inner = loss.clone().inner();
+                let grads = optim
+                    .scale_loss_for_accum(loss, grad_accum_steps)
+                    .backward();
+                if cfg!(feature = "fusion") {
+                    acc.accumulate_consuming(&model, grads);
+                } else {
+                    acc.accumulate_borrowing(&model, &grads);
+                    drop(grads);
+                }
+                loss_sum = Some(match loss_sum.take() {
+                    Some(s) => s + loss_inner,
+                    None => loss_inner,
+                });
+                if mb + 1 < grad_accum_steps {
+                    device
+                        .sync()
+                        .map_err(|e| format!("inter-microbatch restart sync failed: {e:?}"))?;
+                    if skip_empty_submits() {
+                        wait_all_wgpu_metal_last_cbs()?;
+                    }
+                } else if cfg!(feature = "fusion") {
+                    device
+                        .flush()
+                        .map_err(|e| format!("post-microbatch restart flush failed: {e:?}"))?;
+                }
             }
+            if step_offsets != expected.batch_offsets {
+                batch_ids_exact_match = false;
+            }
+            let mean_loss = loss_sum
+                .expect("grad_accum_steps >= 1")
+                .mul_scalar(1.0_f32 / (grad_accum_steps as f32));
+            optim.step_with_extracted_grads(
+                &mut model,
+                mean_loss,
+                acc.into_grads(),
+                Some(device),
+                cfg!(feature = "fusion"),
+                Some(step_lr),
+            )?
         };
         if stats.skipped_overflow {
             if !stats.loss.is_finite() {
@@ -1425,6 +1582,9 @@ pub fn run_restart_verification(
     device
         .sync()
         .map_err(|e| format!("device sync failed: {e:?}"))?;
+    if skip_empty_submits() {
+        wait_all_wgpu_metal_last_cbs()?;
+    }
 
     // Evaluate probe batch logits using valid() model on non-autodiff device.
     let eval_device = device.clone().without_autodiff();

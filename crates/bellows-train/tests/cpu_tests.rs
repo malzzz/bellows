@@ -121,12 +121,8 @@ fn test_global_grad_clipping_and_checkpoint_restart_on_flex() {
     let device = make_flex_device();
     let model_cfg = ModelConfig::tiny_reference();
     let optim_cfg = OptimConfig {
-        lr: 3e-4,
-        beta1: 0.9,
-        beta2: 0.99,
-        epsilon: 1e-8,
-        weight_decay: 0.01,
         grad_clip_norm: 0.05, // small threshold so clipping definitely engages
+        ..OptimConfig::baseline()
     };
     let synth_train: Vec<u8> = (0..2048).map(|i| ((i * 31 + 17) % 256) as u8).collect();
     let mut model = CausalLm::init_seeded(&model_cfg, &device);
@@ -631,12 +627,8 @@ fn test_independent_fp64_oracle_forward_backward_and_adamw() {
         linear_bias: true,
     };
     let optim_cfg = OptimConfig {
-        lr: 3e-4,
-        beta1: 0.9,
-        beta2: 0.99,
-        epsilon: 1e-8,
-        weight_decay: 0.01,
         grad_clip_norm: 0.5, // triggers global clipping
+        ..OptimConfig::baseline()
     };
     let b = 2usize;
     let t = 4usize;
@@ -1771,4 +1763,332 @@ fn test_t4_custom_ops_forward_and_backward_on_flex() {
             .iter()
             .all(|v| v.is_finite())
     );
+}
+
+#[test]
+fn test_t6_grad_accum_equivalence_and_lr_schedule_on_flex() {
+    use bellows_train::config::{CheckpointPolicy, LrSchedule};
+    use bellows_train::optim::{GradAccumulator, GradScalerConfig};
+    use std::str::FromStr;
+
+    // 1. LrSchedule and CheckpointPolicy parsing + OptimConfig::lr_for_step edge cases.
+    assert_eq!(
+        LrSchedule::from_str("constant").unwrap(),
+        LrSchedule::Constant
+    );
+    assert_eq!(LrSchedule::from_str("cosine").unwrap(), LrSchedule::Cosine);
+    assert!(LrSchedule::from_str("linear").is_err());
+    assert_eq!(
+        CheckpointPolicy::from_str("all").unwrap(),
+        CheckpointPolicy::All
+    );
+    assert_eq!(
+        CheckpointPolicy::from_str("final").unwrap(),
+        CheckpointPolicy::Final
+    );
+    assert_eq!(
+        CheckpointPolicy::from_str("none").unwrap(),
+        CheckpointPolicy::None
+    );
+    assert!(CheckpointPolicy::from_str("bogus").is_err());
+
+    let mut opt_cfg = OptimConfig::baseline();
+    assert_eq!(opt_cfg.lr_for_step(1, 100), 3e-4);
+    assert_eq!(opt_cfg.lr_for_step(100, 100), 3e-4);
+
+    opt_cfg.lr = 1e-3;
+    opt_cfg.lr_schedule = LrSchedule::Cosine;
+    opt_cfg.lr_warmup_steps = 10;
+    opt_cfg.lr_min = Some(1e-4);
+    assert!((opt_cfg.lr_for_step(1, 110) - 1e-4).abs() < 1e-12);
+    assert!((opt_cfg.lr_for_step(5, 110) - 5e-4).abs() < 1e-12);
+    assert!((opt_cfg.lr_for_step(10, 110) - 1e-3).abs() < 1e-12);
+    assert!((opt_cfg.lr_for_step(60, 110) - 5.5e-4).abs() < 1e-12);
+    assert!((opt_cfg.lr_for_step(110, 110) - 1e-4).abs() < 1e-12);
+    assert!((opt_cfg.lr_for_step(200, 110) - 1e-4).abs() < 1e-12);
+
+    // 2. Exact equivalence: B=8 single step vs B=2 x grad_accum_steps=4 over 3 steps
+    //    with active GradScaler (scale=256) and global clipping.
+    let device = make_flex_device();
+    let model_cfg = ModelConfig::tiny_reference();
+    let optim_cfg = OptimConfig {
+        grad_clip_norm: 0.2,
+        ..OptimConfig::baseline()
+    };
+    let scaler_cfg = GradScalerConfig::fixed(256.0).unwrap();
+    let synth_train: Vec<u8> = (0..4096).map(|i| ((i * 53 + 11) % 256) as u8).collect();
+    let cache = CausalRuntimeCache::new(model_cfg.max_seq_len, &device);
+
+    let mut model_big = CausalLm::init_seeded(&model_cfg, &device);
+    let mut model_acc = CausalLm::init_seeded(&model_cfg, &device);
+    let mut optim_big = GlobalClipAdamW::new_with_scaler(&optim_cfg, scaler_cfg.clone());
+    let mut optim_acc = GlobalClipAdamW::new_with_scaler(&optim_cfg, scaler_cfg);
+    let mut sampler_big = TrainSampler::new(123);
+    let mut sampler_acc = TrainSampler::new(123);
+
+    for step in 1..=3usize {
+        // Big batch: B=8
+        let big_batch = sampler_big.next_batch(&synth_train, 8, model_cfg.max_seq_len);
+        let (xb, yb) = big_batch.to_tensors(&device);
+        let loss_b = model_big.forward_loss_only(xb, yb, &cache);
+        let grads_b = optim_big.scale_loss(loss_b.clone()).backward();
+        let st_b = optim_big
+            .step_with_loss_consuming(&mut model_big, loss_b, grads_b, &device, false)
+            .unwrap();
+
+        // Microbatched: B=2 x 4 microbatches with identical offsets as big_batch
+        let mut acc = GradAccumulator::new();
+        let mut loss_sum: Option<Tensor<1>> = None;
+        for mb in 0..4usize {
+            let micro = sampler_acc.next_batch(&synth_train, 2, model_cfg.max_seq_len);
+            assert_eq!(
+                micro.offsets,
+                big_batch.offsets[(mb * 2)..((mb + 1) * 2)],
+                "sampler stream must match big batch offsets"
+            );
+            let (xm, ym) = micro.to_tensors(&device);
+            let loss_m = model_acc.forward_loss_only(xm, ym, &cache);
+            let grads_m = optim_acc.scale_loss_for_accum(loss_m.clone(), 4).backward();
+            acc.accumulate_consuming(&model_acc, grads_m);
+            loss_sum = Some(match loss_sum.take() {
+                Some(s) => s + loss_m,
+                None => loss_m,
+            });
+        }
+        let mean_loss = loss_sum.unwrap().mul_scalar(0.25_f32);
+        let st_a = optim_acc
+            .step_with_extracted_grads(
+                &mut model_acc,
+                mean_loss,
+                acc.into_grads(),
+                Some(&device),
+                false,
+                None,
+            )
+            .unwrap();
+
+        assert!(
+            (st_b.loss - st_a.loss).abs() < 1e-5,
+            "step {step} loss mismatch: big={} acc={}",
+            st_b.loss,
+            st_a.loss
+        );
+        assert!(
+            (st_b.pre_clip_grad_norm - st_a.pre_clip_grad_norm).abs() < 1e-4,
+            "step {step} grad_norm mismatch: big={} acc={}",
+            st_b.pre_clip_grad_norm,
+            st_a.pre_clip_grad_norm
+        );
+        assert!(
+            (st_b.clip_scale - st_a.clip_scale).abs() < 1e-5,
+            "step {step} clip_scale mismatch: big={} acc={}",
+            st_b.clip_scale,
+            st_a.clip_scale
+        );
+    }
+
+    let w_big = model_big.export_host_weights();
+    let w_acc = model_acc.export_host_weights();
+    let mut max_w_diff = 0.0_f32;
+    for (name, wb) in &w_big {
+        let wa = &w_acc[name];
+        for (&a, &b) in wa.data.iter().zip(wb.data.iter()) {
+            max_w_diff = max_w_diff.max((a - b).abs());
+        }
+    }
+    assert!(
+        max_w_diff < 2e-5,
+        "accumulated vs single-batch weight divergence: max_abs={max_w_diff:.3e}"
+    );
+}
+
+#[test]
+fn test_t6_checkpoint_policy_target_early_stop_and_streaming_sha_on_flex() {
+    use bellows_train::config::{CheckpointPolicy, DataConfig, LrSchedule, TrainConfig};
+    use bellows_train::data::{ByteDataset, sha256_hex};
+    use bellows_train::train::run_training_with_options;
+    use std::fs;
+
+    let device = make_flex_device();
+    let mut cfg = TrainConfig::baseline(0);
+    cfg.model = ModelConfig::tiny_reference();
+    cfg.data = DataConfig {
+        dataset_path: "../../data/tinyshakespeare/input.txt".to_string(),
+        expected_bytes: bellows_train::config::EXPECTED_TINY_SHAKESPEARE_BYTES,
+        expected_sha256: bellows_train::config::EXPECTED_TINY_SHAKESPEARE_SHA256.to_string(),
+        train_bytes: bellows_train::config::DEFAULT_TRAIN_BYTES,
+        val_bytes: bellows_train::config::DEFAULT_VAL_BYTES,
+        val_windows: 4,
+        batch_size: 2,
+        seq_len: cfg.model.max_seq_len,
+        sampler_seed: 42,
+    };
+    cfg.total_steps = 18;
+    cfg.eval_interval = 3;
+    cfg.restart_checkpoint_step = 0;
+    cfg.sample_new_bytes = 0;
+    cfg.grad_accum_steps = 2;
+    cfg.optim.lr = 3e-3;
+    cfg.optim.lr_schedule = LrSchedule::Cosine;
+    cfg.optim.lr_warmup_steps = 2;
+    cfg.save_checkpoints = CheckpointPolicy::None;
+    cfg.target_val_bpb = Some(7.5); // strictly below init (~8.0), reachable within a few steps
+    cfg.stop_at_target = true;
+
+    let ds = ByteDataset::load(&cfg.data).expect("load TinyShakespeare");
+    let out_none = temp_path("t6_policy_none");
+    let _ = fs::remove_dir_all(&out_none);
+    let summary_none =
+        run_training_with_options(&cfg, &ds, &device, "flex", &out_none, None, true, false)
+            .expect("train with CheckpointPolicy::None");
+    assert!(summary_none.checkpoints.is_empty());
+    assert!(!out_none.join("checkpoints").exists());
+    assert!(summary_none.time_to_target_val_bpb_secs.unwrap() > 0.0);
+    let hit_step = summary_none.step_to_target_val_bpb.unwrap();
+    assert!(
+        hit_step > 0 && hit_step < cfg.total_steps,
+        "hit_step={hit_step}"
+    );
+    assert!(summary_none.samples.is_empty());
+    assert_eq!(
+        summary_none.eval_curve.last().unwrap().step,
+        hit_step,
+        "stop_at_target should halt at the eval step that reached target"
+    );
+
+    // CheckpointPolicy::Final saves ONLY final.ckpt and streaming SHA matches on-disk bytes!
+    cfg.save_checkpoints = CheckpointPolicy::Final;
+    cfg.target_val_bpb = None;
+    cfg.stop_at_target = false;
+    cfg.total_steps = 4;
+    cfg.eval_interval = 2;
+    let out_final = temp_path("t6_policy_final");
+    let _ = fs::remove_dir_all(&out_final);
+    let summary_final =
+        run_training_with_options(&cfg, &ds, &device, "flex", &out_final, None, true, false)
+            .expect("train with CheckpointPolicy::Final");
+    assert_eq!(summary_final.checkpoints.len(), 1);
+    assert_eq!(summary_final.checkpoints[0].label, "final");
+    assert!(!out_final.join("checkpoints/best.ckpt").exists());
+    let final_bytes = fs::read(&summary_final.checkpoints[0].path).unwrap();
+    assert_eq!(
+        sha256_hex(&final_bytes),
+        summary_final.checkpoints[0].sha256,
+        "streaming checkpoint SHA-256 mismatch vs on-disk file"
+    );
+    assert_eq!(
+        summary_final.targets_processed,
+        (4 * 2 * 2 * cfg.model.max_seq_len) as u64
+    );
+
+    let _ = fs::remove_dir_all(&out_none);
+    let _ = fs::remove_dir_all(&out_final);
+}
+
+#[test]
+fn test_t6_restart_replay_cosine_grad_accum_and_step0_early_stop_on_flex() {
+    use bellows_train::checks::run_restart_verification;
+    use bellows_train::config::{CheckpointPolicy, DataConfig, LrSchedule, TrainConfig};
+    use bellows_train::data::ByteDataset;
+    use bellows_train::train::run_training_with_options;
+    use std::fs;
+
+    let device = make_flex_device();
+    let mut cfg = TrainConfig::baseline(0);
+    cfg.model = ModelConfig::tiny_reference();
+    cfg.data = DataConfig {
+        dataset_path: "../../data/tinyshakespeare/input.txt".to_string(),
+        expected_bytes: bellows_train::config::EXPECTED_TINY_SHAKESPEARE_BYTES,
+        expected_sha256: bellows_train::config::EXPECTED_TINY_SHAKESPEARE_SHA256.to_string(),
+        train_bytes: bellows_train::config::DEFAULT_TRAIN_BYTES,
+        val_bytes: bellows_train::config::DEFAULT_VAL_BYTES,
+        val_windows: 4,
+        batch_size: 2,
+        seq_len: cfg.model.max_seq_len,
+        sampler_seed: 42,
+    };
+    cfg.total_steps = 12;
+    cfg.eval_interval = 12;
+    cfg.restart_checkpoint_step = 5;
+    cfg.restart_replay_steps = 5;
+    cfg.sample_new_bytes = 0;
+    cfg.optim.lr = 3e-3;
+    cfg.optim.lr_schedule = LrSchedule::Cosine;
+    cfg.optim.lr_warmup_steps = 3;
+    cfg.optim.lr_min = Some(3e-4);
+    cfg.save_checkpoints = CheckpointPolicy::All;
+
+    let ds = ByteDataset::load(&cfg.data).expect("load TinyShakespeare");
+
+    // 1. Check 4 restart verification with cosine LR schedule + warmup (`grad_accum_steps = 1`).
+    cfg.grad_accum_steps = 1;
+    let out_cos = temp_path("t6_restart_cosine");
+    let _ = fs::remove_dir_all(&out_cos);
+    run_training_with_options(&cfg, &ds, &device, "flex", &out_cos, None, true, false)
+        .expect("train cosine restart ref");
+    let rep_cos = run_restart_verification(
+        &out_cos.join("checkpoints/step_0005.ckpt"),
+        &out_cos.join("restart_reference_501_510.json"),
+        &out_cos.join("checkpoints/ref_step_0010.ckpt"),
+        &out_cos.join("restart_probe_logits_step_0010.bin"),
+        &ds,
+        &device,
+    )
+    .expect("verify cosine restart");
+    assert!(
+        rep_cos.passed && rep_cos.batch_ids_exact_match,
+        "cosine restart failed: {rep_cos:?}"
+    );
+    assert_eq!(rep_cos.max_loss_abs_diff, 0.0);
+    assert_eq!(rep_cos.worst_weight_max_abs, 0.0);
+    assert_eq!(rep_cos.probe_logits_diff.max_abs, 0.0);
+
+    // 2. Check 4 restart verification with `--grad-accum-steps 2` + cosine LR schedule.
+    cfg.grad_accum_steps = 2;
+    let out_ga = temp_path("t6_restart_cosine_ga2");
+    let _ = fs::remove_dir_all(&out_ga);
+    run_training_with_options(&cfg, &ds, &device, "flex", &out_ga, None, true, false)
+        .expect("train cosine grad_accum=2 restart ref");
+    let rep_ga = run_restart_verification(
+        &out_ga.join("checkpoints/step_0005.ckpt"),
+        &out_ga.join("restart_reference_501_510.json"),
+        &out_ga.join("checkpoints/ref_step_0010.ckpt"),
+        &out_ga.join("restart_probe_logits_step_0010.bin"),
+        &ds,
+        &device,
+    )
+    .expect("verify cosine grad_accum=2 restart");
+    assert!(
+        rep_ga.passed && rep_ga.batch_ids_exact_match,
+        "cosine grad_accum=2 restart failed: {rep_ga:?}"
+    );
+    assert_eq!(rep_ga.max_loss_abs_diff, 0.0);
+    assert_eq!(rep_ga.worst_weight_max_abs, 0.0);
+    assert_eq!(rep_ga.probe_logits_diff.max_abs, 0.0);
+
+    // 3. `--stop-at-target` stops immediately at step 0 when init_val already meets target.
+    cfg.grad_accum_steps = 1;
+    cfg.restart_checkpoint_step = 0;
+    cfg.save_checkpoints = CheckpointPolicy::None;
+    cfg.target_val_bpb = Some(9.0); // strictly above init (~8.0 bpb)
+    cfg.stop_at_target = true;
+    cfg.eval_interval = 5;
+    let out_s0 = temp_path("t6_stop_at_step0");
+    let _ = fs::remove_dir_all(&out_s0);
+    let summary_s0 =
+        run_training_with_options(&cfg, &ds, &device, "flex", &out_s0, None, true, false)
+            .expect("train stop_at_target step 0");
+    assert_eq!(summary_s0.step_to_target_val_bpb, Some(0));
+    assert_eq!(summary_s0.targets_to_target_val_bpb, Some(0));
+    assert_eq!(summary_s0.time_to_target_val_bpb_secs, Some(0.0));
+    assert_eq!(
+        summary_s0.targets_processed, 0,
+        "stop_at_target must not run training steps when init_val already meets target"
+    );
+    assert_eq!(summary_s0.eval_curve.len(), 1);
+    assert_eq!(summary_s0.eval_curve[0].step, 0);
+
+    let _ = fs::remove_dir_all(&out_cos);
+    let _ = fs::remove_dir_all(&out_ga);
+    let _ = fs::remove_dir_all(&out_s0);
 }

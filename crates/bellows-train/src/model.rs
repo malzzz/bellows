@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use burn::module::{Module, Param};
@@ -14,38 +15,27 @@ use crate::metal_linear::{
 };
 use crate::rng::SeededRng;
 
-/// Precomputed device-resident causal mask and position IDs so training and eval steps
-/// never re-upload static index/mask buffers from host.
+/// Precomputed device-resident causal mask (lazily materialized on first use) and position IDs
+/// so training and eval steps never re-upload static index/mask buffers from host and long-context
+/// fused Metal attention runs pay zero VRAM/CPU cost for an unused `[1, 1, T, T]` mask.
 pub struct CausalRuntimeCache {
     pub device: Device,
     pub max_seq_len: usize,
     /// Shape `[1, 1, max_seq_len, max_seq_len]`: `true` where `j > i` (strictly upper triangular).
-    pub causal_mask: Tensor<4, Bool>,
+    causal_mask: OnceCell<Tensor<4, Bool>>,
     /// Shape `[1, max_seq_len]`: `[0, 1, ..., max_seq_len - 1]`.
     pub pos_ids: Tensor<2, Int>,
 }
 
 impl CausalRuntimeCache {
     pub fn new(max_seq_len: usize, device: &Device) -> Self {
-        let mut mask_vals = Vec::with_capacity(max_seq_len * max_seq_len);
-        for i in 0..max_seq_len {
-            for j in 0..max_seq_len {
-                // Lower-triangular INCLUDING the diagonal (j <= i) is allowed (false).
-                // Strictly upper-triangular (j > i) is masked out (true).
-                mask_vals.push(j > i);
-            }
-        }
-        let causal_mask = Tensor::<4, Bool>::from_data(
-            TensorData::new(mask_vals, [1, 1, max_seq_len, max_seq_len]),
-            device,
-        );
         let pos_vals: Vec<i32> = (0..max_seq_len as i32).collect();
         let pos_ids =
             Tensor::<2, Int>::from_data(TensorData::new(pos_vals, [1, max_seq_len]), device);
         Self {
             device: device.clone(),
             max_seq_len,
-            causal_mask,
+            causal_mask: OnceCell::new(),
             pos_ids,
         }
     }
@@ -56,12 +46,24 @@ impl CausalRuntimeCache {
             "seq_len ({seq_len}) exceeds max_seq_len ({})",
             self.max_seq_len
         );
+        let full = self.causal_mask.get_or_init(|| {
+            let mut mask_vals = Vec::with_capacity(self.max_seq_len * self.max_seq_len);
+            for i in 0..self.max_seq_len {
+                for j in 0..self.max_seq_len {
+                    // Lower-triangular INCLUDING the diagonal (j <= i) is allowed (false).
+                    // Strictly upper-triangular (j > i) is masked out (true).
+                    mask_vals.push(j > i);
+                }
+            }
+            Tensor::<4, Bool>::from_data(
+                TensorData::new(mask_vals, [1, 1, self.max_seq_len, self.max_seq_len]),
+                &self.device,
+            )
+        });
         if seq_len == self.max_seq_len {
-            self.causal_mask.clone()
+            full.clone()
         } else {
-            self.causal_mask
-                .clone()
-                .slice([0..1, 0..1, 0..seq_len, 0..seq_len])
+            full.clone().slice([0..1, 0..1, 0..seq_len, 0..seq_len])
         }
     }
 
@@ -92,7 +94,13 @@ pub struct CausalSelfAttention {
 }
 
 impl CausalSelfAttention {
-    pub fn forward(&self, x: Tensor<3>, causal_mask: Tensor<4, Bool>) -> Tensor<3> {
+    pub fn uses_fused_causal_attn(&self) -> bool {
+        matches!(self.d_head, 16 | 32 | 64)
+            && (precision_mode() == PrecisionMode::AmpFp16
+                || attn_accel_mode() == MetalOpMode::Metal)
+    }
+
+    pub fn forward(&self, x: Tensor<3>, causal_mask: Option<Tensor<4, Bool>>) -> Tensor<3> {
         let [b, t, d] = x.dims();
         let h = self.n_heads;
         let dh = self.d_head;
@@ -118,7 +126,9 @@ impl CausalSelfAttention {
             let v = v_lin.reshape([b, t, h, dh]).swap_dims(1, 2);
             let scale = 1.0_f32 / (dh as f32).sqrt();
             let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale);
-            let mask = causal_mask.expand([b, h, t, t]);
+            let mask = causal_mask
+                .expect("causal_mask required for stock attention fallback")
+                .expand([b, h, t, t]);
             let masked_scores = scores.mask_fill(mask, -1.0e9_f32);
             let attn = softmax(masked_scores, 3);
             let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, t, d]);
@@ -142,7 +152,9 @@ impl CausalSelfAttention {
         let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale);
 
         // Expand [1, 1, T, T] mask explicitly across all batches and heads.
-        let mask = causal_mask.expand([b, h, t, t]);
+        let mask = causal_mask
+            .expect("causal_mask required for stock attention")
+            .expand([b, h, t, t]);
         // Use a large finite negative value (-1e9) rather than -inf so softmax and its backward
         // pass can never encounter 0 * (-inf) or (-inf) - (-inf). In FP32, exp(-1e9) == 0.0.
         let masked_scores = scores.mask_fill(mask, -1.0e9_f32);
@@ -179,7 +191,12 @@ pub struct TransformerBlock {
 }
 
 impl TransformerBlock {
-    pub fn forward(&self, x: Tensor<3>, causal_mask: Tensor<4, Bool>, ln_eps: f32) -> Tensor<3> {
+    pub fn forward(
+        &self,
+        x: Tensor<3>,
+        causal_mask: Option<Tensor<4, Bool>>,
+        ln_eps: f32,
+    ) -> Tensor<3> {
         let is_amp = precision_mode() == PrecisionMode::AmpFp16;
         let ln1_out = layernorm_forward(&self.ln1, x.clone(), ln_eps, is_amp);
         let h = x + self.attn.forward(ln1_out, causal_mask);
@@ -602,7 +619,11 @@ impl CausalLm {
         let mut x = tok_h + pos_h;
 
         let ln_eps = self.config.ln_eps as f32;
-        let mask = cache.mask_for(t);
+        let need_mask = self
+            .blocks
+            .iter()
+            .any(|blk| !blk.attn.uses_fused_causal_attn());
+        let mask = need_mask.then(|| cache.mask_for(t));
         for block in &self.blocks {
             x = block.forward(x, mask.clone(), ln_eps);
         }

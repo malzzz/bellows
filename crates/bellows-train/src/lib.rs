@@ -8,6 +8,8 @@ pub mod generate;
 pub mod metal_linear;
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
 mod metal_t4;
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+mod metal_t6;
 pub mod metal_trace;
 pub mod model;
 pub mod optim;

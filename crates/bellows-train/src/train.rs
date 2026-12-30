@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{load_checkpoint, save_checkpoint};
 use crate::checks::{RestartReference, RestartStepRecord};
-use crate::config::TrainConfig;
+use crate::config::{CheckpointPolicy, TrainConfig};
 use crate::data::{BaselineScore, ByteDataset, TrainSampler, baseline_from_nll, sha256_hex};
 use crate::generate::{GreedySample, generate_greedy};
 use crate::model::{CausalLm, CausalRuntimeCache};
-use crate::optim::GlobalClipAdamW;
+use crate::optim::{
+    GlobalClipAdamW, GradAccumulator, extract_grads_borrowing, extract_grads_consuming,
+};
 use crate::telemetry::{
     BackgroundGpuSampler, BurnPoolSnapshot, DeviceProbeInfo, TelemetrySample, probe_device,
     query_macos_vega_telemetry, snapshot_burn_pool,
@@ -30,6 +32,8 @@ pub struct EvalPoint {
     pub bits_per_byte: f64,
     pub perplexity: f64,
     pub eval_wall_secs: f64,
+    #[serde(default)]
+    pub elapsed_train_secs: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +102,12 @@ pub struct RunSummary {
     pub overflow_steps: usize,
     #[serde(default)]
     pub final_loss_scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_target_val_bpb_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_to_target_val_bpb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets_to_target_val_bpb: Option<u64>,
 }
 
 /// Evaluate the model on ALL frozen validation windows without autodiff or updates.
@@ -154,6 +164,7 @@ pub fn evaluate_validation(
         bits_per_byte: score.bits_per_byte,
         perplexity: score.perplexity,
         eval_wall_secs: t0.elapsed().as_secs_f64(),
+        elapsed_train_secs: 0.0,
     })
 }
 
@@ -302,6 +313,11 @@ pub fn run_training_with_options(
     flush_after_step: bool,
 ) -> Result<RunSummary, String> {
     let run_t0 = Instant::now();
+    if cfg.grad_accum_steps == 0 {
+        return Err("grad_accum_steps must be >= 1".into());
+    }
+    let save_restart_ref =
+        cfg.save_checkpoints == CheckpointPolicy::All && cfg.restart_checkpoint_step > 0;
 
     // Validate resume checkpoint BEFORE creating output files or starting background telemetry.
     let loaded_resume = if let Some(ckpt_path) = resume_from {
@@ -349,7 +365,10 @@ pub fn run_training_with_options(
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
     let ckpt_dir = out_dir.join("checkpoints");
-    fs::create_dir_all(&ckpt_dir).map_err(|e| format!("failed to create checkpoints dir: {e}"))?;
+    if cfg.save_checkpoints != CheckpointPolicy::None {
+        fs::create_dir_all(&ckpt_dir)
+            .map_err(|e| format!("failed to create checkpoints dir: {e}"))?;
+    }
 
     let eval_device = device.clone().without_autodiff();
     let device_probe = probe_device(
@@ -499,26 +518,28 @@ pub fn run_training_with_options(
     let mut best_val_point = if init_val.mean_nats_per_byte <= best_val_nats {
         best_val_nats = init_val.mean_nats_per_byte;
         best_val_step = init_val.step;
-        let best_path = ckpt_dir.join("best.ckpt");
-        let sha = save_checkpoint(
-            &best_path,
-            &model,
-            Some(&optim),
-            Some(cfg),
-            Some(&sampler.state),
-            Some(&dataset.fingerprint),
-            start_step,
-            targets_processed,
-            Some(best_val_nats),
-            Some(best_val_step),
-        )?;
-        checkpoints.push(CheckpointRecord {
-            label: "best".to_string(),
-            step: start_step,
-            path: best_path.display().to_string(),
-            sha256: sha,
-            size_bytes: file_size(&best_path),
-        });
+        if cfg.save_checkpoints == CheckpointPolicy::All {
+            let best_path = ckpt_dir.join("best.ckpt");
+            let sha = save_checkpoint(
+                &best_path,
+                &model,
+                Some(&optim),
+                Some(cfg),
+                Some(&sampler.state),
+                Some(&dataset.fingerprint),
+                start_step,
+                targets_processed,
+                Some(best_val_nats),
+                Some(best_val_step),
+            )?;
+            checkpoints.push(CheckpointRecord {
+                label: "best".to_string(),
+                step: start_step,
+                path: best_path.display().to_string(),
+                sha256: sha,
+                size_bytes: file_size(&best_path),
+            });
+        }
         init_val.clone()
     } else {
         let val_targets = dataset.total_val_targets();
@@ -526,17 +547,33 @@ pub fn run_training_with_options(
         EvalPoint {
             step: best_val_step,
             targets_processed: (best_val_step as u64)
-                * ((cfg.data.batch_size * cfg.data.seq_len) as u64),
+                * ((cfg.data.batch_size * cfg.data.seq_len * cfg.grad_accum_steps) as u64),
             val_targets,
             total_nll_nats: score.total_nll_nats,
             mean_nats_per_byte: score.mean_nats_per_byte,
             bits_per_byte: score.bits_per_byte,
             perplexity: score.perplexity,
             eval_wall_secs: 0.0,
+            elapsed_train_secs: 0.0,
         }
     };
 
-    if start_step == 0 {
+    let mut time_to_target_val_bpb_secs: Option<f64> = None;
+    let mut step_to_target_val_bpb: Option<usize> = None;
+    let mut targets_to_target_val_bpb: Option<u64> = None;
+    if let Some(target) = cfg.target_val_bpb
+        && init_val.bits_per_byte <= target
+    {
+        time_to_target_val_bpb_secs = Some(0.0);
+        step_to_target_val_bpb = Some(init_val.step);
+        targets_to_target_val_bpb = Some(init_val.targets_processed);
+        println!(
+            "[target] reached val_bpb={:.6} <= {:.6} at step={} targets={} train_s=0.00s",
+            init_val.bits_per_byte, target, init_val.step, init_val.targets_processed
+        );
+    }
+
+    if start_step == 0 && cfg.sample_new_bytes > 0 {
         let pre_sample = generate_greedy(
             &model,
             &eval_device,
@@ -585,8 +622,12 @@ pub fn run_training_with_options(
 
     let mut pure_train_steps_wall_secs = 0.0_f64;
     let mut current_step = start_step;
+    let skip_train_loop = cfg.stop_at_target && time_to_target_val_bpb_secs.is_some();
 
     for step in (start_step + 1)..=cfg.total_steps {
+        if skip_train_loop {
+            break;
+        }
         current_step = step;
         // Check if a timed 50-step block starts at this step.
         if run_warmup_timer && step == warmup_start {
@@ -595,6 +636,9 @@ pub fn run_training_with_options(
             device
                 .sync()
                 .map_err(|e| format!("pre-warmup sync failed: {e:?}"))?;
+            if crate::metal_linear::skip_empty_submits() {
+                crate::metal_linear::wait_all_wgpu_metal_last_cbs()?;
+            }
             active_block_timer = Some((0, step, true, Instant::now()));
         } else if let Some(pos) = steady_starts.iter().position(|&s| s == step) {
             let _ = steps_csv.flush();
@@ -602,34 +646,112 @@ pub fn run_training_with_options(
             device
                 .sync()
                 .map_err(|e| format!("pre-block sync failed: {e:?}"))?;
+            if crate::metal_linear::skip_empty_submits() {
+                crate::metal_linear::wait_all_wgpu_metal_last_cbs()?;
+            }
             active_block_timer = Some((pos + 1, step, false, Instant::now()));
         }
 
         let step_t0 = Instant::now();
-        let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
-        let batch_targets = batch.num_targets() as u64;
-        // Scope tensors and Gradients tightly so activations and gradient buffers are released
-        // immediately after the optimizer step (before telemetry, validation, and checkpointing).
-        let stats = {
-            let (x, y) = batch.to_tensors(device);
-            let loss = model.forward_loss_only(x, y, &train_cache);
-            let grads = optim.scale_loss(loss.clone()).backward();
-            if consume_grads {
-                optim.step_with_loss_consuming(&mut model, loss, grads, device, flush_after_step)?
-            } else {
-                let st = optim.step_with_loss(&mut model, loss, &grads)?;
-                if flush_after_step {
+        let step_lr = cfg.optim.lr_for_step(step, cfg.total_steps);
+        let (stats, step_targets, step_batch_offsets, probe_batch_for_restart) = if cfg
+            .grad_accum_steps
+            == 1
+        {
+            let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
+            let batch_targets = batch.num_targets() as u64;
+            let offsets = batch.offsets.clone();
+            // Scope tensors and Gradients tightly so activations and gradient buffers are released
+            // immediately after the optimizer step (before telemetry, validation, and checkpointing).
+            let stats = {
+                let (x, y) = batch.to_tensors(device);
+                let loss = model.forward_loss_only(x, y, &train_cache);
+                let loss_inner = loss.clone().inner();
+                let grads = optim.scale_loss(loss).backward();
+                let extracted = if consume_grads {
+                    extract_grads_consuming(&model, grads)
+                } else {
+                    let ex = extract_grads_borrowing(&model, &grads);
+                    drop(grads);
+                    ex
+                };
+                optim.step_with_extracted_grads(
+                    &mut model,
+                    loss_inner,
+                    extracted,
+                    Some(device),
+                    flush_after_step,
+                    Some(step_lr),
+                )?
+            };
+            (stats, batch_targets, offsets, Some(batch))
+        } else {
+            let mut acc = GradAccumulator::new();
+            let mut loss_sum: Option<burn::tensor::Tensor<1>> = None;
+            let mut accum_targets = 0u64;
+            let mut step_offsets = Vec::with_capacity(cfg.data.batch_size * cfg.grad_accum_steps);
+            let mut first_microbatch = None;
+            for mb in 0..cfg.grad_accum_steps {
+                let batch =
+                    sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
+                accum_targets += batch.num_targets() as u64;
+                step_offsets.extend_from_slice(&batch.offsets);
+                let (x, y) = batch.to_tensors(device);
+                if mb == 0
+                    && save_restart_ref
+                    && step == cfg.restart_checkpoint_step + cfg.restart_replay_steps
+                {
+                    first_microbatch = Some(batch);
+                }
+                let loss = model.forward_loss_only(x, y, &train_cache);
+                // Detach scalar loss before backward so each microbatch's autodiff graph
+                // and saved activations are released immediately before the next microbatch.
+                let loss_inner = loss.clone().inner();
+                let grads = optim
+                    .scale_loss_for_accum(loss, cfg.grad_accum_steps)
+                    .backward();
+                if consume_grads {
+                    acc.accumulate_consuming(&model, grads);
+                } else {
+                    acc.accumulate_borrowing(&model, &grads);
+                    drop(grads);
+                }
+                loss_sum = Some(match loss_sum.take() {
+                    Some(s) => s + loss_inner,
+                    None => loss_inner,
+                });
+                if mb + 1 < cfg.grad_accum_steps {
+                    // Drain this microbatch on GPU so Metal CB completion handlers release
+                    // its pinned activation slices back to CubeCL's pool before microbatch mb+1.
+                    device
+                        .sync()
+                        .map_err(|e| format!("inter-microbatch device sync failed: {e:?}"))?;
+                    if crate::metal_linear::skip_empty_submits() {
+                        crate::metal_linear::wait_all_wgpu_metal_last_cbs()?;
+                    }
+                } else if flush_after_step {
                     device
                         .flush()
-                        .map_err(|e| format!("post-step device flush failed: {e:?}"))?;
+                        .map_err(|e| format!("post-microbatch device flush failed: {e:?}"))?;
                 }
-                st
             }
+            let mean_loss = loss_sum
+                .expect("grad_accum_steps >= 1")
+                .mul_scalar(1.0_f32 / (cfg.grad_accum_steps as f32));
+            let stats = optim.step_with_extracted_grads(
+                &mut model,
+                mean_loss,
+                acc.into_grads(),
+                Some(device),
+                flush_after_step,
+                Some(step_lr),
+            )?;
+            (stats, accum_targets, step_offsets, first_microbatch)
         };
         let step_secs = step_t0.elapsed().as_secs_f64();
         pure_train_steps_wall_secs += step_secs;
 
-        targets_processed += batch_targets;
+        targets_processed += step_targets;
 
         // Finish timed block BEFORE any logging/telemetry/eval/checkpointing!
         if let Some((bidx, bstart, is_warmup, bt0)) = active_block_timer
@@ -638,8 +760,11 @@ pub fn run_training_with_options(
             device
                 .sync()
                 .map_err(|e| format!("post-block sync failed: {e:?}"))?;
+            if crate::metal_linear::skip_empty_submits() {
+                crate::metal_linear::wait_all_wgpu_metal_last_cbs()?;
+            }
             let elapsed = bt0.elapsed().as_secs_f64();
-            let block_targets = (block_len as u64) * batch_targets;
+            let block_targets = (block_len as u64) * step_targets;
             let tb = TimingBlock {
                 block_index: bidx,
                 start_step: bstart,
@@ -735,13 +860,13 @@ pub fn run_training_with_options(
         }
 
         // Capture restart reference steps (501..=510).
-        if cfg.restart_checkpoint_step > 0
+        if save_restart_ref
             && step > cfg.restart_checkpoint_step
             && step <= cfg.restart_checkpoint_step + cfg.restart_replay_steps
         {
             restart_records.push(RestartStepRecord {
                 step,
-                batch_offsets: batch.offsets.clone(),
+                batch_offsets: step_batch_offsets,
                 loss: stats.loss,
                 pre_clip_grad_norm: (!stats.skipped_overflow
                     && stats.pre_clip_grad_norm.is_finite())
@@ -750,14 +875,25 @@ pub fn run_training_with_options(
                 skipped_overflow: stats.skipped_overflow,
                 loss_scale: Some(stats.loss_scale),
             });
-            if step == cfg.restart_checkpoint_step + cfg.restart_replay_steps {
-                restart_probe_batch = Some(batch.clone());
+            if step == cfg.restart_checkpoint_step + cfg.restart_replay_steps
+                && let Some(batch) = probe_batch_for_restart
+            {
+                restart_probe_batch = Some(batch);
             }
         }
 
         // Periodic validation.
+        let mut hit_early_stop = false;
         if (cfg.eval_interval > 0 && step % cfg.eval_interval == 0) || step == cfg.total_steps {
-            let ev = evaluate_validation(
+            let sync_t0 = Instant::now();
+            device
+                .sync()
+                .map_err(|e| format!("pre-eval sync failed: {e:?}"))?;
+            if crate::metal_linear::skip_empty_submits() {
+                crate::metal_linear::wait_all_wgpu_metal_last_cbs()?;
+            }
+            pure_train_steps_wall_secs += sync_t0.elapsed().as_secs_f64();
+            let mut ev = evaluate_validation(
                 &model,
                 dataset,
                 cfg.data.batch_size,
@@ -766,13 +902,15 @@ pub fn run_training_with_options(
                 step,
                 targets_processed,
             )?;
+            ev.elapsed_train_secs = pure_train_steps_wall_secs;
             println!(
-                "[eval] step={:>4} targets={:>7} val_nats={:.6} val_bpb={:.6} val_ppl={:.3} ({:.2}s)",
+                "[eval] step={:>4} targets={:>7} val_nats={:.6} val_bpb={:.6} val_ppl={:.3} train_s={:.2}s ({:.2}s)",
                 ev.step,
                 ev.targets_processed,
                 ev.mean_nats_per_byte,
                 ev.bits_per_byte,
                 ev.perplexity,
+                ev.elapsed_train_secs,
                 ev.eval_wall_secs
             );
             writeln!(
@@ -787,32 +925,50 @@ pub fn run_training_with_options(
                 best_val_nats = ev.mean_nats_per_byte;
                 best_val_step = ev.step;
                 best_val_point = ev.clone();
-                let best_path = ckpt_dir.join("best.ckpt");
-                let sha = save_checkpoint(
-                    &best_path,
-                    &model,
-                    Some(&optim),
-                    Some(cfg),
-                    Some(&sampler.state),
-                    Some(&dataset.fingerprint),
-                    step,
-                    targets_processed,
-                    Some(best_val_nats),
-                    Some(best_val_step),
-                )?;
-                checkpoints.retain(|c| c.label != "best");
-                checkpoints.push(CheckpointRecord {
-                    label: "best".to_string(),
-                    step,
-                    path: best_path.display().to_string(),
-                    sha256: sha,
-                    size_bytes: file_size(&best_path),
-                });
+                if cfg.save_checkpoints == CheckpointPolicy::All {
+                    let best_path = ckpt_dir.join("best.ckpt");
+                    let sha = save_checkpoint(
+                        &best_path,
+                        &model,
+                        Some(&optim),
+                        Some(cfg),
+                        Some(&sampler.state),
+                        Some(&dataset.fingerprint),
+                        step,
+                        targets_processed,
+                        Some(best_val_nats),
+                        Some(best_val_step),
+                    )?;
+                    checkpoints.retain(|c| c.label != "best");
+                    checkpoints.push(CheckpointRecord {
+                        label: "best".to_string(),
+                        step,
+                        path: best_path.display().to_string(),
+                        sha256: sha,
+                        size_bytes: file_size(&best_path),
+                    });
+                }
+            }
+
+            if let Some(target) = cfg.target_val_bpb
+                && time_to_target_val_bpb_secs.is_none()
+                && ev.bits_per_byte <= target
+            {
+                time_to_target_val_bpb_secs = Some(ev.elapsed_train_secs);
+                step_to_target_val_bpb = Some(ev.step);
+                targets_to_target_val_bpb = Some(ev.targets_processed);
+                println!(
+                    "[target] reached val_bpb={:.6} <= {:.6} at step={} targets={} train_s={:.2}s",
+                    ev.bits_per_byte, target, ev.step, ev.targets_processed, ev.elapsed_train_secs
+                );
+            }
+            if cfg.stop_at_target && time_to_target_val_bpb_secs.is_some() {
+                hit_early_stop = true;
             }
         }
 
         // Save restart checkpoint at step 500.
-        if cfg.restart_checkpoint_step > 0 && step == cfg.restart_checkpoint_step {
+        if save_restart_ref && step == cfg.restart_checkpoint_step {
             let p500 = ckpt_dir.join(format!("step_{step:04}.ckpt"));
             let sha = save_checkpoint(
                 &p500,
@@ -839,7 +995,7 @@ pub fn run_training_with_options(
         }
 
         // Save step-510 reference snapshot & probe logits for fresh-process restart check.
-        if cfg.restart_checkpoint_step > 0
+        if save_restart_ref
             && step == cfg.restart_checkpoint_step + cfg.restart_replay_steps
             && let (Some(base_path), Some(base_sha), Some(probe_b)) =
                 (&step500_ckpt_path, &step500_ckpt_sha, &restart_probe_batch)
@@ -905,6 +1061,10 @@ pub fn run_training_with_options(
                 step
             );
         }
+
+        if hit_early_stop {
+            break;
+        }
     }
 
     // Flush any remaining buffered step logs.
@@ -947,39 +1107,43 @@ pub fn run_training_with_options(
         .map_err(|e| format!("failed to flush metrics.jsonl: {e}"))?;
 
     // Save final checkpoint separately from best checkpoint.
-    let final_path = ckpt_dir.join("final.ckpt");
-    let final_sha = save_checkpoint(
-        &final_path,
-        &model,
-        Some(&optim),
-        Some(cfg),
-        Some(&sampler.state),
-        Some(&dataset.fingerprint),
-        current_step,
-        targets_processed,
-        Some(best_val_nats),
-        Some(best_val_step),
-    )?;
-    checkpoints.push(CheckpointRecord {
-        label: "final".to_string(),
-        step: current_step,
-        path: final_path.display().to_string(),
-        sha256: final_sha,
-        size_bytes: file_size(&final_path),
-    });
+    if cfg.save_checkpoints != CheckpointPolicy::None {
+        let final_path = ckpt_dir.join("final.ckpt");
+        let final_sha = save_checkpoint(
+            &final_path,
+            &model,
+            Some(&optim),
+            Some(cfg),
+            Some(&sampler.state),
+            Some(&dataset.fingerprint),
+            current_step,
+            targets_processed,
+            Some(best_val_nats),
+            Some(best_val_step),
+        )?;
+        checkpoints.push(CheckpointRecord {
+            label: "final".to_string(),
+            step: current_step,
+            path: final_path.display().to_string(),
+            sha256: final_sha,
+            size_bytes: file_size(&final_path),
+        });
+    }
 
     // After-training greedy sample with identical prompt and context policy.
-    let post_sample = generate_greedy(
-        &model,
-        &eval_device,
-        &eval_cache,
-        &cfg.sample_prompt,
-        cfg.sample_new_bytes,
-        "after_training_final",
-        current_step,
-    )?;
-    println!("[sample:after]  {}", post_sample.generated_ascii_escaped);
-    samples.push(post_sample);
+    if cfg.sample_new_bytes > 0 {
+        let post_sample = generate_greedy(
+            &model,
+            &eval_device,
+            &eval_cache,
+            &cfg.sample_prompt,
+            cfg.sample_new_bytes,
+            "after_training_final",
+            current_step,
+        )?;
+        println!("[sample:after]  {}", post_sample.generated_ascii_escaped);
+        samples.push(post_sample);
+    }
 
     record_telemetry("end_of_run");
     let mut bg_samples = bg_sampler.stop_and_collect();
@@ -1032,6 +1196,9 @@ pub fn run_training_with_options(
         samples: samples.clone(),
         overflow_steps: optim.scaler_state.overflow_steps,
         final_loss_scale: optim.current_loss_scale(),
+        time_to_target_val_bpb_secs,
+        step_to_target_val_bpb,
+        targets_to_target_val_bpb,
     };
 
     fs::write(

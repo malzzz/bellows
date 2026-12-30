@@ -468,6 +468,21 @@ unsafe extern "C" fn gemm_on_pre_commit(info_ptr: *const MetalGemmTracePreCommit
                 prods,
             )
         }
+        17 => (
+            "metal_global_norm".to_string(),
+            format!("tensors={} elems={} partials={}", info.m1, info.n1, info.k1),
+            0u32,
+        ),
+        18 => (
+            "metal_adamw".to_string(),
+            format!("tensors={} elems={}", info.m1, info.n1),
+            0u32,
+        ),
+        19 => (
+            "metal_grad_accum".to_string(),
+            format!("tensors={} elems={}", info.m1, info.n1),
+            0u32,
+        ),
         _ => {
             let src = match info.layout1 {
                 0 => "mps_fwd",

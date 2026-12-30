@@ -10,17 +10,20 @@ use bellows_train::checkpoint::load_checkpoint;
 use bellows_train::checks::{
     run_causality_check, run_overfit_one_batch, run_reference_check, run_restart_verification,
 };
-use bellows_train::config::{DEFAULT_SAMPLE_PROMPT, DataConfig, ModelConfig, TrainConfig};
+use bellows_train::config::{
+    CheckpointPolicy, DEFAULT_SAMPLE_PROMPT, DataConfig, LrSchedule, ModelConfig, OptimConfig,
+    TrainConfig,
+};
 use bellows_train::data::ByteDataset;
 use bellows_train::gemm_bench::run_burn_gemm_benchmark;
 use bellows_train::generate::generate_greedy;
 use bellows_train::metal_linear::{
     LinearAccelMode, MetalOpMode, PrecisionMode, attn_accel_mode_from_env,
     bias_grad_accel_mode_from_env, emb_bwd_accel_mode_from_env, gelu_accel_mode_from_env,
-    linear_accel_mode_from_env, ln_accel_mode_from_env, precision_mode_from_env,
-    set_attn_accel_mode, set_bias_grad_accel_mode, set_emb_bwd_accel_mode, set_gelu_accel_mode,
-    set_linear_accel_mode, set_ln_accel_mode, set_precision_mode, set_skip_empty_submits,
-    skip_empty_submits_from_env,
+    linear_accel_mode_from_env, ln_accel_mode_from_env, optim_accel_mode_from_env,
+    precision_mode_from_env, set_attn_accel_mode, set_bias_grad_accel_mode, set_emb_bwd_accel_mode,
+    set_gelu_accel_mode, set_linear_accel_mode, set_ln_accel_mode, set_optim_accel_mode,
+    set_precision_mode, set_skip_empty_submits, skip_empty_submits_from_env,
 };
 use bellows_train::model::{CausalLm, CausalRuntimeCache};
 use bellows_train::optim::GradScalerConfig;
@@ -41,6 +44,7 @@ struct CliArgs {
     emb_bwd_backend: Option<String>,
     ln_backend: Option<String>,
     gelu_backend: Option<String>,
+    optim_backend: Option<String>,
     precision: Option<String>,
     loss_scale: Option<String>,
     init_loss_scale: Option<f32>,
@@ -57,6 +61,16 @@ struct CliArgs {
     prompt: Option<String>,
     new_bytes: Option<usize>,
     batch_size: Option<usize>,
+    grad_accum_steps: Option<usize>,
+    val_windows: Option<usize>,
+    lr: Option<f64>,
+    weight_decay: Option<f32>,
+    lr_schedule: Option<String>,
+    lr_warmup_steps: Option<usize>,
+    lr_min: Option<f64>,
+    target_val_bpb: Option<f64>,
+    stop_at_target: bool,
+    save_checkpoints: Option<String>,
     d_model: Option<usize>,
     n_heads: Option<usize>,
     d_ff: Option<usize>,
@@ -103,6 +117,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut emb_bwd_backend = None;
     let mut ln_backend = None;
     let mut gelu_backend = None;
+    let mut optim_backend = None;
     let mut precision = None;
     let mut loss_scale = None;
     let mut init_loss_scale = None;
@@ -119,6 +134,16 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut prompt = None;
     let mut new_bytes = None;
     let mut batch_size = None;
+    let mut grad_accum_steps = None;
+    let mut val_windows = None;
+    let mut lr = None;
+    let mut weight_decay = None;
+    let mut lr_schedule = None;
+    let mut lr_warmup_steps = None;
+    let mut lr_min = None;
+    let mut target_val_bpb = None;
+    let mut stop_at_target = false;
+    let mut save_checkpoints = None;
     let mut d_model = None;
     let mut n_heads = None;
     let mut d_ff = None;
@@ -158,6 +183,9 @@ fn parse_args() -> Result<CliArgs, String> {
             "--ln-backend" => ln_backend = Some(it.next().ok_or("missing value for --ln-backend")?),
             "--gelu-backend" => {
                 gelu_backend = Some(it.next().ok_or("missing value for --gelu-backend")?)
+            }
+            "--optim-backend" => {
+                optim_backend = Some(it.next().ok_or("missing value for --optim-backend")?)
             }
             "--precision" => precision = Some(it.next().ok_or("missing value for --precision")?),
             "--loss-scale" => loss_scale = Some(it.next().ok_or("missing value for --loss-scale")?),
@@ -238,6 +266,69 @@ fn parse_args() -> Result<CliArgs, String> {
                         .parse()
                         .map_err(|_| "invalid --batch-size")?,
                 );
+            }
+            "--grad-accum-steps" => {
+                grad_accum_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --grad-accum-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --grad-accum-steps")?,
+                );
+            }
+            "--val-windows" => {
+                val_windows = Some(
+                    it.next()
+                        .ok_or("missing value for --val-windows")?
+                        .parse()
+                        .map_err(|_| "invalid --val-windows")?,
+                );
+            }
+            "--lr" => {
+                lr = Some(
+                    it.next()
+                        .ok_or("missing value for --lr")?
+                        .parse()
+                        .map_err(|_| "invalid --lr")?,
+                );
+            }
+            "--weight-decay" => {
+                weight_decay = Some(
+                    it.next()
+                        .ok_or("missing value for --weight-decay")?
+                        .parse()
+                        .map_err(|_| "invalid --weight-decay")?,
+                );
+            }
+            "--lr-schedule" => {
+                lr_schedule = Some(it.next().ok_or("missing value for --lr-schedule")?)
+            }
+            "--lr-warmup-steps" => {
+                lr_warmup_steps = Some(
+                    it.next()
+                        .ok_or("missing value for --lr-warmup-steps")?
+                        .parse()
+                        .map_err(|_| "invalid --lr-warmup-steps")?,
+                );
+            }
+            "--lr-min" => {
+                lr_min = Some(
+                    it.next()
+                        .ok_or("missing value for --lr-min")?
+                        .parse()
+                        .map_err(|_| "invalid --lr-min")?,
+                );
+            }
+            "--target-val-bpb" => {
+                target_val_bpb = Some(
+                    it.next()
+                        .ok_or("missing value for --target-val-bpb")?
+                        .parse()
+                        .map_err(|_| "invalid --target-val-bpb")?,
+                );
+            }
+            "--stop-at-target" => stop_at_target = true,
+            "--save-checkpoints" => {
+                save_checkpoints = Some(it.next().ok_or("missing value for --save-checkpoints")?)
             }
             "--d-model" => {
                 d_model = Some(
@@ -386,6 +477,7 @@ fn parse_args() -> Result<CliArgs, String> {
         emb_bwd_backend,
         ln_backend,
         gelu_backend,
+        optim_backend,
         precision,
         loss_scale,
         init_loss_scale,
@@ -402,6 +494,16 @@ fn parse_args() -> Result<CliArgs, String> {
         prompt,
         new_bytes,
         batch_size,
+        grad_accum_steps,
+        val_windows,
+        lr,
+        weight_decay,
+        lr_schedule,
+        lr_warmup_steps,
+        lr_min,
+        target_val_bpb,
+        stop_at_target,
+        save_checkpoints,
         d_model,
         n_heads,
         d_ff,
@@ -449,6 +551,7 @@ Options:
   --emb-bwd-backend <MODE>    Token embedding backward backend: stock, metal (default: env BELLOWS_EMB_BWD_BACKEND or stock)
   --ln-backend <MODE>         LayerNorm backend (FP32 control): stock, metal (default: env BELLOWS_LN_BACKEND or stock)
   --gelu-backend <MODE>       GELU backend (FP32 control): stock, metal (default: env BELLOWS_GELU_BACKEND or stock)
+  --optim-backend <MODE>      Optimizer + grad-norm backend: stock, metal (default: env BELLOWS_OPTIM_BACKEND or stock)
   --precision <MODE>          Training precision: fp32, amp-fp16 (default: env BELLOWS_PRECISION or fp32)
   --loss-scale <SPEC>         Loss scaling: off, dynamic, fixed:<N> (default: dynamic for amp-fp16, off for fp32)
   --init-loss-scale <F32>     Override initial GradScaler loss scale (default: 1024.0)
@@ -465,6 +568,16 @@ Options:
   --prompt <TEXT>             Override prompt for sample
   --new-bytes <N>             Number of bytes to generate (default: 160)
   --batch-size <B>            Microbatch size (default: 8)
+  --grad-accum-steps <K>      Gradient accumulation microbatches per optimizer step (default: 1)
+  --val-windows <N>           Override frozen validation window count (auto-clamped for long seq-len)
+  --lr <F64>                  Override peak learning rate (default: 3e-4)
+  --weight-decay <F32>        Override AdamW weight decay (default: 0.01)
+  --lr-schedule <MODE>        LR schedule: constant, cosine (default: constant)
+  --lr-warmup-steps <N>       Linear LR warmup steps (default: 0)
+  --lr-min <F64>              Cosine minimum LR floor (default: 0.1 * lr)
+  --target-val-bpb <F64>      Record time/steps/targets to reach val_bpb <= target
+  --stop-at-target            Stop training cleanly once --target-val-bpb is reached
+  --save-checkpoints <POLICY> Checkpoint policy: all, final, none (default: all)
   --d-model <D>               Transformer width (default: 128)
   --n-heads <H>               Attention heads (default: d_model / 32)
   --d-ff <F>                  MLP hidden width (default: 4 * d_model)
@@ -570,6 +683,21 @@ fn apply_shape_overrides(
         }
         data.batch_size = b;
     }
+    if let Some(vw) = args.val_windows {
+        if vw == 0 {
+            return Err("--val-windows must be > 0".into());
+        }
+        data.val_windows = vw;
+    } else if data.val_windows.saturating_mul(data.seq_len + 1) > data.val_bytes {
+        let max_vw = data.val_bytes / (data.seq_len + 1);
+        if max_vw == 0 {
+            return Err(format!(
+                "--seq-len ({}) exceeds validation split size ({} bytes)",
+                data.seq_len, data.val_bytes
+            ));
+        }
+        data.val_windows = max_vw;
+    }
     if !model.d_model.is_multiple_of(model.n_heads) {
         return Err(format!(
             "d_model ({}) must be divisible by n_heads ({})",
@@ -577,6 +705,34 @@ fn apply_shape_overrides(
         ));
     }
     model.validate();
+    Ok(())
+}
+
+fn apply_optim_overrides(optim: &mut OptimConfig, args: &CliArgs) -> Result<(), String> {
+    if let Some(lr) = args.lr {
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(format!("--lr must be finite and > 0, got {lr}"));
+        }
+        optim.lr = lr;
+    }
+    if let Some(wd) = args.weight_decay {
+        if !wd.is_finite() || wd < 0.0 {
+            return Err(format!("--weight-decay must be finite and >= 0, got {wd}"));
+        }
+        optim.weight_decay = wd;
+    }
+    if let Some(ref sched) = args.lr_schedule {
+        optim.lr_schedule = LrSchedule::from_str(sched)?;
+    }
+    if let Some(w) = args.lr_warmup_steps {
+        optim.lr_warmup_steps = w;
+    }
+    if let Some(lr_min) = args.lr_min {
+        if !lr_min.is_finite() || lr_min < 0.0 {
+            return Err(format!("--lr-min must be finite and >= 0, got {lr_min}"));
+        }
+        optim.lr_min = Some(lr_min);
+    }
     Ok(())
 }
 
@@ -612,6 +768,11 @@ fn run() -> Result<(), String> {
         None => gelu_accel_mode_from_env()?,
     };
     set_gelu_accel_mode(gelu_mode)?;
+    let optim_mode = match &args.optim_backend {
+        Some(raw) => MetalOpMode::from_str(raw)?,
+        None => optim_accel_mode_from_env()?,
+    };
+    set_optim_accel_mode(optim_mode)?;
     let prec_mode = match &args.precision {
         Some(raw) => PrecisionMode::from_str(raw)?,
         None => precision_mode_from_env()?,
@@ -630,6 +791,7 @@ fn run() -> Result<(), String> {
         || emb_mode != MetalOpMode::Stock
         || ln_mode != MetalOpMode::Stock
         || gelu_mode != MetalOpMode::Stock
+        || optim_mode != MetalOpMode::Stock
     {
         let effective_backend = if args.cmd == "check-reference" && args.backend == "flex" {
             "wgpu"
@@ -820,6 +982,7 @@ fn run() -> Result<(), String> {
             let mut cfg = TrainConfig::baseline(args.gpu_index);
             cfg.grad_scaler = scaler_cfg.clone();
             apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
+            apply_optim_overrides(&mut cfg.optim, &args)?;
             let ds = ByteDataset::load(&cfg.data)?;
             let steps = args.steps.unwrap_or(200);
             let out_dir = args
@@ -843,11 +1006,31 @@ fn run() -> Result<(), String> {
             let mut cfg = TrainConfig::baseline(args.gpu_index);
             cfg.grad_scaler = scaler_cfg.clone();
             apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
+            apply_optim_overrides(&mut cfg.optim, &args)?;
             if let Some(s) = args.steps {
                 cfg.total_steps = s;
             }
             if let Some(ei) = args.eval_interval {
                 cfg.eval_interval = ei;
+            }
+            if let Some(k) = args.grad_accum_steps {
+                if k == 0 {
+                    return Err("--grad-accum-steps must be >= 1".into());
+                }
+                cfg.grad_accum_steps = k;
+            }
+            if let Some(t) = args.target_val_bpb {
+                if !t.is_finite() || t <= 0.0 {
+                    return Err(format!("--target-val-bpb must be finite and > 0, got {t}"));
+                }
+                cfg.target_val_bpb = Some(t);
+            }
+            cfg.stop_at_target = args.stop_at_target;
+            if let Some(ref pol) = args.save_checkpoints {
+                cfg.save_checkpoints = CheckpointPolicy::from_str(pol)?;
+            }
+            if let Some(nb) = args.new_bytes {
+                cfg.sample_new_bytes = nb;
             }
             let out_dir = args
                 .out_dir
@@ -885,6 +1068,16 @@ fn run() -> Result<(), String> {
                 summary.overflow_steps,
                 summary.final_loss_scale
             );
+            if let (Some(secs), Some(st), Some(tgts)) = (
+                summary.time_to_target_val_bpb_secs,
+                summary.step_to_target_val_bpb,
+                summary.targets_to_target_val_bpb,
+            ) {
+                println!(
+                    "target_val_bpb={:?}: reached at step={} targets={} pure_train={:.2}s",
+                    cfg.target_val_bpb, st, tgts, secs
+                );
+            }
             Ok(())
         }
         "verify-restart" => {
@@ -931,6 +1124,13 @@ fn run() -> Result<(), String> {
             let mut cfg = BenchConfig::for_shape(8, 128, args.gpu_index);
             cfg.grad_scaler = scaler_cfg.clone();
             apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
+            apply_optim_overrides(&mut cfg.optim, &args)?;
+            if let Some(k) = args.grad_accum_steps {
+                if k == 0 {
+                    return Err("--grad-accum-steps must be >= 1".into());
+                }
+                cfg.grad_accum_steps = k;
+            }
             if let Some(w) = args.warmup_steps {
                 cfg.warmup_steps = w;
             }
@@ -995,7 +1195,7 @@ fn run() -> Result<(), String> {
 
             println!("=== T1 BENCHMARK SUMMARY ({}) ===", out.display());
             println!(
-                "backend={} precision={} fusion={} autotune={} linear_accel={} attn={} bias_grad={} emb_bwd={} ln={} gelu={} skip_empty={} interop={} die={:?}",
+                "backend={} precision={} fusion={} autotune={} linear_accel={} attn={} bias_grad={} emb_bwd={} ln={} gelu={} optim={} skip_empty={} interop={} die={:?}",
                 report.device_probe.backend_name,
                 report.device_probe.precision_mode,
                 report.device_probe.fusion_enabled,
@@ -1006,6 +1206,7 @@ fn run() -> Result<(), String> {
                 report.device_probe.emb_bwd_accel_mode,
                 report.device_probe.ln_accel_mode,
                 report.device_probe.gelu_accel_mode,
+                report.device_probe.optim_accel_mode,
                 report.device_probe.skip_empty_submits,
                 report.device_probe.wgpu_metal_interop_registered,
                 report.device_probe.registry_entry_id_hex
@@ -1015,9 +1216,10 @@ fn run() -> Result<(), String> {
                 || ls.stock_fallbacks > 0
                 || ls.t5_op_fallbacks > 0
                 || ls.t4_op_fallbacks > 0
+                || ls.t6_optim_fallbacks > 0
             {
                 println!(
-                    "steady dispatch: fwd={} dx={} dw_mps={} dw_swap_t={} dw_w64_sk={} attn_fwd={} attn_bwd={} bias_fused={} bias_solo={} emb_bwd={} ln={}/{} gelu={}/{} attn16={}/{} amp_lin={}/{} amp_qkv={}/{} contig={} fb={} t5_fb={} t4_fb={}",
+                    "steady dispatch: fwd={} dx={} dw_mps={} dw_swap_t={} dw_w64_sk={} attn_fwd={} attn_bwd={} bias_fused={} bias_solo={} emb_bwd={} ln={}/{} gelu={}/{} attn16={}/{} amp_lin={}/{} amp_qkv={}/{} gn={} adamw={}(inpl={},oop={}) accum={} contig={} fb={} t5_fb={} t4_fb={} t6_fb={}",
                     ls.mps_f32_fwd,
                     ls.mps_f32_dx,
                     ls.mps_f32_dw,
@@ -1038,15 +1240,22 @@ fn run() -> Result<(), String> {
                     ls.amp_linear_bwd,
                     ls.amp_qkv_fwd,
                     ls.amp_qkv_bwd,
+                    ls.metal_global_norm,
+                    ls.metal_adamw,
+                    ls.metal_adamw_inplace_tensors,
+                    ls.metal_adamw_outofplace_tensors,
+                    ls.metal_grad_accum,
                     ls.contiguous_copies,
                     ls.stock_fallbacks,
                     ls.t5_op_fallbacks,
-                    ls.t4_op_fallbacks
+                    ls.t4_op_fallbacks,
+                    ls.t6_optim_fallbacks
                 );
             }
             println!(
-                "shape: B={} T={} L={} d_model={} n_heads={} d_ff={} params={} ({} tensors) est_gflops/step={:.2}",
+                "shape: B={} accum={} T={} L={} d_model={} n_heads={} d_ff={} params={} ({} tensors) est_gflops/step={:.2}",
                 cfg.data.batch_size,
+                cfg.grad_accum_steps,
                 cfg.data.seq_len,
                 cfg.model.n_layers,
                 cfg.model.d_model,
