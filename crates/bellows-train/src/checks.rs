@@ -153,8 +153,14 @@ pub struct RestartStepRecord {
     pub step: usize,
     pub batch_offsets: Vec<usize>,
     pub loss: f32,
-    pub pre_clip_grad_norm: f32,
+    /// `None` when the step skipped due to gradient overflow (serializes as `null` in JSON;
+    /// backwards-compatible with existing finite float values in pre-T4 JSON files).
+    pub pre_clip_grad_norm: Option<f32>,
     pub clip_scale: f32,
+    #[serde(default)]
+    pub skipped_overflow: bool,
+    #[serde(default)]
+    pub loss_scale: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1171,7 +1177,8 @@ pub fn run_overfit_one_batch(
 ) -> Result<OverfitReport, String> {
     let mut model = CausalLm::init_seeded(&train_cfg.model, device);
     let cache = CausalRuntimeCache::new(train_cfg.model.max_seq_len, device);
-    let mut optim = GlobalClipAdamW::new(&train_cfg.optim);
+    let mut optim =
+        GlobalClipAdamW::new_with_scaler(&train_cfg.optim, train_cfg.grad_scaler.clone());
     let mut sampler = TrainSampler::new(train_cfg.data.sampler_seed);
 
     let batch = sampler.next_batch(
@@ -1194,14 +1201,18 @@ pub fn run_overfit_one_batch(
     for step in 1..=max_steps {
         let stats = {
             let loss = model.forward_loss_only(x.clone(), y.clone(), &cache);
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             if cfg!(feature = "fusion") {
                 optim.step_with_loss_consuming(&mut model, loss, grads, device, true)?
             } else {
                 optim.step_with_loss(&mut model, loss, &grads)?
             }
         };
-        if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
+        if stats.skipped_overflow {
+            if !stats.loss.is_finite() {
+                all_finite = false;
+            }
+        } else if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
             all_finite = false;
         }
         if step == 1 {
@@ -1336,6 +1347,10 @@ pub fn run_restart_verification(
         &base_ckpt.weights,
         device,
     )?;
+    optim.restore_scaler(
+        base_ckpt.meta.grad_scaler_config.clone(),
+        base_ckpt.meta.grad_scaler_state.clone(),
+    );
     model.audit_device_placement(device, true);
     optim.audit_device_placement(device);
 
@@ -1343,6 +1358,7 @@ pub fn run_restart_verification(
     let mut sampler = TrainSampler::from_state(sampler_state);
 
     let mut batch_ids_exact_match = true;
+    let mut scaler_parity_ok = true;
     let mut all_finite = true;
     let mut max_loss_abs_diff = 0.0_f64;
     let mut max_loss_rel_diff = 0.0_f64;
@@ -1361,24 +1377,50 @@ pub fn run_restart_verification(
         let stats = {
             let (x, y) = batch.to_tensors(device);
             let loss = model.forward_loss_only(x, y, &cache);
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             if cfg!(feature = "fusion") {
                 optim.step_with_loss_consuming(&mut model, loss, grads, device, true)?
             } else {
                 optim.step_with_loss(&mut model, loss, &grads)?
             }
         };
-        if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
+        if stats.skipped_overflow {
+            if !stats.loss.is_finite() {
+                all_finite = false;
+            }
+        } else if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
             all_finite = false;
+        }
+        if stats.skipped_overflow != expected.skipped_overflow {
+            scaler_parity_ok = false;
+        }
+        if let Some(exp_scale) = expected.loss_scale
+            && stats.loss_scale != exp_scale
+        {
+            scaler_parity_ok = false;
         }
 
         let l_abs = (stats.loss as f64 - expected.loss as f64).abs();
         let l_rel = l_abs / (expected.loss as f64).abs().max(1e-12);
-        let g_abs = (stats.pre_clip_grad_norm as f64 - expected.pre_clip_grad_norm as f64).abs();
+        if !stats.skipped_overflow && !expected.skipped_overflow {
+            if let Some(exp_g) = expected.pre_clip_grad_norm {
+                let g_abs = (stats.pre_clip_grad_norm as f64 - exp_g as f64).abs();
+                max_grad_norm_abs_diff = max_grad_norm_abs_diff.max(g_abs);
+            } else {
+                scaler_parity_ok = false;
+            }
+        }
         max_loss_abs_diff = max_loss_abs_diff.max(l_abs);
         max_loss_rel_diff = max_loss_rel_diff.max(l_rel);
-        max_grad_norm_abs_diff = max_grad_norm_abs_diff.max(g_abs);
         per_step_loss_diffs.push((expected.step, expected.loss, stats.loss, l_abs));
+    }
+    if optim.step != ref_post_ckpt.meta.optimizer_step {
+        scaler_parity_ok = false;
+    }
+    if let Some(ref exp_scaler) = ref_post_ckpt.meta.grad_scaler_state
+        && optim.scaler_state != *exp_scaler
+    {
+        scaler_parity_ok = false;
     }
     device
         .sync()
@@ -1449,36 +1491,38 @@ pub fn run_restart_verification(
             worst_weight_delta_rel_l2 = worst_weight_delta_rel_l2.max(dd.rel_l2);
         }
 
-        let a_rep = replayed_adam
-            .get(name)
-            .ok_or_else(|| format!("missing replayed Adam state for {name}"))?;
-        let a_ref = ref_post_ckpt
-            .adam_states
-            .get(name)
-            .ok_or_else(|| format!("missing reference Adam state for {name}"))?;
-        if a_rep.time != a_ref.time {
-            return Err(format!(
-                "Adam time mismatch for {name}: replayed={} vs ref={}",
-                a_rep.time, a_ref.time
-            ));
+        if ref_post_ckpt.meta.optimizer_step > 0 || optim.step > 0 {
+            let a_rep = replayed_adam
+                .get(name)
+                .ok_or_else(|| format!("missing replayed Adam state for {name}"))?;
+            let a_ref = ref_post_ckpt
+                .adam_states
+                .get(name)
+                .ok_or_else(|| format!("missing reference Adam state for {name}"))?;
+            if a_rep.time != a_ref.time {
+                return Err(format!(
+                    "Adam time mismatch for {name}: replayed={} vs ref={}",
+                    a_rep.time, a_ref.time
+                ));
+            }
+            let m1_d = compare_slices(
+                &format!("{name}.m1"),
+                &a_rep.moment_1.data,
+                &a_ref.moment_1.data,
+                1e-5,
+                1e-3,
+            );
+            let m2_d = compare_slices(
+                &format!("{name}.m2"),
+                &a_rep.moment_2.data,
+                &a_ref.moment_2.data,
+                1e-5,
+                1e-3,
+            );
+            all_finite &= m1_d.all_finite && m2_d.all_finite;
+            worst_adam_m1_max_abs = worst_adam_m1_max_abs.max(m1_d.max_abs);
+            worst_adam_m2_max_abs = worst_adam_m2_max_abs.max(m2_d.max_abs);
         }
-        let m1_d = compare_slices(
-            &format!("{name}.m1"),
-            &a_rep.moment_1.data,
-            &a_ref.moment_1.data,
-            1e-5,
-            1e-3,
-        );
-        let m2_d = compare_slices(
-            &format!("{name}.m2"),
-            &a_rep.moment_2.data,
-            &a_ref.moment_2.data,
-            1e-5,
-            1e-3,
-        );
-        all_finite &= m1_d.all_finite && m2_d.all_finite;
-        worst_adam_m1_max_abs = worst_adam_m1_max_abs.max(m1_d.max_abs);
-        worst_adam_m2_max_abs = worst_adam_m2_max_abs.max(m2_d.max_abs);
     }
 
     let loss_tol = 1e-4_f64;
@@ -1486,6 +1530,7 @@ pub fn run_restart_verification(
     let weight_tol = 1e-4_f64;
     let adam_tol = 1e-4_f64;
     let passed = batch_ids_exact_match
+        && scaler_parity_ok
         && all_finite
         && max_loss_abs_diff <= loss_tol
         && max_grad_norm_abs_diff <= grad_norm_tol

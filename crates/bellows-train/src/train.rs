@@ -94,6 +94,10 @@ pub struct RunSummary {
     pub final_val: EvalPoint,
     pub checkpoints: Vec<CheckpointRecord>,
     pub samples: Vec<GreedySample>,
+    #[serde(default)]
+    pub overflow_steps: usize,
+    #[serde(default)]
+    pub final_loss_scale: f32,
 }
 
 /// Evaluate the model on ALL frozen validation windows without autodiff or updates.
@@ -302,7 +306,9 @@ pub fn run_training_with_options(
     // Validate resume checkpoint BEFORE creating output files or starting background telemetry.
     let loaded_resume = if let Some(ckpt_path) = resume_from {
         let ckpt = load_checkpoint(ckpt_path)?;
-        if !ckpt.meta.has_optimizer_state || ckpt.adam_states.is_empty() {
+        if !ckpt.meta.has_optimizer_state
+            || (ckpt.meta.optimizer_step > 0 && ckpt.adam_states.is_empty())
+        {
             return Err("cannot resume training from weights-only checkpoint".into());
         }
         if ckpt.meta.model_config != cfg.model {
@@ -314,10 +320,16 @@ pub fn run_training_with_options(
         if ckpt.meta.dataset_fingerprint.as_ref() != Some(&dataset.fingerprint) {
             return Err("dataset_fingerprint mismatch on resume".into());
         }
-        if ckpt.meta.step != ckpt.meta.optimizer_step {
+        let ckpt_overflows = ckpt
+            .meta
+            .grad_scaler_state
+            .as_ref()
+            .map(|s| s.overflow_steps)
+            .unwrap_or(0);
+        if ckpt.meta.step != ckpt.meta.optimizer_step + ckpt_overflows {
             return Err(format!(
-                "checkpoint step ({}) != optimizer_step ({}) on resume",
-                ckpt.meta.step, ckpt.meta.optimizer_step
+                "checkpoint step ({}) != optimizer_step ({}) + overflow_steps ({}) on resume",
+                ckpt.meta.step, ckpt.meta.optimizer_step, ckpt_overflows
             ));
         }
         if ckpt.meta.step >= cfg.total_steps {
@@ -371,13 +383,17 @@ pub fn run_training_with_options(
         mut best_val_step,
     ) = if let Some(ckpt) = loaded_resume {
         let model = CausalLm::from_host_weights(&cfg.model, &ckpt.weights, device);
-        let mut optim = GlobalClipAdamW::new(&cfg.optim);
+        let mut optim = GlobalClipAdamW::new_with_scaler(&cfg.optim, cfg.grad_scaler.clone());
         optim.load_host_states(
             ckpt.meta.optimizer_step,
             &ckpt.adam_states,
             &ckpt.weights,
             device,
         )?;
+        optim.restore_scaler(
+            ckpt.meta.grad_scaler_config.clone(),
+            ckpt.meta.grad_scaler_state.clone(),
+        );
         let sampler = TrainSampler::from_state(ckpt.meta.sampler_state.unwrap());
         (
             model,
@@ -390,7 +406,7 @@ pub fn run_training_with_options(
         )
     } else {
         let model = CausalLm::init_seeded(&cfg.model, device);
-        let optim = GlobalClipAdamW::new(&cfg.optim);
+        let optim = GlobalClipAdamW::new_with_scaler(&cfg.optim, cfg.grad_scaler.clone());
         let sampler = TrainSampler::new(cfg.data.sampler_seed);
         (model, optim, sampler, 0usize, 0u64, f64::INFINITY, 0usize)
     };
@@ -556,6 +572,8 @@ pub fn run_training_with_options(
         clip_scale: f32,
         lr: f64,
         step_ms: f64,
+        loss_scale: f32,
+        skipped_overflow: bool,
     }
     let mut pending_logs: Vec<PendingStepLog> = Vec::with_capacity(block_len);
 
@@ -595,7 +613,7 @@ pub fn run_training_with_options(
         let stats = {
             let (x, y) = batch.to_tensors(device);
             let loss = model.forward_loss_only(x, y, &train_cache);
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             if consume_grads {
                 optim.step_with_loss_consuming(&mut model, loss, grads, device, flush_after_step)?
             } else {
@@ -659,6 +677,8 @@ pub fn run_training_with_options(
             clip_scale: stats.clip_scale,
             lr: stats.lr,
             step_ms: step_secs * 1000.0,
+            loss_scale: stats.loss_scale,
+            skipped_overflow: stats.skipped_overflow,
         });
 
         // Flush buffered logs only when outside any active timed block.
@@ -687,7 +707,9 @@ pub fn run_training_with_options(
                         "pre_clip_grad_norm": row.pre_clip_grad_norm,
                         "clip_scale": row.clip_scale,
                         "lr": row.lr,
-                        "step_ms": row.step_ms
+                        "step_ms": row.step_ms,
+                        "loss_scale": row.loss_scale,
+                        "skipped_overflow": row.skipped_overflow
                     })
                 )
                 .unwrap();
@@ -721,8 +743,12 @@ pub fn run_training_with_options(
                 step,
                 batch_offsets: batch.offsets.clone(),
                 loss: stats.loss,
-                pre_clip_grad_norm: stats.pre_clip_grad_norm,
+                pre_clip_grad_norm: (!stats.skipped_overflow
+                    && stats.pre_clip_grad_norm.is_finite())
+                .then_some(stats.pre_clip_grad_norm),
                 clip_scale: stats.clip_scale,
+                skipped_overflow: stats.skipped_overflow,
+                loss_scale: Some(stats.loss_scale),
             });
             if step == cfg.restart_checkpoint_step + cfg.restart_replay_steps {
                 restart_probe_batch = Some(batch.clone());
@@ -906,7 +932,9 @@ pub fn run_training_with_options(
                 "pre_clip_grad_norm": row.pre_clip_grad_norm,
                 "clip_scale": row.clip_scale,
                 "lr": row.lr,
-                "step_ms": row.step_ms
+                "step_ms": row.step_ms,
+                "loss_scale": row.loss_scale,
+                "skipped_overflow": row.skipped_overflow
             })
         )
         .unwrap();
@@ -1002,6 +1030,8 @@ pub fn run_training_with_options(
         final_val,
         checkpoints,
         samples: samples.clone(),
+        overflow_steps: optim.scaler_state.overflow_steps,
+        final_loss_scale: optim.current_loss_scale(),
     };
 
     fs::write(

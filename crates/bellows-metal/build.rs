@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernels/gemm_w64.metal");
     println!("cargo:rerun-if-changed=src/kernels/bellows_llama_w64.metal");
     println!("cargo:rerun-if-changed=src/kernels/t5_ops_w64.metal");
+    println!("cargo:rerun-if-changed=src/kernels/t4_ops_w64.metal");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "macos" {

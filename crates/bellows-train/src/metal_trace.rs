@@ -393,6 +393,81 @@ unsafe extern "C" fn gemm_on_pre_commit(info_ptr: *const MetalGemmTracePreCommit
             ),
             0u32,
         ),
+        7 => (
+            "metal_ln_fwd".to_string(),
+            format!(
+                "M={} D={} out_f16={} beta={}",
+                info.m1, info.n1, info.kind1, info.k1
+            ),
+            0u32,
+        ),
+        8 => (
+            "metal_ln_bwd".to_string(),
+            format!("M={} D={} dy_f16={}", info.m1, info.n1, info.kind1),
+            0u32,
+        ),
+        9 => (
+            "metal_gelu_fwd".to_string(),
+            format!("count={} f16={}", info.m1, info.kind1),
+            0u32,
+        ),
+        10 => (
+            "metal_gelu_bwd".to_string(),
+            format!("count={} f16={}", info.m1, info.kind1),
+            0u32,
+        ),
+        11 => (
+            "metal_attn_f16_fwd".to_string(),
+            format!(
+                "B={} T={} H={} DH={}",
+                info.m1, info.n1, info.k1, info.split_k1
+            ),
+            0u32,
+        ),
+        12 => (
+            "metal_attn_f16_bwd".to_string(),
+            format!(
+                "B={} T={} H={} DH={}",
+                info.m1, info.n1, info.k1, info.split_k1
+            ),
+            0u32,
+        ),
+        13 => (
+            "amp_linear_fwd".to_string(),
+            format!(
+                "{}x{}x{} w_t={} out_f16={}",
+                info.m1, info.n1, info.k1, info.kind1, info.layout1
+            ),
+            1u32,
+        ),
+        14 => {
+            let prods = u32::from(info.kind1 != 0) + u32::from(info.layout1 != 0);
+            (
+                "amp_linear_bwd".to_string(),
+                format!(
+                    "{}x{}x{} dx={} dw={}(sk={}) db={}",
+                    info.m1, info.n1, info.k1, info.kind1, info.layout1, info.split_k1, info.kind2
+                ),
+                prods,
+            )
+        }
+        15 => (
+            "amp_qkv_fwd".to_string(),
+            format!("{}x{}x{} bias={}", info.m1, info.n1, info.k1, info.kind1),
+            3u32,
+        ),
+        16 => {
+            let prods =
+                (if info.kind1 != 0 { 3 } else { 0 }) + (if info.layout1 != 0 { 3 } else { 0 });
+            (
+                "amp_qkv_bwd".to_string(),
+                format!(
+                    "{}x{}x{} dx={} dw={}(sk={}) db={}",
+                    info.m1, info.n1, info.k1, info.kind1, info.layout1, info.split_k1, info.kind2
+                ),
+                prods,
+            )
+        }
         _ => {
             let src = match info.layout1 {
                 0 => "mps_fwd",

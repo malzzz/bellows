@@ -6,6 +6,8 @@ pub mod data;
 pub mod gemm_bench;
 pub mod generate;
 pub mod metal_linear;
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+mod metal_t4;
 pub mod metal_trace;
 pub mod model;
 pub mod optim;

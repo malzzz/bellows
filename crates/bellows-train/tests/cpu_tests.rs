@@ -12,8 +12,12 @@ use bellows_train::data::{
     ByteDataset, TrainSampler, baseline_from_nll, compute_frozen_val_offsets, extract_batch,
 };
 use bellows_train::generate::generate_greedy;
+use bellows_train::metal_linear::{
+    PrecisionMode, bellows_amp_linear_tensor, bellows_amp_qkv_attn_tensor, bellows_gelu_tensor,
+    bellows_layernorm_tensor,
+};
 use bellows_train::model::{CausalLm, CausalRuntimeCache, HostTensor, param_uses_weight_decay};
-use bellows_train::optim::GlobalClipAdamW;
+use bellows_train::optim::{GlobalClipAdamW, GradScalerConfig};
 use bellows_train::rng::SeededRng;
 use bellows_train::telemetry::{make_flex_device, summarize_f64, summarize_u64};
 use bellows_train::train::{is_clean_timing_block, select_steady_state_starts};
@@ -1320,4 +1324,451 @@ fn test_benchmark_validation_rejects_invalid_configs_and_supports_custom_widths(
     let mut bad_seq = base.clone();
     bad_seq.data.seq_len = 16;
     assert!(run_benchmark(&bad_seq, &ds, &device, "flex").is_err());
+}
+
+#[test]
+fn test_t4_precision_and_grad_scaler_parsing() {
+    use std::str::FromStr;
+    assert_eq!(
+        PrecisionMode::from_str("fp32").unwrap(),
+        PrecisionMode::Fp32
+    );
+    assert_eq!(
+        PrecisionMode::from_str("amp-fp16").unwrap(),
+        PrecisionMode::AmpFp16
+    );
+    assert_eq!(
+        PrecisionMode::from_str("amp").unwrap(),
+        PrecisionMode::AmpFp16
+    );
+    assert!(PrecisionMode::from_str("bf16").is_err());
+
+    let off = GradScalerConfig::from_cli(None, false, None, None).unwrap();
+    assert!(!off.enabled);
+    let dyn_default = GradScalerConfig::from_cli(None, true, None, None).unwrap();
+    assert!(dyn_default.enabled && dyn_default.dynamic);
+    assert_eq!(dyn_default.init_scale, 1024.0);
+    let fixed = GradScalerConfig::from_cli(Some("fixed:512"), true, None, None).unwrap();
+    assert!(fixed.enabled && !fixed.dynamic && fixed.init_scale == 512.0);
+    let custom = GradScalerConfig::from_cli(Some("dynamic"), true, Some(2048.0), Some(10)).unwrap();
+    assert_eq!(custom.init_scale, 2048.0);
+    assert_eq!(custom.growth_interval, 10);
+    assert!(GradScalerConfig::from_cli(Some("fixed:0"), true, None, None).is_err());
+    assert!(GradScalerConfig::from_cli(Some("fixed:-4"), true, None, None).is_err());
+    assert!(GradScalerConfig::from_cli(Some("dynamic"), true, Some(1024.0), Some(0)).is_err());
+    assert!(GradScalerConfig::from_cli(Some("bogus"), true, None, None).is_err());
+}
+
+#[test]
+fn test_t4_grad_scaler_overflow_skip_growth_and_checkpoint_replay_on_flex() {
+    let device = make_flex_device();
+    let cfg = ModelConfig::tiny_reference();
+    let optim_cfg = OptimConfig::baseline();
+    let cache = CausalRuntimeCache::new(cfg.max_seq_len, &device);
+    let synth: Vec<u8> = (0..2048).map(|i| ((i * 53 + 11) % 256) as u8).collect();
+
+    // 1. Clean steps with power-of-2 dynamic loss scaling match unscaled FP32 AdamW, and grow scale.
+    let scaler_cfg = GradScalerConfig {
+        enabled: true,
+        dynamic: true,
+        init_scale: 256.0,
+        growth_factor: 2.0,
+        backoff_factor: 0.5,
+        growth_interval: 2,
+        min_scale: 1.0,
+        max_scale: 4096.0,
+    };
+    let mut m_ref = CausalLm::init_seeded(&cfg, &device);
+    let mut m_sc = CausalLm::init_seeded(&cfg, &device);
+    let mut o_ref = GlobalClipAdamW::new(&optim_cfg);
+    let mut o_sc = GlobalClipAdamW::new_with_scaler(&optim_cfg, scaler_cfg.clone());
+    let mut s_ref = TrainSampler::new(101);
+    let mut s_sc = TrainSampler::new(101);
+
+    for step in 1..=2 {
+        let b1 = s_ref.next_batch(&synth, 2, cfg.max_seq_len);
+        let (x1, y1) = b1.to_tensors(&device);
+        let l1 = m_ref.forward_loss_only(x1, y1, &cache);
+        let g1 = l1.clone().backward();
+        let st1 = o_ref.step_with_loss(&mut m_ref, l1, &g1).unwrap();
+
+        let b2 = s_sc.next_batch(&synth, 2, cfg.max_seq_len);
+        let (x2, y2) = b2.to_tensors(&device);
+        let l2 = m_sc.forward_loss_only(x2, y2, &cache);
+        let g2 = o_sc.scale_loss(l2.clone()).backward();
+        let st2 = o_sc.step_with_loss(&mut m_sc, l2, &g2).unwrap();
+
+        assert!(!st2.skipped_overflow);
+        assert_eq!(st2.loss_scale, 256.0);
+        assert_eq!(st1.optimizer_step, st2.optimizer_step);
+        assert!((st1.loss - st2.loss).abs() < 1e-6);
+        assert!((st1.pre_clip_grad_norm - st2.pre_clip_grad_norm).abs() < 1e-5);
+        if step == 2 {
+            assert_eq!(
+                o_sc.current_loss_scale(),
+                512.0,
+                "scale must double at growth_interval=2"
+            );
+            assert_eq!(o_sc.scaler_state.growth_tracker, 0);
+        }
+    }
+    let w_ref = m_ref.export_host_weights();
+    let w_sc = m_sc.export_host_weights();
+    for (name, wr) in &w_ref {
+        for (&a, &b) in wr.data.iter().zip(w_sc[name].data.iter()) {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "scaled step weight drift on {name}: {a} vs {b}"
+            );
+        }
+    }
+
+    // 2. Inject extreme scale causing FP32 gradient overflow -> verify skip preserves weights &
+    //    AdamW moments bit-identically across borrowing, consuming, and phased step variants.
+    let w_before = m_sc.export_host_weights();
+    let adam_before = o_sc.export_host_states();
+    let opt_step_before = o_sc.step;
+
+    for variant in 0..3 {
+        o_sc.scaler_state.scale = 1e38_f32;
+        let b = s_sc.next_batch(&synth, 2, cfg.max_seq_len);
+        let (x, y) = b.to_tensors(&device);
+        let loss = m_sc.forward_loss_only(x, y, &cache);
+        let grads = o_sc.scale_loss(loss.clone()).backward();
+        let st = match variant {
+            0 => o_sc.step_with_loss(&mut m_sc, loss, &grads).unwrap(),
+            1 => o_sc
+                .step_with_loss_consuming(&mut m_sc, loss, grads, &device, false)
+                .unwrap(),
+            _ => {
+                o_sc.step_with_loss_phased_opts(&mut m_sc, loss, grads, &device, true, false)
+                    .unwrap()
+                    .0
+            }
+        };
+        assert!(
+            st.skipped_overflow,
+            "variant {variant} must detect overflow"
+        );
+        assert_eq!(st.optimizer_step, opt_step_before);
+        assert_eq!(o_sc.step, opt_step_before);
+        assert_eq!(o_sc.scaler_state.overflow_steps, variant + 1);
+        assert_eq!(o_sc.scaler_state.scale, 0.5e38_f32);
+        assert_eq!(o_sc.scaler_state.growth_tracker, 0);
+
+        let w_after = m_sc.export_host_weights();
+        let adam_after = o_sc.export_host_states();
+        for (name, wb) in &w_before {
+            assert_eq!(
+                wb.data, w_after[name].data,
+                "overflow skip mutated weights on {name} (variant {variant})"
+            );
+            assert_eq!(adam_before[name].time, adam_after[name].time);
+            assert_eq!(
+                adam_before[name].moment_1.data,
+                adam_after[name].moment_1.data
+            );
+            assert_eq!(
+                adam_before[name].moment_2.data,
+                adam_after[name].moment_2.data
+            );
+        }
+    }
+
+    // 3. Checkpoint round-trip preserves GradScalerConfig & GradScalerState (including overflow_steps).
+    o_sc.scaler_state.scale = 512.0;
+    o_sc.scaler_state.growth_tracker = 1;
+    let ckpt_path = temp_path("t4_scaler_ckpt.ckpt");
+    let _ = save_checkpoint(
+        &ckpt_path,
+        &m_sc,
+        Some(&o_sc),
+        None,
+        Some(&s_sc.state),
+        None,
+        o_sc.step + o_sc.scaler_state.overflow_steps,
+        320,
+        None,
+        None,
+    )
+    .unwrap();
+    let loaded = load_checkpoint(&ckpt_path).unwrap();
+    assert_eq!(loaded.meta.grad_scaler_config.as_ref(), Some(&scaler_cfg));
+    assert_eq!(
+        loaded.meta.grad_scaler_state.as_ref(),
+        Some(&o_sc.scaler_state)
+    );
+    let mut o_reloaded = GlobalClipAdamW::new(&optim_cfg);
+    o_reloaded
+        .load_host_states(
+            loaded.meta.optimizer_step,
+            &loaded.adam_states,
+            &loaded.weights,
+            &device,
+        )
+        .unwrap();
+    o_reloaded.restore_scaler(
+        loaded.meta.grad_scaler_config,
+        loaded.meta.grad_scaler_state,
+    );
+    assert_eq!(o_reloaded.scaler_state, o_sc.scaler_state);
+    let _ = std::fs::remove_file(ckpt_path);
+}
+
+#[test]
+fn test_t4_overflow_in_restart_window_and_zero_opt_step_resume_on_flex() {
+    let data_cfg = DataConfig::baseline();
+    if !std::path::Path::new(&data_cfg.dataset_path).exists() {
+        return;
+    }
+    let device = make_flex_device();
+
+    // 1. All-overflow checkpoint (`optimizer_step == 0`, `overflow_steps == 3`) MUST resume cleanly!
+    let mut cfg = TrainConfig::baseline(0);
+    cfg.model = ModelConfig {
+        vocab_size: 256,
+        max_seq_len: 16,
+        n_layers: 1,
+        d_model: 32,
+        n_heads: 2,
+        d_ff: 64,
+        ln_eps: 1e-5,
+        init_seed: 42,
+        init_std: 0.02,
+        linear_bias: true,
+    };
+    cfg.data.batch_size = 2;
+    cfg.data.seq_len = 16;
+    cfg.total_steps = 3;
+    cfg.eval_interval = 3;
+    cfg.restart_checkpoint_step = 0;
+    cfg.grad_scaler = GradScalerConfig {
+        enabled: true,
+        dynamic: true,
+        init_scale: 1e38,
+        growth_factor: 2.0,
+        backoff_factor: 0.5,
+        growth_interval: 2,
+        min_scale: 1.0,
+        max_scale: 1e38,
+    };
+    let ds = ByteDataset::load(&cfg.data).unwrap();
+    let out_dir1 = temp_path("t4_all_overflow_run1");
+    let sum1 = bellows_train::train::run_training(&cfg, &ds, &device, "flex", &out_dir1, None)
+        .expect("all-overflow initial run");
+    assert_eq!(sum1.overflow_steps, 3);
+
+    let mut cfg_resume = cfg.clone();
+    cfg_resume.total_steps = 5;
+    cfg_resume.eval_interval = 5;
+    let out_dir2 = temp_path("t4_all_overflow_resumed");
+    let ckpt_final = out_dir1.join("checkpoints/final.ckpt");
+    let sum2 = bellows_train::train::run_training(
+        &cfg_resume,
+        &ds,
+        &device,
+        "flex",
+        &out_dir2,
+        Some(&ckpt_final),
+    )
+    .expect("resume from optimizer_step=0 all-overflow checkpoint must succeed");
+    assert_eq!(sum2.overflow_steps, 5);
+
+    // 2. Overflow INSIDE the restart reference window (steps 4..=6) MUST serialize & pass
+    //    run_restart_verification with exact overflow/scale/weight parity (no JSON null crash!).
+    let mut cfg_win = cfg.clone();
+    cfg_win.total_steps = 6;
+    cfg_win.eval_interval = 6;
+    cfg_win.restart_checkpoint_step = 3;
+    cfg_win.restart_replay_steps = 3;
+    cfg_win.grad_scaler = GradScalerConfig {
+        enabled: true,
+        dynamic: true,
+        init_scale: 1e38,
+        growth_factor: 2.0,
+        backoff_factor: 0.5,
+        growth_interval: 2,
+        min_scale: 1.0,
+        max_scale: 1e38,
+    };
+    let out_win = temp_path("t4_overflow_restart_win");
+    let _ = bellows_train::train::run_training(&cfg_win, &ds, &device, "flex", &out_win, None)
+        .expect("run with overflow inside restart window");
+    let rep = bellows_train::checks::run_restart_verification(
+        &out_win.join("checkpoints/step_0003.ckpt"),
+        &out_win.join("restart_reference_501_510.json"),
+        &out_win.join("checkpoints/ref_step_0006.ckpt"),
+        &out_win.join("restart_probe_logits_step_0006.bin"),
+        &ds,
+        &device,
+    )
+    .expect("verify-restart must deserialize & verify overflow steps cleanly");
+    assert!(rep.passed, "overflow restart verification failed: {rep:?}");
+    assert_eq!(rep.max_loss_abs_diff, 0.0);
+    assert_eq!(rep.max_grad_norm_abs_diff, 0.0);
+    assert_eq!(rep.worst_weight_max_abs, 0.0);
+
+    // 3. Backwards compatibility: pre-T4 RestartStepRecord JSON (finite float, missing new fields)
+    //    must still deserialize cleanly.
+    let legacy_json = r#"{"step":501,"batch_offsets":[1,2],"loss":2.5,"pre_clip_grad_norm":1.25,"clip_scale":0.8}"#;
+    let parsed: bellows_train::checks::RestartStepRecord =
+        serde_json::from_str(legacy_json).expect("legacy RestartStepRecord JSON");
+    assert_eq!(parsed.pre_clip_grad_norm, Some(1.25));
+    assert!(!parsed.skipped_overflow);
+    assert_eq!(parsed.loss_scale, None);
+
+    let _ = std::fs::remove_dir_all(out_dir1);
+    let _ = std::fs::remove_dir_all(out_dir2);
+    let _ = std::fs::remove_dir_all(out_win);
+}
+
+#[test]
+fn test_t4_custom_ops_forward_and_backward_on_flex() {
+    let device = make_flex_device();
+    let mut rng = SeededRng::from_seed(0x7404_0001);
+
+    // 1. LayerNorm (FP32 and FP16 out, with and without beta) vs Burn stock LayerNorm.
+    let (b, t, d) = (2usize, 5usize, 16usize);
+    let xv = rng.normal_vec(b * t * d, 0.8);
+    let gv = vec![1.1_f32; d];
+    let bv = rng.normal_vec(d, 0.2);
+    let dyv = rng.normal_vec(b * t * d, 0.3);
+
+    let x_ref =
+        Tensor::<3>::from_data(TensorData::new(xv.clone(), [b, t, d]), &device).require_grad();
+    let g_ref = Tensor::<1>::from_data(TensorData::new(gv.clone(), [d]), &device).require_grad();
+    let b_ref = Tensor::<1>::from_data(TensorData::new(bv.clone(), [d]), &device).require_grad();
+    let dy_t = Tensor::<3>::from_data(TensorData::new(dyv.clone(), [b, t, d]), &device);
+
+    let mean_r = x_ref.clone().mean_dim(2);
+    let centered_r = x_ref.clone() - mean_r;
+    let var_r = centered_r.clone().square().mean_dim(2);
+    let y_ref = centered_r / (var_r + 1e-5_f32).sqrt() * g_ref.clone().unsqueeze_dims(&[0, 1])
+        + b_ref.clone().unsqueeze_dims(&[0, 1]);
+    let grads_ref = (y_ref.clone() * dy_t.clone()).sum().backward();
+
+    for out_f16 in [false, true] {
+        let x =
+            Tensor::<3>::from_data(TensorData::new(xv.clone(), [b, t, d]), &device).require_grad();
+        let g = Tensor::<1>::from_data(TensorData::new(gv.clone(), [d]), &device).require_grad();
+        let beta = Tensor::<1>::from_data(TensorData::new(bv.clone(), [d]), &device).require_grad();
+        let y = bellows_layernorm_tensor(x.clone(), g.clone(), Some(beta.clone()), 1e-5, out_f16);
+        let y_f32 = y.cast(burn::tensor::DType::F32);
+        let grads = (y_f32.clone() * dy_t.clone()).sum().backward();
+        let tol = if out_f16 { 5e-3 } else { 1e-5 };
+        for (a, c) in y_f32
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .zip(y_ref.to_data().try_to_vec::<f32>().unwrap().iter())
+        {
+            assert!(
+                (a - c).abs() < tol,
+                "LN out_f16={out_f16} y diff: {a} vs {c}"
+            );
+        }
+        for (a, c) in x
+            .grad(&grads)
+            .unwrap()
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .zip(
+                x_ref
+                    .grad(&grads_ref)
+                    .unwrap()
+                    .to_data()
+                    .try_to_vec::<f32>()
+                    .unwrap()
+                    .iter(),
+            )
+        {
+            assert!(
+                (a - c).abs() < tol,
+                "LN out_f16={out_f16} dx diff: {a} vs {c}"
+            );
+        }
+    }
+
+    // 2. GELU (FP32 and FP16) vs Burn stock gelu.
+    let gx_ref =
+        Tensor::<2>::from_data(TensorData::new(xv.clone(), [b * t, d]), &device).require_grad();
+    let gy_ref = burn::tensor::activation::gelu(gx_ref.clone());
+    let gdy = Tensor::<2>::from_data(TensorData::new(dyv.clone(), [b * t, d]), &device);
+    let g_grads_ref = (gy_ref.clone() * gdy.clone()).sum().backward();
+
+    let gx =
+        Tensor::<2>::from_data(TensorData::new(xv.clone(), [b * t, d]), &device).require_grad();
+    let gy = bellows_gelu_tensor(gx.clone());
+    let g_grads = (gy.clone() * gdy).sum().backward();
+    for (a, c) in gy
+        .to_data()
+        .try_to_vec::<f32>()
+        .unwrap()
+        .iter()
+        .zip(gy_ref.to_data().try_to_vec::<f32>().unwrap().iter())
+    {
+        assert!((a - c).abs() < 1e-5, "GELU y diff: {a} vs {c}");
+    }
+    for (a, c) in gx
+        .grad(&g_grads)
+        .unwrap()
+        .to_data()
+        .try_to_vec::<f32>()
+        .unwrap()
+        .iter()
+        .zip(
+            gx_ref
+                .grad(&g_grads_ref)
+                .unwrap()
+                .to_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+                .iter(),
+        )
+    {
+        assert!((a - c).abs() < 1e-5, "GELU dx diff: {a} vs {c}");
+    }
+
+    // 3. AMP linear + AMP QKV+Attn backward on Flex produces finite FP32 parameter grads.
+    let wq = Tensor::<2>::from_data(TensorData::new(rng.normal_vec(d * d, 0.1), [d, d]), &device)
+        .require_grad();
+    let wk = Tensor::<2>::from_data(TensorData::new(rng.normal_vec(d * d, 0.1), [d, d]), &device)
+        .require_grad();
+    let wv = Tensor::<2>::from_data(TensorData::new(rng.normal_vec(d * d, 0.1), [d, d]), &device)
+        .require_grad();
+    let wo = Tensor::<2>::from_data(TensorData::new(rng.normal_vec(d * d, 0.1), [d, d]), &device)
+        .require_grad();
+    let bq = Tensor::<1>::from_data(TensorData::new(vec![0.0; d], [d]), &device).require_grad();
+    let bk = Tensor::<1>::from_data(TensorData::new(vec![0.0; d], [d]), &device).require_grad();
+    let bv_t = Tensor::<1>::from_data(TensorData::new(vec![0.0; d], [d]), &device).require_grad();
+    let bo = Tensor::<1>::from_data(TensorData::new(vec![0.0; d], [d]), &device).require_grad();
+    let ax = Tensor::<3>::from_data(TensorData::new(xv, [b, t, d]), &device)
+        .cast(burn::tensor::DType::F16)
+        .require_grad();
+    let ctx = bellows_amp_qkv_attn_tensor(
+        ax.clone(),
+        wq.clone(),
+        wk.clone(),
+        wv.clone(),
+        Some([bq.clone(), bk.clone(), bv_t.clone()]),
+        1,
+    );
+    let out = bellows_amp_linear_tensor(ctx, wo.clone(), Some(bo.clone()), false);
+    assert_eq!(out.dtype(), burn::tensor::DType::F32);
+    let agr = (out * dy_t).sum().backward();
+    assert_eq!(wq.grad(&agr).unwrap().dtype(), burn::tensor::DType::F32);
+    assert_eq!(wo.grad(&agr).unwrap().dtype(), burn::tensor::DType::F32);
+    assert_eq!(bo.grad(&agr).unwrap().dtype(), burn::tensor::DType::F32);
+    assert!(
+        wq.grad(&agr)
+            .unwrap()
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
 }

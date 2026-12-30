@@ -15,12 +15,15 @@ use bellows_train::data::ByteDataset;
 use bellows_train::gemm_bench::run_burn_gemm_benchmark;
 use bellows_train::generate::generate_greedy;
 use bellows_train::metal_linear::{
-    LinearAccelMode, MetalOpMode, attn_accel_mode_from_env, bias_grad_accel_mode_from_env,
-    emb_bwd_accel_mode_from_env, linear_accel_mode_from_env, set_attn_accel_mode,
-    set_bias_grad_accel_mode, set_emb_bwd_accel_mode, set_linear_accel_mode,
-    set_skip_empty_submits, skip_empty_submits_from_env,
+    LinearAccelMode, MetalOpMode, PrecisionMode, attn_accel_mode_from_env,
+    bias_grad_accel_mode_from_env, emb_bwd_accel_mode_from_env, gelu_accel_mode_from_env,
+    linear_accel_mode_from_env, ln_accel_mode_from_env, precision_mode_from_env,
+    set_attn_accel_mode, set_bias_grad_accel_mode, set_emb_bwd_accel_mode, set_gelu_accel_mode,
+    set_linear_accel_mode, set_ln_accel_mode, set_precision_mode, set_skip_empty_submits,
+    skip_empty_submits_from_env,
 };
 use bellows_train::model::{CausalLm, CausalRuntimeCache};
+use bellows_train::optim::GradScalerConfig;
 #[cfg(feature = "metal")]
 use bellows_train::telemetry::make_metal_device;
 use bellows_train::telemetry::{
@@ -36,6 +39,12 @@ struct CliArgs {
     attn_backend: Option<String>,
     bias_grad_backend: Option<String>,
     emb_bwd_backend: Option<String>,
+    ln_backend: Option<String>,
+    gelu_backend: Option<String>,
+    precision: Option<String>,
+    loss_scale: Option<String>,
+    init_loss_scale: Option<f32>,
+    loss_scale_growth_interval: Option<usize>,
     skip_empty_submits: bool,
     gpu_index: usize,
     out_dir: Option<PathBuf>,
@@ -92,6 +101,12 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut attn_backend = None;
     let mut bias_grad_backend = None;
     let mut emb_bwd_backend = None;
+    let mut ln_backend = None;
+    let mut gelu_backend = None;
+    let mut precision = None;
+    let mut loss_scale = None;
+    let mut init_loss_scale = None;
+    let mut loss_scale_growth_interval = None;
     let mut skip_empty_submits = skip_empty_submits_from_env();
     let mut gpu_index = gpu_index_from_env()?;
     let mut out_dir = None;
@@ -139,6 +154,28 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--emb-bwd-backend" => {
                 emb_bwd_backend = Some(it.next().ok_or("missing value for --emb-bwd-backend")?)
+            }
+            "--ln-backend" => ln_backend = Some(it.next().ok_or("missing value for --ln-backend")?),
+            "--gelu-backend" => {
+                gelu_backend = Some(it.next().ok_or("missing value for --gelu-backend")?)
+            }
+            "--precision" => precision = Some(it.next().ok_or("missing value for --precision")?),
+            "--loss-scale" => loss_scale = Some(it.next().ok_or("missing value for --loss-scale")?),
+            "--init-loss-scale" => {
+                init_loss_scale = Some(
+                    it.next()
+                        .ok_or("missing value for --init-loss-scale")?
+                        .parse()
+                        .map_err(|_| "invalid --init-loss-scale")?,
+                );
+            }
+            "--loss-scale-growth-interval" => {
+                loss_scale_growth_interval = Some(
+                    it.next()
+                        .ok_or("missing value for --loss-scale-growth-interval")?
+                        .parse()
+                        .map_err(|_| "invalid --loss-scale-growth-interval")?,
+                );
             }
             "--skip-empty-submits" => skip_empty_submits = true,
             "--gpu-index" => {
@@ -347,6 +384,12 @@ fn parse_args() -> Result<CliArgs, String> {
         attn_backend,
         bias_grad_backend,
         emb_bwd_backend,
+        ln_backend,
+        gelu_backend,
+        precision,
+        loss_scale,
+        init_loss_scale,
+        loss_scale_growth_interval,
         skip_empty_submits,
         gpu_index,
         out_dir,
@@ -404,6 +447,12 @@ Options:
   --attn-backend <MODE>       Causal attention backend: stock, metal (default: env BELLOWS_ATTN_BACKEND or stock)
   --bias-grad-backend <MODE>  Linear bias grad backend: stock, metal (default: env BELLOWS_BIAS_GRAD_BACKEND or stock)
   --emb-bwd-backend <MODE>    Token embedding backward backend: stock, metal (default: env BELLOWS_EMB_BWD_BACKEND or stock)
+  --ln-backend <MODE>         LayerNorm backend (FP32 control): stock, metal (default: env BELLOWS_LN_BACKEND or stock)
+  --gelu-backend <MODE>       GELU backend (FP32 control): stock, metal (default: env BELLOWS_GELU_BACKEND or stock)
+  --precision <MODE>          Training precision: fp32, amp-fp16 (default: env BELLOWS_PRECISION or fp32)
+  --loss-scale <SPEC>         Loss scaling: off, dynamic, fixed:<N> (default: dynamic for amp-fp16, off for fp32)
+  --init-loss-scale <F32>     Override initial GradScaler loss scale (default: 1024.0)
+  --loss-scale-growth-interval <N>  Clean steps between dynamic loss-scale doublings (default: 200)
   --skip-empty-submits        Ablation: omit wgpu empty submit([]) fences around Metal CBs (default: false)
   --gpu-index <N>             Discrete GPU adapter index (default: env BELLOWS_TRAIN_GPU_INDEX / BELLOWS_GPU_INDEX or 0)
   --out-dir <DIR>             Output directory (default: artifacts/baseline or artifacts/overfit)
@@ -553,11 +602,34 @@ fn run() -> Result<(), String> {
         None => emb_bwd_accel_mode_from_env()?,
     };
     set_emb_bwd_accel_mode(emb_mode)?;
+    let ln_mode = match &args.ln_backend {
+        Some(raw) => MetalOpMode::from_str(raw)?,
+        None => ln_accel_mode_from_env()?,
+    };
+    set_ln_accel_mode(ln_mode)?;
+    let gelu_mode = match &args.gelu_backend {
+        Some(raw) => MetalOpMode::from_str(raw)?,
+        None => gelu_accel_mode_from_env()?,
+    };
+    set_gelu_accel_mode(gelu_mode)?;
+    let prec_mode = match &args.precision {
+        Some(raw) => PrecisionMode::from_str(raw)?,
+        None => precision_mode_from_env()?,
+    };
+    set_precision_mode(prec_mode);
+    let scaler_cfg = GradScalerConfig::from_cli(
+        args.loss_scale.as_deref(),
+        prec_mode == PrecisionMode::AmpFp16,
+        args.init_loss_scale,
+        args.loss_scale_growth_interval,
+    )?;
     set_skip_empty_submits(args.skip_empty_submits);
     if linear_mode != LinearAccelMode::Stock
         || attn_mode != MetalOpMode::Stock
         || bias_mode != MetalOpMode::Stock
         || emb_mode != MetalOpMode::Stock
+        || ln_mode != MetalOpMode::Stock
+        || gelu_mode != MetalOpMode::Stock
     {
         let effective_backend = if args.cmd == "check-reference" && args.backend == "flex" {
             "wgpu"
@@ -746,6 +818,7 @@ fn run() -> Result<(), String> {
         "check-overfit" => {
             let device = build_device(&args.backend, args.gpu_index)?;
             let mut cfg = TrainConfig::baseline(args.gpu_index);
+            cfg.grad_scaler = scaler_cfg.clone();
             apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
             let ds = ByteDataset::load(&cfg.data)?;
             let steps = args.steps.unwrap_or(200);
@@ -768,6 +841,7 @@ fn run() -> Result<(), String> {
         "train" => {
             let device = build_device(&args.backend, args.gpu_index)?;
             let mut cfg = TrainConfig::baseline(args.gpu_index);
+            cfg.grad_scaler = scaler_cfg.clone();
             apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
             if let Some(s) = args.steps {
                 cfg.total_steps = s;
@@ -801,23 +875,35 @@ fn run() -> Result<(), String> {
                 summary.steady_state_mean_tokens_per_sec
             );
             println!(
-                "val_bpb: init={:.6} best={:.6} (step {}) final={:.6} | unigram={:.6} uniform={:.6}",
+                "val_bpb: init={:.6} best={:.6} (step {}) final={:.6} | unigram={:.6} uniform={:.6} | overflows={} final_scale={}",
                 summary.init_val.bits_per_byte,
                 summary.best_val.bits_per_byte,
                 summary.best_val.step,
                 summary.final_val.bits_per_byte,
                 summary.unigram_baseline.bits_per_byte,
-                summary.uniform_baseline.bits_per_byte
+                summary.uniform_baseline.bits_per_byte,
+                summary.overflow_steps,
+                summary.final_loss_scale
             );
             Ok(())
         }
         "verify-restart" => {
             let device = build_device(&args.backend, args.gpu_index)?;
-            let ds = ByteDataset::load(&DataConfig::baseline())?;
             let out_dir = args
                 .out_dir
                 .unwrap_or_else(|| PathBuf::from("artifacts/baseline"));
             let base_ckpt = out_dir.join("checkpoints/step_0500.ckpt");
+            let peek_ckpt = load_checkpoint(&base_ckpt)?;
+            let mut data_cfg = peek_ckpt
+                .meta
+                .train_config
+                .as_ref()
+                .map(|c| c.data.clone())
+                .unwrap_or_else(DataConfig::baseline);
+            if data_cfg.seq_len > peek_ckpt.meta.model_config.max_seq_len {
+                data_cfg.seq_len = peek_ckpt.meta.model_config.max_seq_len;
+            }
+            let ds = ByteDataset::load(&data_cfg)?;
             let ref_json = out_dir.join("restart_reference_501_510.json");
             let ref_post = out_dir.join("checkpoints/ref_step_0510.ckpt");
             let ref_logits = out_dir.join("restart_probe_logits_step_0510.bin");
@@ -843,6 +929,7 @@ fn run() -> Result<(), String> {
         "bench" => {
             let device = build_device(&args.backend, args.gpu_index)?;
             let mut cfg = BenchConfig::for_shape(8, 128, args.gpu_index);
+            cfg.grad_scaler = scaler_cfg.clone();
             apply_shape_overrides(&mut cfg.model, &mut cfg.data, &args)?;
             if let Some(w) = args.warmup_steps {
                 cfg.warmup_steps = w;
@@ -908,23 +995,29 @@ fn run() -> Result<(), String> {
 
             println!("=== T1 BENCHMARK SUMMARY ({}) ===", out.display());
             println!(
-                "backend={} fusion={} autotune={} linear_accel={} attn={} bias_grad={} emb_bwd={} skip_empty={} interop={} die={:?}",
+                "backend={} precision={} fusion={} autotune={} linear_accel={} attn={} bias_grad={} emb_bwd={} ln={} gelu={} skip_empty={} interop={} die={:?}",
                 report.device_probe.backend_name,
+                report.device_probe.precision_mode,
                 report.device_probe.fusion_enabled,
                 report.device_probe.autotune_enabled,
                 report.device_probe.linear_accel_mode,
                 report.device_probe.attn_accel_mode,
                 report.device_probe.bias_grad_accel_mode,
                 report.device_probe.emb_bwd_accel_mode,
+                report.device_probe.ln_accel_mode,
+                report.device_probe.gelu_accel_mode,
                 report.device_probe.skip_empty_submits,
                 report.device_probe.wgpu_metal_interop_registered,
                 report.device_probe.registry_entry_id_hex
             );
             let ls = &report.steady_linear_accel_stats;
-            if ls.total_accelerated_calls() > 0 || ls.stock_fallbacks > 0 || ls.t5_op_fallbacks > 0
+            if ls.total_accelerated_calls() > 0
+                || ls.stock_fallbacks > 0
+                || ls.t5_op_fallbacks > 0
+                || ls.t4_op_fallbacks > 0
             {
                 println!(
-                    "steady dispatch: fwd={} dx={} dw_mps={} dw_swap_t={} dw_w64_sk={} attn_fwd={} attn_bwd={} bias_fused={} bias_solo={} emb_bwd={} contig={} fb={} t5_fb={}",
+                    "steady dispatch: fwd={} dx={} dw_mps={} dw_swap_t={} dw_w64_sk={} attn_fwd={} attn_bwd={} bias_fused={} bias_solo={} emb_bwd={} ln={}/{} gelu={}/{} attn16={}/{} amp_lin={}/{} amp_qkv={}/{} contig={} fb={} t5_fb={} t4_fb={}",
                     ls.mps_f32_fwd,
                     ls.mps_f32_dx,
                     ls.mps_f32_dw,
@@ -935,9 +1028,20 @@ fn run() -> Result<(), String> {
                     ls.metal_bias_grad_fused,
                     ls.metal_bias_grad_standalone,
                     ls.metal_emb_bwd,
+                    ls.metal_ln_fwd,
+                    ls.metal_ln_bwd,
+                    ls.metal_gelu_fwd,
+                    ls.metal_gelu_bwd,
+                    ls.metal_attn_f16_fwd,
+                    ls.metal_attn_f16_bwd,
+                    ls.amp_linear_fwd,
+                    ls.amp_linear_bwd,
+                    ls.amp_qkv_fwd,
+                    ls.amp_qkv_bwd,
                     ls.contiguous_copies,
                     ls.stock_fallbacks,
-                    ls.t5_op_fallbacks
+                    ls.t5_op_fallbacks,
+                    ls.t4_op_fallbacks
                 );
             }
             println!(
@@ -953,7 +1057,7 @@ fn run() -> Result<(), String> {
                 report.estimated_matmul_flops_per_step / 1e9
             );
             println!(
-                "steady ({} steps, {:.2}s): {:.2} ms/step | {:.1} targets/s | {:.3} TFLOP/s | loss {:.4}->{:.4} | finite={}",
+                "steady ({} steps, {:.2}s): {:.2} ms/step | {:.1} targets/s | {:.3} TFLOP/s | loss {:.4}->{:.4} | finite={} overflows={} scale={}",
                 report.steady_steps,
                 report.steady_elapsed_secs,
                 report.steady_ms_per_step,
@@ -961,7 +1065,9 @@ fn run() -> Result<(), String> {
                 report.steady_achieved_matmul_tflops,
                 report.steady_start_loss,
                 report.steady_end_loss,
-                report.steady_all_finite
+                report.steady_all_finite,
+                report.steady_overflow_steps,
+                report.final_loss_scale
             );
             println!(
                 "phases ({} steps): phased_total={:.2} ms/step (sync_overhead={:+.2} ms / {:+.1}%)",

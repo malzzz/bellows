@@ -204,6 +204,54 @@ typedef struct {
     uint32_t D;
 } MetalEmbeddingBwdParams;
 
+typedef struct {
+    uint32_t count;
+    uint32_t aligned_vec;
+} MetalT4CountParams;
+
+typedef struct {
+    uint32_t rows;
+    uint32_t cols;
+} MetalT4Matrix2DParams;
+
+typedef struct {
+    uint32_t M;
+    uint32_t N;
+    uint32_t split_k;
+    uint32_t aligned_vec;
+} MetalT4SplitKReduceParams;
+
+typedef struct {
+    uint32_t M;
+    uint32_t N;
+    uint32_t has_bias;
+    uint32_t aligned_vec;
+} MetalT4BiasAddParams;
+
+typedef struct {
+    uint32_t M;
+    uint32_t D;
+    uint32_t has_bias;
+    uint32_t aligned_vec;
+} MetalT4QkvParams;
+
+typedef struct {
+    uint32_t M;
+    uint32_t D;
+    float eps;
+    uint32_t split_m;
+    uint32_t has_beta;
+} MetalT4LnParams;
+
+typedef struct {
+    uint32_t B;
+    uint32_t T;
+    uint32_t H;
+    uint32_t DH;
+    float scale;
+    uint32_t flags;
+} MetalT4AttnParams;
+
 @interface BellowsMetalState : NSObject
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
@@ -217,6 +265,16 @@ typedef struct {
 @property (nonatomic, assign) size_t scratchAttnDBytes;
 @property (nonatomic, strong) id<MTLBuffer> scratchBiasPartial;
 @property (nonatomic, assign) size_t scratchBiasPartialBytes;
+@property (nonatomic, strong) id<MTLBuffer> scratchF16A;
+@property (nonatomic, assign) size_t scratchF16ABytes;
+@property (nonatomic, strong) id<MTLBuffer> scratchF16B;
+@property (nonatomic, assign) size_t scratchF16BBytes;
+@property (nonatomic, strong) id<MTLBuffer> scratchF16C;
+@property (nonatomic, assign) size_t scratchF16CBytes;
+@property (nonatomic, strong) id<MTLBuffer> scratchLnPartialDG;
+@property (nonatomic, assign) size_t scratchLnPartialDGBytes;
+@property (nonatomic, strong) id<MTLBuffer> scratchLnPartialDB;
+@property (nonatomic, assign) size_t scratchLnPartialDBBytes;
 @property (nonatomic, strong) id<MTLCommandBuffer> lastSubmittedCb;
 @property (nonatomic, assign) uint64_t asyncErrorCount;
 @property (nonatomic, assign) uint32_t threadExecutionWidth;
@@ -1038,21 +1096,23 @@ void bellows_metal_bench_gemm(
 
 typedef void (*BellowsCompletionFn)(void *userdata);
 
-static MPSMatrixMultiplication *get_or_create_mps_op(
+static MPSMatrixMultiplication *get_or_create_mps_op_batched(
     BellowsMetalState *state,
     BOOL tL,
     BOOL tR,
     uint32_t M,
     uint32_t N,
-    uint32_t K
+    uint32_t K,
+    NSUInteger batch_size
 ) {
-    NSString *key = [NSString stringWithFormat:@"%d_%d_%u_%u_%u",
-                     tL ? 1 : 0, tR ? 1 : 0, M, N, K];
+    NSUInteger bs = batch_size > 0 ? batch_size : 1;
+    NSString *key = [NSString stringWithFormat:@"%d_%d_%u_%u_%u_b%lu",
+                     tL ? 1 : 0, tR ? 1 : 0, M, N, K, (unsigned long)bs];
     MPSMatrixMultiplication *op = state.mpsOps[key];
     if (op) {
         return op;
     }
-    if (state.mpsOps.count >= 256) {
+    if (state.mpsOps.count >= 512) {
         [state.mpsOps removeAllObjects];
     }
     op = [[MPSMatrixMultiplication alloc] initWithDevice:state.device
@@ -1064,9 +1124,23 @@ static MPSMatrixMultiplication *get_or_create_mps_op(
                                                    alpha:1.0
                                                     beta:0.0];
     if (op) {
+        if (bs > 1) {
+            op.batchSize = bs;
+        }
         state.mpsOps[key] = op;
     }
     return op;
+}
+
+static MPSMatrixMultiplication *get_or_create_mps_op(
+    BellowsMetalState *state,
+    BOOL tL,
+    BOOL tR,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K
+) {
+    return get_or_create_mps_op_batched(state, tL, tR, M, N, K, 1);
 }
 
 static id<MTLBuffer> ensure_scratch_ct(BellowsMetalState *state, size_t bytes) {
@@ -1125,16 +1199,77 @@ static id<MTLBuffer> ensure_scratch_bias_partial(BellowsMetalState *state, size_
     return buf;
 }
 
+static id<MTLBuffer> ensure_scratch_f16_a(BellowsMetalState *state, size_t bytes) {
+    if (state.scratchF16A && state.scratchF16ABytes >= bytes) {
+        return state.scratchF16A;
+    }
+    size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    id<MTLBuffer> buf = alloc_private_or_shared(state.device, alloc_bytes);
+    if (!buf) return nil;
+    state.scratchF16A = buf;
+    state.scratchF16ABytes = alloc_bytes;
+    return buf;
+}
+
+static id<MTLBuffer> ensure_scratch_f16_b(BellowsMetalState *state, size_t bytes) {
+    if (state.scratchF16B && state.scratchF16BBytes >= bytes) {
+        return state.scratchF16B;
+    }
+    size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    id<MTLBuffer> buf = alloc_private_or_shared(state.device, alloc_bytes);
+    if (!buf) return nil;
+    state.scratchF16B = buf;
+    state.scratchF16BBytes = alloc_bytes;
+    return buf;
+}
+
+static id<MTLBuffer> ensure_scratch_f16_c(BellowsMetalState *state, size_t bytes) {
+    if (state.scratchF16C && state.scratchF16CBytes >= bytes) {
+        return state.scratchF16C;
+    }
+    size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    id<MTLBuffer> buf = alloc_private_or_shared(state.device, alloc_bytes);
+    if (!buf) return nil;
+    state.scratchF16C = buf;
+    state.scratchF16CBytes = alloc_bytes;
+    return buf;
+}
+
+static id<MTLBuffer> ensure_scratch_ln_partial_dg(BellowsMetalState *state, size_t bytes) {
+    if (state.scratchLnPartialDG && state.scratchLnPartialDGBytes >= bytes) {
+        return state.scratchLnPartialDG;
+    }
+    size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    id<MTLBuffer> buf = alloc_private_or_shared(state.device, alloc_bytes);
+    if (!buf) return nil;
+    state.scratchLnPartialDG = buf;
+    state.scratchLnPartialDGBytes = alloc_bytes;
+    return buf;
+}
+
+static id<MTLBuffer> ensure_scratch_ln_partial_db(BellowsMetalState *state, size_t bytes) {
+    if (state.scratchLnPartialDB && state.scratchLnPartialDBBytes >= bytes) {
+        return state.scratchLnPartialDB;
+    }
+    size_t alloc_bytes = bytes < 4096 ? 4096 : bytes;
+    id<MTLBuffer> buf = alloc_private_or_shared(state.device, alloc_bytes);
+    if (!buf) return nil;
+    state.scratchLnPartialDB = buf;
+    state.scratchLnPartialDBBytes = alloc_bytes;
+    return buf;
+}
+
 void *bellows_metal_create_external(
     void *mtl_device_ptr,
     void *mtl_queue_ptr,
     const char *gemm_w64_src,
     const char *t5_ops_w64_src,
+    const char *t4_ops_w64_src,
     BellowsMetalDeviceInfo *out_info,
     char *err_buf,
     size_t err_cap
 ) {
-    if (!mtl_device_ptr || !gemm_w64_src || !t5_ops_w64_src) {
+    if (!mtl_device_ptr || !gemm_w64_src || !t5_ops_w64_src || !t4_ops_w64_src) {
         snprintf(err_buf, err_cap, "null MTLDevice or MSL source");
         return NULL;
     }
@@ -1176,6 +1311,16 @@ void *bellows_metal_create_external(
                                                        error:&err];
         if (!t5_lib) {
             snprintf(err_buf, err_cap, "failed compiling t5_ops_w64.metal: %s",
+                     err ? [[err localizedDescription] UTF8String] : "unknown");
+            return NULL;
+        }
+
+        err = nil;
+        id<MTLLibrary> t4_lib = [device newLibraryWithSource:[NSString stringWithUTF8String:t4_ops_w64_src]
+                                                     options:opts
+                                                       error:&err];
+        if (!t4_lib) {
+            snprintf(err_buf, err_cap, "failed compiling t4_ops_w64.metal: %s",
                      err ? [[err localizedDescription] UTF8String] : "unknown");
             return NULL;
         }
@@ -1230,6 +1375,57 @@ void *bellows_metal_create_external(
         ];
         for (NSString *fn_name in t5_fns) {
             id<MTLComputePipelineState> pso = compile_fn(device, t5_lib, fn_name, err_buf, err_cap);
+            if (!pso) return NULL;
+            state.pipelines[fn_name] = pso;
+        }
+
+        NSArray<NSString *> *t4_fns = @[
+            @"t4_cast_f32_to_f16_w64",
+            @"t4_cast_f16_to_f32_w64",
+            @"t4_cast_transpose_f32_to_f16_w64",
+            @"t4_transpose_f16_to_f32_w64",
+            @"t4_splitk_reduce_f16_to_f32_w64",
+            @"t4_splitk_reduce_transpose_f16_to_f32_w64",
+            @"t4_add_bias_f16_inplace_w64",
+            @"t4_cast_bias_f16_to_f32_w64",
+            @"t4_pack_qkv_weights_t_w64",
+            @"t4_split_qkv_bias_f16_w64",
+            @"t4_concat_dqkv_f16_w64",
+            @"t4_bias_grad_partial_f16_f4_w64",
+            @"t4_bias_grad_partial_f16_w64",
+            @"t4_causal_attn_fwd_d16_w64_f16",
+            @"t4_causal_attn_fwd_d32_w64_f16",
+            @"t4_causal_attn_fwd_d64_w64_f16",
+            @"t4_causal_attn_bwd_prep_d16_w64_f16",
+            @"t4_causal_attn_bwd_prep_d32_w64_f16",
+            @"t4_causal_attn_bwd_prep_d64_w64_f16",
+            @"t4_causal_attn_bwd_dkv_d16_w64_f16",
+            @"t4_causal_attn_bwd_dkv_d32_w64_f16",
+            @"t4_causal_attn_bwd_dkv_d64_w64_f16",
+            @"t4_causal_attn_bwd_dq_d16_w64_f16",
+            @"t4_causal_attn_bwd_dq_d32_w64_f16",
+            @"t4_causal_attn_bwd_dq_d64_w64_f16",
+            @"t4_ln_fwd_f32_f4_w64",
+            @"t4_ln_fwd_f32_w64",
+            @"t4_ln_fwd_f16_f4_w64",
+            @"t4_ln_fwd_f16_w64",
+            @"t4_ln_bwd_dx_f32_f4_w64",
+            @"t4_ln_bwd_dx_f32_w64",
+            @"t4_ln_bwd_dx_f16_f4_w64",
+            @"t4_ln_bwd_dx_f16_w64",
+            @"t4_ln_bwd_gb_part_f32_f4_w64",
+            @"t4_ln_bwd_gb_part_f32_w64",
+            @"t4_ln_bwd_gb_part_f16_f4_w64",
+            @"t4_ln_bwd_gb_part_f16_w64",
+            @"t4_ln_bwd_gb_fin_f4_w64",
+            @"t4_ln_bwd_gb_fin_w64",
+            @"t4_gelu_fwd_f32_w64",
+            @"t4_gelu_fwd_f16_w64",
+            @"t4_gelu_bwd_f32_w64",
+            @"t4_gelu_bwd_f16_w64",
+        ];
+        for (NSString *fn_name in t4_fns) {
+            id<MTLComputePipelineState> pso = compile_fn(device, t4_lib, fn_name, err_buf, err_cap);
             if (!pso) return NULL;
             state.pipelines[fn_name] = pso;
         }
@@ -2375,6 +2571,2027 @@ int32_t bellows_metal_exec_embedding_bwd_raw(
         return commit_and_track_cb(
             state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
             "embedding_bwd", err_buf, err_cap
+        );
+    }
+}
+
+// ============================================================================
+// T4 Mixed-Precision & Fused Metal Operators (MTLMathModeSafe, Strict FP32 Acc)
+// ============================================================================
+
+static void encode_t4_cast_f32_to_f16(
+    BellowsMetalState *state,
+    id<MTLCommandBuffer> cb,
+    id<MTLBuffer> src,
+    uint64_t src_off,
+    id<MTLBuffer> dst,
+    uint64_t dst_off,
+    uint32_t count
+) {
+    uint32_t aligned = ((src_off & 15) == 0 && (dst_off & 7) == 0) ? 1u : 0u;
+    MetalT4CountParams cp = { count, aligned };
+    id<MTLComputePipelineState> pso = state.pipelines[@"t4_cast_f32_to_f16_w64"];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBytes:&cp length:sizeof(cp) atIndex:0];
+    [enc setBuffer:src offset:(NSUInteger)src_off atIndex:1];
+    [enc setBuffer:dst offset:(NSUInteger)dst_off atIndex:2];
+    uint32_t vecs = (count + 3) / 4;
+    [enc dispatchThreadgroups:MTLSizeMake((vecs + 255) / 256, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc endEncoding];
+}
+
+static void encode_t4_cast_f16_to_f32(
+    BellowsMetalState *state,
+    id<MTLCommandBuffer> cb,
+    id<MTLBuffer> src,
+    uint64_t src_off,
+    id<MTLBuffer> dst,
+    uint64_t dst_off,
+    uint32_t count
+) {
+    uint32_t aligned = ((src_off & 7) == 0 && (dst_off & 15) == 0) ? 1u : 0u;
+    MetalT4CountParams cp = { count, aligned };
+    id<MTLComputePipelineState> pso = state.pipelines[@"t4_cast_f16_to_f32_w64"];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBytes:&cp length:sizeof(cp) atIndex:0];
+    [enc setBuffer:src offset:(NSUInteger)src_off atIndex:1];
+    [enc setBuffer:dst offset:(NSUInteger)dst_off atIndex:2];
+    uint32_t vecs = (count + 3) / 4;
+    [enc dispatchThreadgroups:MTLSizeMake((vecs + 255) / 256, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc endEncoding];
+}
+
+static int32_t encode_t4_bias_grad_f16(
+    BellowsMetalState *state,
+    id<MTLCommandBuffer> cb,
+    uint32_t M,
+    uint32_t N,
+    id<MTLBuffer> bufG,
+    uint64_t g_offset,
+    id<MTLBuffer> bufDb,
+    uint64_t db_offset,
+    char *err_buf,
+    size_t err_cap
+) {
+    BOOL use_f4 = ((N & 3) == 0) && ((g_offset & 7) == 0) && ((db_offset & 15) == 0);
+    uint32_t n_tiles = use_f4 ? (((N >> 2) + 63) / 64) : ((N + 63) / 64);
+    uint32_t split_m = 1;
+    if (M >= 128) {
+        uint32_t target = (256 + n_tiles - 1) / n_tiles;
+        uint32_t max_by_m = M / 32;
+        if (max_by_m < 1) max_by_m = 1;
+        split_m = target;
+        if (split_m > 64) split_m = 64;
+        if (split_m > max_by_m) split_m = max_by_m;
+        if (split_m < 1) split_m = 1;
+    }
+
+    NSString *part_name = use_f4 ? @"t4_bias_grad_partial_f16_f4_w64" : @"t4_bias_grad_partial_f16_w64";
+    NSString *fin_name = use_f4 ? @"bias_grad_finalize_f4_w64_f32" : @"bias_grad_finalize_w64_f32";
+    id<MTLComputePipelineState> pso_part = state.pipelines[part_name];
+    MetalBiasGradParams bp = { M, N, split_m };
+
+    if (split_m == 1) {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_part];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:0];
+        [enc setBuffer:bufG offset:(NSUInteger)g_offset atIndex:1];
+        [enc setBuffer:bufDb offset:(NSUInteger)db_offset atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+        [enc endEncoding];
+    } else {
+        size_t partial_bytes = (size_t)split_m * (size_t)N * sizeof(float);
+        id<MTLBuffer> bufPart = ensure_scratch_bias_partial(state, partial_bytes);
+        if (!bufPart) {
+            snprintf(err_buf, err_cap, "failed allocating scratchBiasPartial buffer");
+            return -3;
+        }
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso_part];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:0];
+        [enc setBuffer:bufG offset:(NSUInteger)g_offset atIndex:1];
+        [enc setBuffer:bufPart offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tiles, split_m, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+        [enc endEncoding];
+
+        id<MTLComputePipelineState> pso_fin = state.pipelines[fin_name];
+        id<MTLComputeCommandEncoder> fenc = [cb computeCommandEncoder];
+        [fenc setComputePipelineState:pso_fin];
+        [fenc setBytes:&bp length:sizeof(bp) atIndex:0];
+        [fenc setBuffer:bufPart offset:0 atIndex:1];
+        [fenc setBuffer:bufDb offset:(NSUInteger)db_offset atIndex:2];
+        [fenc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [fenc endEncoding];
+    }
+    return 0;
+}
+
+// Compute dW[d_in, d_out] (FP32) = X_f16[M_tok, d_in]^T * G_f16[M_tok, d_out] using
+// MPS_F16 (strict FP32 accumulation!) + batched Split-K or swap_t + FP32 reduction/cast.
+// Uses state.scratchF16C for intermediate FP16 dW / Split-K partials.
+static int32_t encode_t4_dw_f16_to_f32(
+    BellowsMetalState *state,
+    id<MTLCommandBuffer> cb,
+    uint32_t M_tok,
+    uint32_t d_in,
+    uint32_t d_out,
+    id<MTLBuffer> bufX,
+    uint64_t x_off,
+    id<MTLBuffer> bufG,
+    uint64_t g_off,
+    id<MTLBuffer> bufDW,
+    uint64_t dw_off,
+    uint32_t *out_split_k,
+    char *err_buf,
+    size_t err_cap
+) {
+    uint64_t mn = (uint64_t)d_in * (uint64_t)d_out;
+    uint32_t sk = 1;
+    BOOL swap_t = NO;
+
+    if (mn >= (uint64_t)512 * 1024) {
+        // Large dW (e.g., fc1_dw 512x2048, fc2_dw 2048x512): sk=1, swap_t when d_in < d_out
+        sk = 1;
+        swap_t = (d_in < d_out) ? YES : NO;
+    } else if (M_tok >= 1024 && mn <= (uint64_t)512 * 512) {
+        // Small/medium tall-K dW (e.g., qkvo_dw 512x512, lm_dw 512x256, D=128 dW):
+        // Batched MPS_F16 Split-K gives 14.6-19.0 TF/s with strict FP32 accumulation!
+        if (mn <= (uint64_t)128 * 512 && M_tok >= 2048 && (M_tok % 16) == 0) {
+            sk = 16;
+        } else if ((M_tok % 8) == 0) {
+            sk = 8;
+        } else if ((M_tok % 4) == 0) {
+            sk = 4;
+        } else {
+            sk = 1;
+        }
+        swap_t = NO;
+    } else {
+        sk = 1;
+        swap_t = (d_in < d_out && d_out >= 1024) ? YES : NO;
+    }
+    if (out_split_k) {
+        *out_split_k = sk;
+    }
+
+    uint64_t scratch_elems = 0, scratch_bytes = 0;
+    if (!checked_mul_u64((uint64_t)sk, mn, &scratch_elems) ||
+        !checked_mul_u64(scratch_elems, sizeof(uint16_t), &scratch_bytes)) {
+        snprintf(err_buf, err_cap, "AMP dW scratch size overflow");
+        return 6;
+    }
+    id<MTLBuffer> bufScratch = ensure_scratch_f16_c(state, (size_t)scratch_bytes);
+    if (!bufScratch) {
+        snprintf(err_buf, err_cap, "failed allocating scratchF16C for AMP dW");
+        return -3;
+    }
+
+    uint32_t k_slice = M_tok / sk;
+    uint32_t rM = swap_t ? d_out : d_in;
+    uint32_t rN = swap_t ? d_in : d_out;
+
+    MPSMatrixDescriptor *dX = nil;
+    MPSMatrixDescriptor *dG = nil;
+    MPSMatrixDescriptor *dC = nil;
+    if (sk == 1) {
+        dX = [MPSMatrixDescriptor matrixDescriptorWithRows:M_tok
+                                                   columns:d_in
+                                                  rowBytes:(NSUInteger)d_in * 2
+                                                  dataType:MPSDataTypeFloat16];
+        dG = [MPSMatrixDescriptor matrixDescriptorWithRows:M_tok
+                                                   columns:d_out
+                                                  rowBytes:(NSUInteger)d_out * 2
+                                                  dataType:MPSDataTypeFloat16];
+        dC = [MPSMatrixDescriptor matrixDescriptorWithRows:rM
+                                                   columns:rN
+                                                  rowBytes:(NSUInteger)rN * 2
+                                                  dataType:MPSDataTypeFloat16];
+    } else {
+        dX = [MPSMatrixDescriptor matrixDescriptorWithRows:k_slice
+                                                   columns:d_in
+                                                  matrices:sk
+                                                  rowBytes:(NSUInteger)d_in * 2
+                                               matrixBytes:(NSUInteger)k_slice * d_in * 2
+                                                  dataType:MPSDataTypeFloat16];
+        dG = [MPSMatrixDescriptor matrixDescriptorWithRows:k_slice
+                                                   columns:d_out
+                                                  matrices:sk
+                                                  rowBytes:(NSUInteger)d_out * 2
+                                               matrixBytes:(NSUInteger)k_slice * d_out * 2
+                                                  dataType:MPSDataTypeFloat16];
+        dC = [MPSMatrixDescriptor matrixDescriptorWithRows:rM
+                                                   columns:rN
+                                                  matrices:sk
+                                                  rowBytes:(NSUInteger)rN * 2
+                                               matrixBytes:(NSUInteger)rM * rN * 2
+                                                  dataType:MPSDataTypeFloat16];
+    }
+
+    MPSMatrix *mL = [[MPSMatrix alloc] initWithBuffer:(swap_t ? bufG : bufX)
+                                               offset:(NSUInteger)(swap_t ? g_off : x_off)
+                                           descriptor:(swap_t ? dG : dX)];
+    MPSMatrix *mR = [[MPSMatrix alloc] initWithBuffer:(swap_t ? bufX : bufG)
+                                               offset:(NSUInteger)(swap_t ? x_off : g_off)
+                                           descriptor:(swap_t ? dX : dG)];
+    MPSMatrix *mC = [[MPSMatrix alloc] initWithBuffer:bufScratch offset:0 descriptor:dC];
+    MPSMatrixMultiplication *op = get_or_create_mps_op_batched(state, YES, NO, rM, rN, k_slice, sk);
+    if (!mL || !mR || !mC || !op) {
+        snprintf(err_buf, err_cap, "failed creating AMP dW MPSMatrixMultiplication");
+        return -2;
+    }
+    [op encodeToCommandBuffer:cb leftMatrix:mL rightMatrix:mR resultMatrix:mC];
+
+    if (sk == 1 && !swap_t) {
+        encode_t4_cast_f16_to_f32(state, cb, bufScratch, 0, bufDW, dw_off, (uint32_t)mn);
+    } else if (sk == 1 && swap_t) {
+        MetalT4Matrix2DParams tp = { d_out, d_in };
+        id<MTLComputePipelineState> pso = state.pipelines[@"t4_transpose_f16_to_f32_w64"];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:0];
+        [enc setBuffer:bufScratch offset:0 atIndex:1];
+        [enc setBuffer:bufDW offset:(NSUInteger)dw_off atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((d_in + 31) / 32, (d_out + 31) / 32, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [enc endEncoding];
+    } else if (!swap_t) {
+        uint32_t aligned = ((dw_off & 15) == 0 && (mn & 3) == 0) ? 1u : 0u;
+        MetalT4SplitKReduceParams rp = { d_in, d_out, sk, aligned };
+        id<MTLComputePipelineState> pso = state.pipelines[@"t4_splitk_reduce_f16_to_f32_w64"];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:0];
+        [enc setBuffer:bufScratch offset:0 atIndex:1];
+        [enc setBuffer:bufDW offset:(NSUInteger)dw_off atIndex:2];
+        uint64_t vecs = (mn + 3) / 4;
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((vecs + 255) / 256), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+    } else {
+        MetalT4SplitKReduceParams rp = { d_in, d_out, sk, 0 };
+        id<MTLComputePipelineState> pso = state.pipelines[@"t4_splitk_reduce_transpose_f16_to_f32_w64"];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:0];
+        [enc setBuffer:bufScratch offset:0 atIndex:1];
+        [enc setBuffer:bufDW offset:(NSUInteger)dw_off atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((d_in + 31) / 32, (d_out + 31) / 32, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [enc endEncoding];
+    }
+    return 0;
+}
+
+int32_t bellows_metal_exec_layernorm_fwd_raw(
+    void *ctx_ptr,
+    uint32_t M,
+    uint32_t D,
+    float eps,
+    int32_t out_f16,
+    int32_t has_beta,
+    void *buf_x_ptr,
+    uint64_t x_offset,
+    void *buf_g_ptr,
+    uint64_t g_offset,
+    void *buf_b_ptr,
+    uint64_t b_offset,
+    void *buf_y_ptr,
+    uint64_t y_offset,
+    void *buf_mean_ptr,
+    uint64_t mean_offset,
+    void *buf_rstd_ptr,
+    uint64_t rstd_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_x_ptr || !buf_g_ptr || !buf_y_ptr || !buf_mean_ptr || !buf_rstd_ptr) {
+        snprintf(err_buf, err_cap, "null context or buffer for layernorm fwd");
+        return -1;
+    }
+    if (has_beta && !buf_b_ptr) {
+        snprintf(err_buf, err_cap, "null beta buffer when has_beta=1");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (M == 0 || D == 0) {
+        snprintf(err_buf, err_cap, "layernorm dims must be > 0 (M=%u D=%u)", M, D);
+        return 1;
+    }
+    uint64_t y_elem = out_f16 ? sizeof(uint16_t) : sizeof(float);
+    if ((x_offset & 3) != 0 || (g_offset & 3) != 0 || (has_beta && (b_offset & 3) != 0) ||
+        (y_offset & (y_elem - 1)) != 0 || (mean_offset & 3) != 0 || (rstd_offset & 3) != 0) {
+        snprintf(err_buf, err_cap, "layernorm fwd buffer offsets misaligned");
+        return 4;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)buf_x_ptr;
+        id<MTLBuffer> bufG = (__bridge id<MTLBuffer>)buf_g_ptr;
+        id<MTLBuffer> bufB = has_beta ? (__bridge id<MTLBuffer>)buf_b_ptr : bufG;
+        uint64_t eff_b_off = has_beta ? b_offset : g_offset;
+        id<MTLBuffer> bufY = (__bridge id<MTLBuffer>)buf_y_ptr;
+        id<MTLBuffer> bufMean = (__bridge id<MTLBuffer>)buf_mean_ptr;
+        id<MTLBuffer> bufRstd = (__bridge id<MTLBuffer>)buf_rstd_ptr;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufX.device.registryID != dev_id || bufG.device.registryID != dev_id ||
+            bufB.device.registryID != dev_id || bufY.device.registryID != dev_id ||
+            bufMean.device.registryID != dev_id || bufRstd.device.registryID != dev_id) {
+            snprintf(err_buf, err_cap, "layernorm fwd MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint64_t md = 0, x_bytes = 0, y_bytes = 0, d_bytes = 0, m_bytes = 0;
+        if (!checked_mul_u64((uint64_t)M, (uint64_t)D, &md) ||
+            !checked_mul_u64(md, sizeof(float), &x_bytes) ||
+            !checked_mul_u64(md, y_elem, &y_bytes) ||
+            !checked_mul_u64((uint64_t)D, sizeof(float), &d_bytes) ||
+            !checked_mul_u64((uint64_t)M, sizeof(float), &m_bytes)) {
+            snprintf(err_buf, err_cap, "layernorm fwd size overflow");
+            return 6;
+        }
+        if (x_offset > (uint64_t)bufX.length || x_bytes > (uint64_t)bufX.length - x_offset ||
+            g_offset > (uint64_t)bufG.length || d_bytes > (uint64_t)bufG.length - g_offset ||
+            (has_beta && (b_offset > (uint64_t)bufB.length || d_bytes > (uint64_t)bufB.length - b_offset)) ||
+            y_offset > (uint64_t)bufY.length || y_bytes > (uint64_t)bufY.length - y_offset ||
+            mean_offset > (uint64_t)bufMean.length || m_bytes > (uint64_t)bufMean.length - mean_offset ||
+            rstd_offset > (uint64_t)bufRstd.length || m_bytes > (uint64_t)bufRstd.length - rstd_offset) {
+            snprintf(err_buf, err_cap, "layernorm fwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        BOOL use_f4 = ((D & 3) == 0) && ((x_offset & 15) == 0) && ((g_offset & 15) == 0) &&
+                      (!has_beta || (b_offset & 15) == 0) &&
+                      ((y_offset & (out_f16 ? 7 : 15)) == 0);
+        NSString *fn = out_f16
+            ? (use_f4 ? @"t4_ln_fwd_f16_f4_w64" : @"t4_ln_fwd_f16_w64")
+            : (use_f4 ? @"t4_ln_fwd_f32_f4_w64" : @"t4_ln_fwd_f32_w64");
+        id<MTLComputePipelineState> pso = state.pipelines[fn];
+        if (!pso) {
+            snprintf(err_buf, err_cap, "missing layernorm fwd pipeline");
+            return 2;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+
+        MetalT4LnParams lp = { M, D, eps, 1, has_beta ? 1u : 0u };
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:0];
+        [enc setBuffer:bufX offset:(NSUInteger)x_offset atIndex:1];
+        [enc setBuffer:bufG offset:(NSUInteger)g_offset atIndex:2];
+        [enc setBuffer:bufB offset:(NSUInteger)eff_b_off atIndex:3];
+        [enc setBuffer:(out_f16 ? bufX : bufY) offset:(NSUInteger)(out_f16 ? x_offset : y_offset) atIndex:4];
+        [enc setBuffer:(out_f16 ? bufY : bufX) offset:(NSUInteger)(out_f16 ? y_offset : x_offset) atIndex:5];
+        [enc setBuffer:bufMean offset:(NSUInteger)mean_offset atIndex:6];
+        [enc setBuffer:bufRstd offset:(NSUInteger)rstd_offset atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 3) / 4, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+
+        BellowsMetalTracePreCommit tinfo = {
+            7, out_f16, 0, M, D, has_beta ? 1u : 0u, 0,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "layernorm_fwd", err_buf, err_cap
+        );
+    }
+}
+
+int32_t bellows_metal_exec_layernorm_bwd_raw(
+    void *ctx_ptr,
+    uint32_t M,
+    uint32_t D,
+    float eps,
+    int32_t dy_f16,
+    void *buf_x_ptr,
+    uint64_t x_offset,
+    void *buf_dy_ptr,
+    uint64_t dy_offset,
+    void *buf_g_ptr,
+    uint64_t g_offset,
+    void *buf_mean_ptr,
+    uint64_t mean_offset,
+    void *buf_rstd_ptr,
+    uint64_t rstd_offset,
+    void *buf_dx_ptr,
+    uint64_t dx_offset,
+    void *buf_dg_ptr,
+    uint64_t dg_offset,
+    void *buf_db_ptr,
+    uint64_t db_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_x_ptr || !buf_dy_ptr || !buf_g_ptr || !buf_mean_ptr || !buf_rstd_ptr) {
+        snprintf(err_buf, err_cap, "null context or input buffer for layernorm bwd");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (M == 0 || D == 0) {
+        snprintf(err_buf, err_cap, "layernorm bwd dims must be > 0");
+        return 1;
+    }
+    uint64_t dy_elem = dy_f16 ? sizeof(uint16_t) : sizeof(float);
+    if ((x_offset & 3) != 0 || (dy_offset & (dy_elem - 1)) != 0 || (g_offset & 3) != 0 ||
+        (mean_offset & 3) != 0 || (rstd_offset & 3) != 0 ||
+        (buf_dx_ptr && (dx_offset & 3) != 0) ||
+        (buf_dg_ptr && (dg_offset & 3) != 0) ||
+        (buf_db_ptr && (db_offset & 3) != 0)) {
+        snprintf(err_buf, err_cap, "layernorm bwd offsets misaligned");
+        return 4;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)buf_x_ptr;
+        id<MTLBuffer> bufDY = (__bridge id<MTLBuffer>)buf_dy_ptr;
+        id<MTLBuffer> bufG = (__bridge id<MTLBuffer>)buf_g_ptr;
+        id<MTLBuffer> bufMean = (__bridge id<MTLBuffer>)buf_mean_ptr;
+        id<MTLBuffer> bufRstd = (__bridge id<MTLBuffer>)buf_rstd_ptr;
+        id<MTLBuffer> bufDX = buf_dx_ptr ? (__bridge id<MTLBuffer>)buf_dx_ptr : nil;
+        id<MTLBuffer> bufDG = buf_dg_ptr ? (__bridge id<MTLBuffer>)buf_dg_ptr : nil;
+        id<MTLBuffer> bufDB = buf_db_ptr ? (__bridge id<MTLBuffer>)buf_db_ptr : nil;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufX.device.registryID != dev_id || bufDY.device.registryID != dev_id ||
+            bufG.device.registryID != dev_id || bufMean.device.registryID != dev_id ||
+            bufRstd.device.registryID != dev_id ||
+            (bufDX && bufDX.device.registryID != dev_id) ||
+            (bufDG && bufDG.device.registryID != dev_id) ||
+            (bufDB && bufDB.device.registryID != dev_id)) {
+            snprintf(err_buf, err_cap, "layernorm bwd MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint64_t md = 0, x_bytes = 0, dy_bytes = 0, d_bytes = 0, m_bytes = 0;
+        if (!checked_mul_u64((uint64_t)M, (uint64_t)D, &md) ||
+            !checked_mul_u64(md, sizeof(float), &x_bytes) ||
+            !checked_mul_u64(md, dy_elem, &dy_bytes) ||
+            !checked_mul_u64((uint64_t)D, sizeof(float), &d_bytes) ||
+            !checked_mul_u64((uint64_t)M, sizeof(float), &m_bytes)) {
+            snprintf(err_buf, err_cap, "layernorm bwd size overflow");
+            return 6;
+        }
+        if (x_offset > (uint64_t)bufX.length || x_bytes > (uint64_t)bufX.length - x_offset ||
+            dy_offset > (uint64_t)bufDY.length || dy_bytes > (uint64_t)bufDY.length - dy_offset ||
+            g_offset > (uint64_t)bufG.length || d_bytes > (uint64_t)bufG.length - g_offset ||
+            mean_offset > (uint64_t)bufMean.length || m_bytes > (uint64_t)bufMean.length - mean_offset ||
+            rstd_offset > (uint64_t)bufRstd.length || m_bytes > (uint64_t)bufRstd.length - rstd_offset ||
+            (bufDX && (dx_offset > (uint64_t)bufDX.length || x_bytes > (uint64_t)bufDX.length - dx_offset)) ||
+            (bufDG && (dg_offset > (uint64_t)bufDG.length || d_bytes > (uint64_t)bufDG.length - dg_offset)) ||
+            (bufDB && (db_offset > (uint64_t)bufDB.length || d_bytes > (uint64_t)bufDB.length - db_offset))) {
+            snprintf(err_buf, err_cap, "layernorm bwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+
+        if (bufDX) {
+            BOOL use_f4_dx = ((D & 3) == 0) && ((x_offset & 15) == 0) &&
+                             ((dy_offset & (dy_f16 ? 7 : 15)) == 0) &&
+                             ((g_offset & 15) == 0) && ((dx_offset & 15) == 0);
+            NSString *fn_dx = dy_f16
+                ? (use_f4_dx ? @"t4_ln_bwd_dx_f16_f4_w64" : @"t4_ln_bwd_dx_f16_w64")
+                : (use_f4_dx ? @"t4_ln_bwd_dx_f32_f4_w64" : @"t4_ln_bwd_dx_f32_w64");
+            MetalT4LnParams lp = { M, D, eps, 1, 0 };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:state.pipelines[fn_dx]];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:0];
+            [enc setBuffer:bufX offset:(NSUInteger)x_offset atIndex:1];
+            [enc setBuffer:(dy_f16 ? bufX : bufDY) offset:(NSUInteger)(dy_f16 ? x_offset : dy_offset) atIndex:2];
+            [enc setBuffer:(dy_f16 ? bufDY : bufX) offset:(NSUInteger)(dy_f16 ? dy_offset : x_offset) atIndex:3];
+            [enc setBuffer:bufG offset:(NSUInteger)g_offset atIndex:4];
+            [enc setBuffer:bufMean offset:(NSUInteger)mean_offset atIndex:5];
+            [enc setBuffer:bufRstd offset:(NSUInteger)rstd_offset atIndex:6];
+            [enc setBuffer:bufDX offset:(NSUInteger)dx_offset atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((M + 3) / 4, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+        }
+
+        if (bufDG || bufDB) {
+            BOOL want_db = (bufDB != nil);
+            BOOL use_f4_gb = ((D & 3) == 0) && ((x_offset & 15) == 0) &&
+                             ((dy_offset & (dy_f16 ? 7 : 15)) == 0) &&
+                             (!bufDG || (dg_offset & 15) == 0) &&
+                             (!bufDB || (db_offset & 15) == 0);
+            uint32_t d_tiles = use_f4_gb ? (((D >> 2) + 63) / 64) : ((D + 63) / 64);
+            uint32_t split_m = 1;
+            if (M >= 128) {
+                uint32_t target = (256 + d_tiles - 1) / d_tiles;
+                uint32_t max_by_m = M / 32;
+                if (max_by_m < 1) max_by_m = 1;
+                split_m = target;
+                if (split_m > 64) split_m = 64;
+                if (split_m > max_by_m) split_m = max_by_m;
+                if (split_m < 1) split_m = 1;
+            }
+            NSString *fn_part = dy_f16
+                ? (use_f4_gb ? @"t4_ln_bwd_gb_part_f16_f4_w64" : @"t4_ln_bwd_gb_part_f16_w64")
+                : (use_f4_gb ? @"t4_ln_bwd_gb_part_f32_f4_w64" : @"t4_ln_bwd_gb_part_f32_w64");
+            NSString *fn_fin = use_f4_gb ? @"t4_ln_bwd_gb_fin_f4_w64" : @"t4_ln_bwd_gb_fin_w64";
+
+            size_t part_bytes = (size_t)split_m * (size_t)D * sizeof(float);
+            id<MTLBuffer> pDG = ensure_scratch_ln_partial_dg(state, part_bytes);
+            id<MTLBuffer> pDB = want_db ? ensure_scratch_ln_partial_db(state, part_bytes) : pDG;
+            // If caller only requested dbeta (frozen gamma), sink dgamma into scratchBiasPartial
+            // so Pass 2 never aliases read (pDG) and write (dstDG) onto the same buffer.
+            id<MTLBuffer> dstDG = bufDG ? bufDG : ensure_scratch_bias_partial(state, (size_t)d_bytes);
+            if (!pDG || !pDB || !dstDG) {
+                snprintf(err_buf, err_cap, "failed allocating layernorm bwd partial buffers");
+                return -3;
+            }
+            uint64_t eff_dg_off = bufDG ? dg_offset : 0;
+            id<MTLBuffer> dstDB = bufDB ? bufDB : dstDG;
+            uint64_t eff_db_off = bufDB ? db_offset : eff_dg_off;
+
+            MetalT4LnParams lp = { M, D, eps, split_m, want_db ? 1u : 0u };
+            if (split_m == 1) {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:state.pipelines[fn_part]];
+                [enc setBytes:&lp length:sizeof(lp) atIndex:0];
+                [enc setBuffer:bufX offset:(NSUInteger)x_offset atIndex:1];
+                [enc setBuffer:(dy_f16 ? bufX : bufDY) offset:(NSUInteger)(dy_f16 ? x_offset : dy_offset) atIndex:2];
+                [enc setBuffer:(dy_f16 ? bufDY : bufX) offset:(NSUInteger)(dy_f16 ? dy_offset : x_offset) atIndex:3];
+                [enc setBuffer:bufMean offset:(NSUInteger)mean_offset atIndex:4];
+                [enc setBuffer:bufRstd offset:(NSUInteger)rstd_offset atIndex:5];
+                [enc setBuffer:dstDG offset:(NSUInteger)eff_dg_off atIndex:6];
+                [enc setBuffer:dstDB offset:(NSUInteger)eff_db_off atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(d_tiles, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                [enc endEncoding];
+            } else {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:state.pipelines[fn_part]];
+                [enc setBytes:&lp length:sizeof(lp) atIndex:0];
+                [enc setBuffer:bufX offset:(NSUInteger)x_offset atIndex:1];
+                [enc setBuffer:(dy_f16 ? bufX : bufDY) offset:(NSUInteger)(dy_f16 ? x_offset : dy_offset) atIndex:2];
+                [enc setBuffer:(dy_f16 ? bufDY : bufX) offset:(NSUInteger)(dy_f16 ? dy_offset : x_offset) atIndex:3];
+                [enc setBuffer:bufMean offset:(NSUInteger)mean_offset atIndex:4];
+                [enc setBuffer:bufRstd offset:(NSUInteger)rstd_offset atIndex:5];
+                [enc setBuffer:pDG offset:0 atIndex:6];
+                [enc setBuffer:pDB offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(d_tiles, split_m, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+                [enc endEncoding];
+
+                id<MTLComputeCommandEncoder> fenc = [cb computeCommandEncoder];
+                [fenc setComputePipelineState:state.pipelines[fn_fin]];
+                [fenc setBytes:&lp length:sizeof(lp) atIndex:0];
+                [fenc setBuffer:pDG offset:0 atIndex:1];
+                [fenc setBuffer:pDB offset:0 atIndex:2];
+                [fenc setBuffer:dstDG offset:(NSUInteger)eff_dg_off atIndex:3];
+                [fenc setBuffer:dstDB offset:(NSUInteger)eff_db_off atIndex:4];
+                [fenc dispatchThreadgroups:MTLSizeMake(d_tiles, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [fenc endEncoding];
+            }
+        }
+
+        BellowsMetalTracePreCommit tinfo = {
+            8, dy_f16, 0, M, D, 0, 0,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "layernorm_bwd", err_buf, err_cap
+        );
+    }
+}
+
+int32_t bellows_metal_exec_gelu_fwd_raw(
+    void *ctx_ptr,
+    uint32_t count,
+    int32_t is_f16,
+    void *buf_x_ptr,
+    uint64_t x_offset,
+    void *buf_y_ptr,
+    uint64_t y_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_x_ptr || !buf_y_ptr) {
+        snprintf(err_buf, err_cap, "null context or buffer for gelu fwd");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (count == 0) {
+        snprintf(err_buf, err_cap, "gelu count must be > 0");
+        return 1;
+    }
+    uint64_t elem_b = is_f16 ? sizeof(uint16_t) : sizeof(float);
+    if ((x_offset & (elem_b - 1)) != 0 || (y_offset & (elem_b - 1)) != 0) {
+        snprintf(err_buf, err_cap, "gelu fwd offsets misaligned");
+        return 4;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)buf_x_ptr;
+        id<MTLBuffer> bufY = (__bridge id<MTLBuffer>)buf_y_ptr;
+        uint64_t dev_id = state.device.registryID;
+        if (bufX.device.registryID != dev_id || bufY.device.registryID != dev_id) {
+            snprintf(err_buf, err_cap, "gelu fwd MTLBuffer device mismatch");
+            return 5;
+        }
+        uint64_t bytes = 0;
+        if (!checked_mul_u64((uint64_t)count, elem_b, &bytes) ||
+            x_offset > (uint64_t)bufX.length || bytes > (uint64_t)bufX.length - x_offset ||
+            y_offset > (uint64_t)bufY.length || bytes > (uint64_t)bufY.length - y_offset) {
+            snprintf(err_buf, err_cap, "gelu fwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+        uint64_t vec_align = is_f16 ? 7 : 15;
+        uint32_t aligned = ((x_offset & vec_align) == 0 && (y_offset & vec_align) == 0) ? 1u : 0u;
+        MetalT4CountParams cp = { count, aligned };
+        id<MTLComputePipelineState> pso = state.pipelines[is_f16 ? @"t4_gelu_fwd_f16_w64" : @"t4_gelu_fwd_f32_w64"];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:0];
+        [enc setBuffer:bufX offset:(NSUInteger)x_offset atIndex:1];
+        [enc setBuffer:bufY offset:(NSUInteger)y_offset atIndex:2];
+        uint32_t vecs = (count + 3) / 4;
+        [enc dispatchThreadgroups:MTLSizeMake((vecs + 255) / 256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+
+        BellowsMetalTracePreCommit tinfo = {
+            9, is_f16, 0, count, 0, 0, 0,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "gelu_fwd", err_buf, err_cap
+        );
+    }
+}
+
+int32_t bellows_metal_exec_gelu_bwd_raw(
+    void *ctx_ptr,
+    uint32_t count,
+    int32_t is_f16,
+    void *buf_x_ptr,
+    uint64_t x_offset,
+    void *buf_dy_ptr,
+    uint64_t dy_offset,
+    void *buf_dx_ptr,
+    uint64_t dx_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_x_ptr || !buf_dy_ptr || !buf_dx_ptr) {
+        snprintf(err_buf, err_cap, "null context or buffer for gelu bwd");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (count == 0) {
+        snprintf(err_buf, err_cap, "gelu bwd count must be > 0");
+        return 1;
+    }
+    uint64_t elem_b = is_f16 ? sizeof(uint16_t) : sizeof(float);
+    if ((x_offset & (elem_b - 1)) != 0 || (dy_offset & (elem_b - 1)) != 0 || (dx_offset & (elem_b - 1)) != 0) {
+        snprintf(err_buf, err_cap, "gelu bwd offsets misaligned");
+        return 4;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)buf_x_ptr;
+        id<MTLBuffer> bufDY = (__bridge id<MTLBuffer>)buf_dy_ptr;
+        id<MTLBuffer> bufDX = (__bridge id<MTLBuffer>)buf_dx_ptr;
+        uint64_t dev_id = state.device.registryID;
+        if (bufX.device.registryID != dev_id || bufDY.device.registryID != dev_id ||
+            bufDX.device.registryID != dev_id) {
+            snprintf(err_buf, err_cap, "gelu bwd MTLBuffer device mismatch");
+            return 5;
+        }
+        uint64_t bytes = 0;
+        if (!checked_mul_u64((uint64_t)count, elem_b, &bytes) ||
+            x_offset > (uint64_t)bufX.length || bytes > (uint64_t)bufX.length - x_offset ||
+            dy_offset > (uint64_t)bufDY.length || bytes > (uint64_t)bufDY.length - dy_offset ||
+            dx_offset > (uint64_t)bufDX.length || bytes > (uint64_t)bufDX.length - dx_offset) {
+            snprintf(err_buf, err_cap, "gelu bwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+        uint64_t vec_align = is_f16 ? 7 : 15;
+        uint32_t aligned = ((x_offset & vec_align) == 0 &&
+                            (dy_offset & vec_align) == 0 &&
+                            (dx_offset & vec_align) == 0) ? 1u : 0u;
+        MetalT4CountParams cp = { count, aligned };
+        id<MTLComputePipelineState> pso = state.pipelines[is_f16 ? @"t4_gelu_bwd_f16_w64" : @"t4_gelu_bwd_f32_w64"];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:0];
+        [enc setBuffer:bufX offset:(NSUInteger)x_offset atIndex:1];
+        [enc setBuffer:bufDY offset:(NSUInteger)dy_offset atIndex:2];
+        [enc setBuffer:bufDX offset:(NSUInteger)dx_offset atIndex:3];
+        uint32_t vecs = (count + 3) / 4;
+        [enc dispatchThreadgroups:MTLSizeMake((vecs + 255) / 256, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+
+        BellowsMetalTracePreCommit tinfo = {
+            10, is_f16, 0, count, 0, 0, 0,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "gelu_bwd", err_buf, err_cap
+        );
+    }
+}
+
+static NSString *t4_attn_f16_fn_name(const char *prefix, uint32_t dh) {
+    if (dh == 16) return [NSString stringWithFormat:@"%s_d16_w64_f16", prefix];
+    if (dh == 32) return [NSString stringWithFormat:@"%s_d32_w64_f16", prefix];
+    if (dh == 64) return [NSString stringWithFormat:@"%s_d64_w64_f16", prefix];
+    return nil;
+}
+
+int32_t bellows_metal_exec_causal_attn_fwd_f16_raw(
+    void *ctx_ptr,
+    uint32_t B,
+    uint32_t T,
+    uint32_t H,
+    uint32_t DH,
+    float scale,
+    void *buf_q_ptr,
+    uint64_t q_offset,
+    void *buf_k_ptr,
+    uint64_t k_offset,
+    void *buf_v_ptr,
+    uint64_t v_offset,
+    void *buf_o_ptr,
+    uint64_t o_offset,
+    void *buf_lse_ptr,
+    uint64_t lse_offset,
+    void *buf_o_f32_ptr,
+    uint64_t o_f32_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_q_ptr || !buf_k_ptr || !buf_v_ptr || !buf_o_ptr || !buf_lse_ptr) {
+        snprintf(err_buf, err_cap, "null context or buffer for causal attn fwd f16");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (B == 0 || T == 0 || H == 0 || (DH != 16 && DH != 32 && DH != 64) ||
+        H > (UINT32_MAX / DH) || T > (UINT32_MAX - 63)) {
+        snprintf(err_buf, err_cap, "invalid causal attn fwd f16 dims");
+        return 1;
+    }
+    if ((q_offset & 7) != 0 || (k_offset & 7) != 0 || (v_offset & 7) != 0 ||
+        (o_offset & 7) != 0 || (lse_offset & 3) != 0 ||
+        (buf_o_f32_ptr && (o_f32_offset & 15) != 0)) {
+        snprintf(err_buf, err_cap, "causal attn fwd f16 requires 8B aligned Q/K/V/O, 16B O_f32, and 4B aligned LSE");
+        return 4;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLBuffer> bufQ = (__bridge id<MTLBuffer>)buf_q_ptr;
+        id<MTLBuffer> bufK = (__bridge id<MTLBuffer>)buf_k_ptr;
+        id<MTLBuffer> bufV = (__bridge id<MTLBuffer>)buf_v_ptr;
+        id<MTLBuffer> bufO = (__bridge id<MTLBuffer>)buf_o_ptr;
+        id<MTLBuffer> bufLSE = (__bridge id<MTLBuffer>)buf_lse_ptr;
+        id<MTLBuffer> bufOF32 = buf_o_f32_ptr ? (__bridge id<MTLBuffer>)buf_o_f32_ptr : nil;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufQ.device.registryID != dev_id || bufK.device.registryID != dev_id ||
+            bufV.device.registryID != dev_id || bufO.device.registryID != dev_id ||
+            bufLSE.device.registryID != dev_id ||
+            (bufOF32 && bufOF32.device.registryID != dev_id)) {
+            snprintf(err_buf, err_cap, "causal attn fwd f16 MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint64_t bt = 0, bth = 0, qkvo_elems = 0, qkvo_bytes = 0, o_f32_bytes = 0, lse_bytes = 0;
+        if (!checked_mul_u64((uint64_t)B, (uint64_t)T, &bt) ||
+            !checked_mul_u64(bt, (uint64_t)H, &bth) ||
+            !checked_mul_u64(bth, (uint64_t)DH, &qkvo_elems) ||
+            !checked_mul_u64(qkvo_elems, sizeof(uint16_t), &qkvo_bytes) ||
+            !checked_mul_u64(qkvo_elems, sizeof(float), &o_f32_bytes) ||
+            !checked_mul_u64(bth, sizeof(float), &lse_bytes)) {
+            snprintf(err_buf, err_cap, "causal attn fwd f16 size overflow");
+            return 6;
+        }
+        if (q_offset > (uint64_t)bufQ.length || qkvo_bytes > (uint64_t)bufQ.length - q_offset ||
+            k_offset > (uint64_t)bufK.length || qkvo_bytes > (uint64_t)bufK.length - k_offset ||
+            v_offset > (uint64_t)bufV.length || qkvo_bytes > (uint64_t)bufV.length - v_offset ||
+            o_offset > (uint64_t)bufO.length || qkvo_bytes > (uint64_t)bufO.length - o_offset ||
+            lse_offset > (uint64_t)bufLSE.length || lse_bytes > (uint64_t)bufLSE.length - lse_offset ||
+            (bufOF32 && (o_f32_offset > (uint64_t)bufOF32.length || o_f32_bytes > (uint64_t)bufOF32.length - o_f32_offset))) {
+            snprintf(err_buf, err_cap, "causal attn fwd f16 MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLComputePipelineState> pso = state.pipelines[t4_attn_f16_fn_name("t4_causal_attn_fwd", DH)];
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!pso || !cb) {
+            snprintf(err_buf, err_cap, "missing causal attn fwd f16 pipeline or CB");
+            return -4;
+        }
+
+        MetalT4AttnParams ap = { B, T, H, DH, scale, bufOF32 ? 1u : 0u };
+        NSUInteger fwd_tg = (DH == 64) ? 256 : 64;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:0];
+        [enc setBuffer:bufQ offset:(NSUInteger)q_offset atIndex:1];
+        [enc setBuffer:bufK offset:(NSUInteger)k_offset atIndex:2];
+        [enc setBuffer:bufV offset:(NSUInteger)v_offset atIndex:3];
+        [enc setBuffer:bufO offset:(NSUInteger)o_offset atIndex:4];
+        [enc setBuffer:bufLSE offset:(NSUInteger)lse_offset atIndex:5];
+        [enc setBuffer:(bufOF32 ? bufOF32 : bufLSE) offset:(NSUInteger)(bufOF32 ? o_f32_offset : lse_offset) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((T + 63) / 64, H, B)
+            threadsPerThreadgroup:MTLSizeMake(fwd_tg, 1, 1)];
+        [enc endEncoding];
+
+        BellowsMetalTracePreCommit tinfo = {
+            11, 0, 0, B, T, H, DH,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "causal_attn_fwd_f16", err_buf, err_cap
+        );
+    }
+}
+
+static void encode_bias_finalize_f32(
+    BellowsMetalState *state,
+    id<MTLCommandBuffer> cb,
+    uint32_t split_m,
+    uint32_t D,
+    id<MTLBuffer> bufPart,
+    id<MTLBuffer> bufDb,
+    uint64_t db_offset
+) {
+    BOOL use_f4 = ((D & 3) == 0) && ((db_offset & 15) == 0);
+    NSString *fin_name = use_f4 ? @"bias_grad_finalize_f4_w64_f32" : @"bias_grad_finalize_w64_f32";
+    uint32_t n_tiles = use_f4 ? (((D >> 2) + 63) / 64) : ((D + 63) / 64);
+    MetalBiasGradParams bp = { split_m, D, split_m };
+    id<MTLComputeCommandEncoder> fenc = [cb computeCommandEncoder];
+    [fenc setComputePipelineState:state.pipelines[fin_name]];
+    [fenc setBytes:&bp length:sizeof(bp) atIndex:0];
+    [fenc setBuffer:bufPart offset:0 atIndex:1];
+    [fenc setBuffer:bufDb offset:(NSUInteger)db_offset atIndex:2];
+    [fenc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [fenc endEncoding];
+}
+
+int32_t bellows_metal_exec_causal_attn_bwd_f16_raw(
+    void *ctx_ptr,
+    uint32_t B,
+    uint32_t T,
+    uint32_t H,
+    uint32_t DH,
+    float scale,
+    int32_t o_is_f32,
+    void *buf_q_ptr,
+    uint64_t q_offset,
+    void *buf_k_ptr,
+    uint64_t k_offset,
+    void *buf_v_ptr,
+    uint64_t v_offset,
+    void *buf_o_ptr,
+    uint64_t o_offset,
+    void *buf_do_ptr,
+    uint64_t do_offset,
+    void *buf_lse_ptr,
+    uint64_t lse_offset,
+    void *buf_dq_ptr,
+    uint64_t dq_offset,
+    void *buf_dk_ptr,
+    uint64_t dk_offset,
+    void *buf_dv_ptr,
+    uint64_t dv_offset,
+    void *buf_dbq_f32_ptr,
+    uint64_t dbq_offset,
+    void *buf_dbk_f32_ptr,
+    uint64_t dbk_offset,
+    void *buf_dbv_f32_ptr,
+    uint64_t dbv_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_q_ptr || !buf_k_ptr || !buf_v_ptr || !buf_o_ptr ||
+        !buf_do_ptr || !buf_lse_ptr || !buf_dq_ptr || !buf_dk_ptr || !buf_dv_ptr) {
+        snprintf(err_buf, err_cap, "null context or buffer for causal attn bwd f16");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (B == 0 || T == 0 || H == 0 || (DH != 16 && DH != 32 && DH != 64) ||
+        H > (UINT32_MAX / DH) || T > (UINT32_MAX - 63)) {
+        snprintf(err_buf, err_cap, "invalid causal attn bwd f16 dims");
+        return 1;
+    }
+    if ((q_offset & 7) != 0 || (k_offset & 7) != 0 || (v_offset & 7) != 0 ||
+        (o_offset & (o_is_f32 ? 15 : 7)) != 0 || (do_offset & 7) != 0 || (lse_offset & 3) != 0 ||
+        (dq_offset & 7) != 0 || (dk_offset & 7) != 0 || (dv_offset & 7) != 0 ||
+        (buf_dbq_f32_ptr && (dbq_offset & 3) != 0) ||
+        (buf_dbk_f32_ptr && (dbk_offset & 3) != 0) ||
+        (buf_dbv_f32_ptr && (dbv_offset & 3) != 0)) {
+        snprintf(err_buf, err_cap, "causal attn bwd f16 alignment error");
+        return 4;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        id<MTLBuffer> bufQ = (__bridge id<MTLBuffer>)buf_q_ptr;
+        id<MTLBuffer> bufK = (__bridge id<MTLBuffer>)buf_k_ptr;
+        id<MTLBuffer> bufV = (__bridge id<MTLBuffer>)buf_v_ptr;
+        id<MTLBuffer> bufO = (__bridge id<MTLBuffer>)buf_o_ptr;
+        id<MTLBuffer> bufDO = (__bridge id<MTLBuffer>)buf_do_ptr;
+        id<MTLBuffer> bufLSE = (__bridge id<MTLBuffer>)buf_lse_ptr;
+        id<MTLBuffer> bufDQ = (__bridge id<MTLBuffer>)buf_dq_ptr;
+        id<MTLBuffer> bufDK = (__bridge id<MTLBuffer>)buf_dk_ptr;
+        id<MTLBuffer> bufDV = (__bridge id<MTLBuffer>)buf_dv_ptr;
+        id<MTLBuffer> bufDBq = buf_dbq_f32_ptr ? (__bridge id<MTLBuffer>)buf_dbq_f32_ptr : nil;
+        id<MTLBuffer> bufDBk = buf_dbk_f32_ptr ? (__bridge id<MTLBuffer>)buf_dbk_f32_ptr : nil;
+        id<MTLBuffer> bufDBv = buf_dbv_f32_ptr ? (__bridge id<MTLBuffer>)buf_dbv_f32_ptr : nil;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufQ.device.registryID != dev_id || bufK.device.registryID != dev_id ||
+            bufV.device.registryID != dev_id || bufO.device.registryID != dev_id ||
+            bufDO.device.registryID != dev_id || bufLSE.device.registryID != dev_id ||
+            bufDQ.device.registryID != dev_id || bufDK.device.registryID != dev_id ||
+            bufDV.device.registryID != dev_id ||
+            (bufDBq && bufDBq.device.registryID != dev_id) ||
+            (bufDBk && bufDBk.device.registryID != dev_id) ||
+            (bufDBv && bufDBv.device.registryID != dev_id)) {
+            snprintf(err_buf, err_cap, "causal attn bwd f16 MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint32_t D = H * DH;
+        uint32_t n_blocks = (T + 63) / 64;
+        uint64_t bt = 0, bth = 0, qkvo_elems = 0, qkvo_bytes = 0, o_bytes = 0, lse_bytes = 0;
+        uint64_t db_bytes = 0, split_m64 = 0, part_elems = 0, part_bytes = 0;
+        if (!checked_mul_u64((uint64_t)B, (uint64_t)T, &bt) ||
+            !checked_mul_u64(bt, (uint64_t)H, &bth) ||
+            !checked_mul_u64(bth, (uint64_t)DH, &qkvo_elems) ||
+            !checked_mul_u64(qkvo_elems, sizeof(uint16_t), &qkvo_bytes) ||
+            !checked_mul_u64(qkvo_elems, o_is_f32 ? sizeof(float) : sizeof(uint16_t), &o_bytes) ||
+            !checked_mul_u64(bth, sizeof(float), &lse_bytes) ||
+            !checked_mul_u64((uint64_t)D, sizeof(float), &db_bytes) ||
+            !checked_mul_u64((uint64_t)B, (uint64_t)n_blocks, &split_m64) ||
+            split_m64 > UINT32_MAX ||
+            !checked_mul_u64(split_m64, (uint64_t)D, &part_elems) ||
+            !checked_mul_u64(part_elems, sizeof(float), &part_bytes)) {
+            snprintf(err_buf, err_cap, "causal attn bwd f16 size overflow");
+            return 6;
+        }
+        if (q_offset > (uint64_t)bufQ.length || qkvo_bytes > (uint64_t)bufQ.length - q_offset ||
+            k_offset > (uint64_t)bufK.length || qkvo_bytes > (uint64_t)bufK.length - k_offset ||
+            v_offset > (uint64_t)bufV.length || qkvo_bytes > (uint64_t)bufV.length - v_offset ||
+            o_offset > (uint64_t)bufO.length || o_bytes > (uint64_t)bufO.length - o_offset ||
+            do_offset > (uint64_t)bufDO.length || qkvo_bytes > (uint64_t)bufDO.length - do_offset ||
+            lse_offset > (uint64_t)bufLSE.length || lse_bytes > (uint64_t)bufLSE.length - lse_offset ||
+            dq_offset > (uint64_t)bufDQ.length || qkvo_bytes > (uint64_t)bufDQ.length - dq_offset ||
+            dk_offset > (uint64_t)bufDK.length || qkvo_bytes > (uint64_t)bufDK.length - dk_offset ||
+            dv_offset > (uint64_t)bufDV.length || qkvo_bytes > (uint64_t)bufDV.length - dv_offset ||
+            (bufDBq && (dbq_offset > (uint64_t)bufDBq.length || db_bytes > (uint64_t)bufDBq.length - dbq_offset)) ||
+            (bufDBk && (dbk_offset > (uint64_t)bufDBk.length || db_bytes > (uint64_t)bufDBk.length - dbk_offset)) ||
+            (bufDBv && (dbv_offset > (uint64_t)bufDBv.length || db_bytes > (uint64_t)bufDBv.length - dbv_offset))) {
+            snprintf(err_buf, err_cap, "causal attn bwd f16 MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLBuffer> bufD = ensure_scratch_attn_d(state, (size_t)lse_bytes);
+        if (!bufD) {
+            snprintf(err_buf, err_cap, "failed allocating scratchAttnD");
+            return -3;
+        }
+        BOOL want_kv_bias = (bufDBk != nil || bufDBv != nil);
+        BOOL want_q_bias = (bufDBq != nil);
+        id<MTLBuffer> bufPartA = (want_kv_bias || want_q_bias)
+            ? ensure_scratch_ln_partial_dg(state, (size_t)part_bytes)
+            : bufD;
+        id<MTLBuffer> bufPartB = want_kv_bias
+            ? ensure_scratch_ln_partial_db(state, (size_t)part_bytes)
+            : bufD;
+        if (!bufPartA || !bufPartB) {
+            snprintf(err_buf, err_cap, "failed allocating causal attn f16 bias partial scratch");
+            return -3;
+        }
+        id<MTLComputePipelineState> pso_prep = state.pipelines[t4_attn_f16_fn_name("t4_causal_attn_bwd_prep", DH)];
+        id<MTLComputePipelineState> pso_dkv = state.pipelines[t4_attn_f16_fn_name("t4_causal_attn_bwd_dkv", DH)];
+        id<MTLComputePipelineState> pso_dq = state.pipelines[t4_attn_f16_fn_name("t4_causal_attn_bwd_dq", DH)];
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!pso_prep || !pso_dkv || !pso_dq || !cb) {
+            snprintf(err_buf, err_cap, "missing causal attn bwd f16 pipeline or CB");
+            return -4;
+        }
+
+        MetalT4AttnParams ap_prep = { B, T, H, DH, scale, o_is_f32 ? 1u : 0u };
+        {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_prep];
+            [enc setBytes:&ap_prep length:sizeof(ap_prep) atIndex:0];
+            [enc setBuffer:(o_is_f32 ? bufDO : bufO) offset:(NSUInteger)(o_is_f32 ? do_offset : o_offset) atIndex:1];
+            [enc setBuffer:bufDO offset:(NSUInteger)do_offset atIndex:2];
+            [enc setBuffer:bufD offset:0 atIndex:3];
+            [enc setBuffer:(o_is_f32 ? bufO : bufD) offset:(NSUInteger)(o_is_f32 ? o_offset : 0) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((T + 15) / 16, H, B)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding];
+        }
+        NSUInteger bwd_tg = (DH == 16) ? 64 : ((DH == 32) ? 128 : 256);
+        {
+            MetalT4AttnParams ap_dkv = { B, T, H, DH, scale, want_kv_bias ? 1u : 0u };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_dkv];
+            [enc setBytes:&ap_dkv length:sizeof(ap_dkv) atIndex:0];
+            [enc setBuffer:bufQ offset:(NSUInteger)q_offset atIndex:1];
+            [enc setBuffer:bufK offset:(NSUInteger)k_offset atIndex:2];
+            [enc setBuffer:bufV offset:(NSUInteger)v_offset atIndex:3];
+            [enc setBuffer:bufDO offset:(NSUInteger)do_offset atIndex:4];
+            [enc setBuffer:bufLSE offset:(NSUInteger)lse_offset atIndex:5];
+            [enc setBuffer:bufD offset:0 atIndex:6];
+            [enc setBuffer:bufDK offset:(NSUInteger)dk_offset atIndex:7];
+            [enc setBuffer:bufDV offset:(NSUInteger)dv_offset atIndex:8];
+            [enc setBuffer:bufPartA offset:0 atIndex:9];
+            [enc setBuffer:bufPartB offset:0 atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(n_blocks, H, B)
+                threadsPerThreadgroup:MTLSizeMake(bwd_tg, 1, 1)];
+            [enc endEncoding];
+        }
+        if (bufDBk) {
+            encode_bias_finalize_f32(state, cb, (uint32_t)split_m64, D, bufPartA, bufDBk, dbk_offset);
+        }
+        if (bufDBv) {
+            encode_bias_finalize_f32(state, cb, (uint32_t)split_m64, D, bufPartB, bufDBv, dbv_offset);
+        }
+        {
+            MetalT4AttnParams ap_dq = { B, T, H, DH, scale, want_q_bias ? 1u : 0u };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_dq];
+            [enc setBytes:&ap_dq length:sizeof(ap_dq) atIndex:0];
+            [enc setBuffer:bufQ offset:(NSUInteger)q_offset atIndex:1];
+            [enc setBuffer:bufK offset:(NSUInteger)k_offset atIndex:2];
+            [enc setBuffer:bufV offset:(NSUInteger)v_offset atIndex:3];
+            [enc setBuffer:bufDO offset:(NSUInteger)do_offset atIndex:4];
+            [enc setBuffer:bufLSE offset:(NSUInteger)lse_offset atIndex:5];
+            [enc setBuffer:bufD offset:0 atIndex:6];
+            [enc setBuffer:bufDQ offset:(NSUInteger)dq_offset atIndex:7];
+            [enc setBuffer:bufPartA offset:0 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(n_blocks, H, B)
+                threadsPerThreadgroup:MTLSizeMake(bwd_tg, 1, 1)];
+            [enc endEncoding];
+        }
+        if (bufDBq) {
+            encode_bias_finalize_f32(state, cb, (uint32_t)split_m64, D, bufPartA, bufDBq, dbq_offset);
+        }
+
+        BellowsMetalTracePreCommit tinfo = {
+            12, 0, 0, B, T, H, DH,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "causal_attn_bwd_f16", err_buf, err_cap
+        );
+    }
+}
+
+int32_t bellows_metal_exec_amp_linear_fwd_raw(
+    void *ctx_ptr,
+    uint32_t M,
+    uint32_t d_in,
+    uint32_t d_out,
+    int32_t x_is_f16,
+    int32_t out_is_f16,
+    int32_t has_bias,
+    int32_t store_w_transposed,
+    void *buf_x_ptr,
+    uint64_t x_offset,
+    void *buf_w_f32_ptr,
+    uint64_t w_f32_offset,
+    void *buf_bias_f32_ptr,
+    uint64_t bias_offset,
+    void *buf_w_f16_out_ptr,
+    uint64_t w_f16_offset,
+    void *buf_y_out_ptr,
+    uint64_t y_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_x_ptr || !buf_w_f32_ptr || !buf_y_out_ptr) {
+        snprintf(err_buf, err_cap, "null context or buffer for amp linear fwd");
+        return -1;
+    }
+    if (has_bias && !buf_bias_f32_ptr) {
+        snprintf(err_buf, err_cap, "null bias buffer when has_bias=1");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (M == 0 || d_in == 0 || d_out == 0) {
+        snprintf(err_buf, err_cap, "amp linear dims must be > 0");
+        return 1;
+    }
+    // MPSMatrixDescriptor Float16 requires 4-byte aligned rowBytes (even column counts) and 4-byte offsets.
+    if ((d_in & 1) != 0 || (d_out & 1) != 0 ||
+        (x_offset & 3) != 0 || (w_f32_offset & 3) != 0 || (y_offset & 3) != 0 ||
+        (has_bias && (bias_offset & 3) != 0) ||
+        (buf_w_f16_out_ptr && (w_f16_offset & 3) != 0)) {
+        snprintf(err_buf, err_cap, "amp linear fwd requires even d_in/d_out and 4B aligned offsets");
+        return 2;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        if (!MPSSupportsMTLDevice(state.device)) {
+            snprintf(err_buf, err_cap, "MPS not supported");
+            return 7;
+        }
+        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)buf_x_ptr;
+        id<MTLBuffer> bufWF32 = (__bridge id<MTLBuffer>)buf_w_f32_ptr;
+        id<MTLBuffer> bufBias = has_bias ? (__bridge id<MTLBuffer>)buf_bias_f32_ptr : bufWF32;
+        uint64_t eff_bias_off = has_bias ? bias_offset : w_f32_offset;
+        id<MTLBuffer> bufWF16Out = buf_w_f16_out_ptr ? (__bridge id<MTLBuffer>)buf_w_f16_out_ptr : nil;
+        id<MTLBuffer> bufY = (__bridge id<MTLBuffer>)buf_y_out_ptr;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufX.device.registryID != dev_id || bufWF32.device.registryID != dev_id ||
+            bufBias.device.registryID != dev_id || bufY.device.registryID != dev_id ||
+            (bufWF16Out && bufWF16Out.device.registryID != dev_id)) {
+            snprintf(err_buf, err_cap, "amp linear fwd MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint64_t x_elems = 0, w_elems = 0, y_elems = 0;
+        uint64_t x_bytes = 0, w_f32_bytes = 0, w_f16_bytes = 0, y_bytes = 0, b_bytes = 0;
+        uint64_t x_elem_b = x_is_f16 ? 2 : 4;
+        uint64_t y_elem_b = out_is_f16 ? 2 : 4;
+        if (!checked_mul_u64((uint64_t)M, (uint64_t)d_in, &x_elems) ||
+            !checked_mul_u64((uint64_t)d_in, (uint64_t)d_out, &w_elems) ||
+            !checked_mul_u64((uint64_t)M, (uint64_t)d_out, &y_elems) ||
+            !checked_mul_u64(x_elems, x_elem_b, &x_bytes) ||
+            !checked_mul_u64(w_elems, 4, &w_f32_bytes) ||
+            !checked_mul_u64(w_elems, 2, &w_f16_bytes) ||
+            !checked_mul_u64(y_elems, y_elem_b, &y_bytes) ||
+            !checked_mul_u64((uint64_t)d_out, 4, &b_bytes)) {
+            snprintf(err_buf, err_cap, "amp linear fwd byte size overflow");
+            return 6;
+        }
+        if (x_offset > (uint64_t)bufX.length || x_bytes > (uint64_t)bufX.length - x_offset ||
+            w_f32_offset > (uint64_t)bufWF32.length || w_f32_bytes > (uint64_t)bufWF32.length - w_f32_offset ||
+            (has_bias && (bias_offset > (uint64_t)bufBias.length || b_bytes > (uint64_t)bufBias.length - bias_offset)) ||
+            (bufWF16Out && (w_f16_offset > (uint64_t)bufWF16Out.length || w_f16_bytes > (uint64_t)bufWF16Out.length - w_f16_offset)) ||
+            y_offset > (uint64_t)bufY.length || y_bytes > (uint64_t)bufY.length - y_offset) {
+            snprintf(err_buf, err_cap, "amp linear fwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+
+        // 1. Cast master weight W_f32 -> W_f16 (or transposed W_T_f16)
+        id<MTLBuffer> bufWF16 = bufWF16Out;
+        uint64_t eff_w_f16_off = bufWF16Out ? w_f16_offset : 0;
+        if (!bufWF16) {
+            bufWF16 = ensure_scratch_f16_b(state, (size_t)w_f16_bytes);
+            if (!bufWF16) {
+                snprintf(err_buf, err_cap, "failed allocating scratchF16B for W_f16");
+                return -3;
+            }
+        }
+        if (store_w_transposed) {
+            MetalT4Matrix2DParams tp = { d_in, d_out };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:state.pipelines[@"t4_cast_transpose_f32_to_f16_w64"]];
+            [enc setBytes:&tp length:sizeof(tp) atIndex:0];
+            [enc setBuffer:bufWF32 offset:(NSUInteger)w_f32_offset atIndex:1];
+            [enc setBuffer:bufWF16 offset:(NSUInteger)eff_w_f16_off atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((d_out + 31) / 32, (d_in + 31) / 32, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            [enc endEncoding];
+        } else {
+            encode_t4_cast_f32_to_f16(state, cb, bufWF32, w_f32_offset, bufWF16, eff_w_f16_off, (uint32_t)w_elems);
+        }
+
+        // 2. Ensure X is FP16
+        id<MTLBuffer> bufXF16 = bufX;
+        uint64_t eff_x_off = x_offset;
+        if (!x_is_f16) {
+            bufXF16 = ensure_scratch_f16_a(state, (size_t)(x_elems * 2));
+            if (!bufXF16) {
+                snprintf(err_buf, err_cap, "failed allocating scratchF16A for X_f16");
+                return -3;
+            }
+            eff_x_off = 0;
+            encode_t4_cast_f32_to_f16(state, cb, bufX, x_offset, bufXF16, 0, (uint32_t)x_elems);
+        }
+
+        // 3. MPS_F16 GEMM (strict FP32 accumulation!)
+        id<MTLBuffer> bufYMps = bufY;
+        uint64_t eff_y_mps_off = y_offset;
+        if (!out_is_f16) {
+            bufYMps = ensure_scratch_f16_c(state, (size_t)(y_elems * 2));
+            if (!bufYMps) {
+                snprintf(err_buf, err_cap, "failed allocating scratchF16C for Y_f16");
+                return -3;
+            }
+            eff_y_mps_off = 0;
+        }
+
+        BOOL tR = store_w_transposed ? YES : NO;
+        NSUInteger wRows = tR ? d_out : d_in;
+        NSUInteger wCols = tR ? d_in : d_out;
+        MPSMatrixDescriptor *dA = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                        columns:d_in
+                                                                       rowBytes:(NSUInteger)d_in * 2
+                                                                       dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor *dB = [MPSMatrixDescriptor matrixDescriptorWithRows:wRows
+                                                                        columns:wCols
+                                                                       rowBytes:(NSUInteger)wCols * 2
+                                                                       dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor *dC = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                        columns:d_out
+                                                                       rowBytes:(NSUInteger)d_out * 2
+                                                                       dataType:MPSDataTypeFloat16];
+        MPSMatrix *mA = [[MPSMatrix alloc] initWithBuffer:bufXF16 offset:(NSUInteger)eff_x_off descriptor:dA];
+        MPSMatrix *mB = [[MPSMatrix alloc] initWithBuffer:bufWF16 offset:(NSUInteger)eff_w_f16_off descriptor:dB];
+        MPSMatrix *mC = [[MPSMatrix alloc] initWithBuffer:bufYMps offset:(NSUInteger)eff_y_mps_off descriptor:dC];
+        MPSMatrixMultiplication *op = get_or_create_mps_op(state, NO, tR, M, d_out, d_in);
+        if (!mA || !mB || !mC || !op) {
+            snprintf(err_buf, err_cap, "failed creating AMP fwd MPSMatrixMultiplication");
+            return -2;
+        }
+        [op encodeToCommandBuffer:cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
+
+        // 4. Epilogue: add FP32 bias in-place (if out_f16) or cast + optional bias to FP32!
+        if (out_is_f16) {
+            if (has_bias) {
+                uint32_t aligned = ((d_out & 3) == 0 && (y_offset & 7) == 0 && (bias_offset & 15) == 0) ? 1u : 0u;
+                MetalT4BiasAddParams bp = { M, d_out, 1, aligned };
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:state.pipelines[@"t4_add_bias_f16_inplace_w64"]];
+                [enc setBytes:&bp length:sizeof(bp) atIndex:0];
+                [enc setBuffer:bufY offset:(NSUInteger)y_offset atIndex:1];
+                [enc setBuffer:bufBias offset:(NSUInteger)eff_bias_off atIndex:2];
+                uint64_t vecs = (y_elems + 3) / 4;
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((vecs + 255) / 256), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+            }
+        } else {
+            uint32_t aligned = ((d_out & 3) == 0 && (y_offset & 15) == 0 && (!has_bias || (bias_offset & 15) == 0)) ? 1u : 0u;
+            MetalT4BiasAddParams bp = { M, d_out, has_bias ? 1u : 0u, aligned };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:state.pipelines[@"t4_cast_bias_f16_to_f32_w64"]];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:0];
+            [enc setBuffer:bufYMps offset:0 atIndex:1];
+            [enc setBuffer:bufBias offset:(NSUInteger)eff_bias_off atIndex:2];
+            [enc setBuffer:bufY offset:(NSUInteger)y_offset atIndex:3];
+            uint64_t vecs = (y_elems + 3) / 4;
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((vecs + 255) / 256), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+        }
+
+        BellowsMetalTracePreCommit tinfo = {
+            13, store_w_transposed ? 1 : 0, out_is_f16 ? 1 : 0, M, d_out, d_in, 1,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "amp_linear_fwd", err_buf, err_cap
+        );
+    }
+}
+
+int32_t bellows_metal_exec_amp_linear_bwd_raw(
+    void *ctx_ptr,
+    uint32_t M,
+    uint32_t d_in,
+    uint32_t d_out,
+    int32_t x_is_f16,
+    int32_t g_is_f16,
+    int32_t dx_is_f16,
+    int32_t w_is_transposed,
+    void *buf_x_ptr,
+    uint64_t x_offset,
+    void *buf_w_f16_ptr,
+    uint64_t w_f16_offset,
+    void *buf_g_ptr,
+    uint64_t g_offset,
+    void *buf_dx_ptr,
+    uint64_t dx_offset,
+    void *buf_dw_f32_ptr,
+    uint64_t dw_offset,
+    void *buf_db_f32_ptr,
+    uint64_t db_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_g_ptr) {
+        snprintf(err_buf, err_cap, "null context or grad buffer for amp linear bwd");
+        return -1;
+    }
+    if (buf_dx_ptr && !buf_w_f16_ptr) {
+        snprintf(err_buf, err_cap, "null w_f16 buffer when computing dX");
+        return -1;
+    }
+    if (buf_dw_f32_ptr && !buf_x_ptr) {
+        snprintf(err_buf, err_cap, "null x buffer when computing dW");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (M == 0 || d_in == 0 || d_out == 0) {
+        snprintf(err_buf, err_cap, "amp linear bwd dims must be > 0");
+        return 1;
+    }
+    if ((d_in & 1) != 0 || (d_out & 1) != 0 || (g_offset & 3) != 0 ||
+        (buf_x_ptr && (x_offset & 3) != 0) ||
+        (buf_w_f16_ptr && (w_f16_offset & 3) != 0) ||
+        (buf_dx_ptr && (dx_offset & 3) != 0) ||
+        (buf_dw_f32_ptr && (dw_offset & 3) != 0) ||
+        (buf_db_f32_ptr && (db_offset & 3) != 0)) {
+        snprintf(err_buf, err_cap, "amp linear bwd requires even d_in/d_out and 4B aligned offsets");
+        return 2;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        if (!MPSSupportsMTLDevice(state.device)) {
+            snprintf(err_buf, err_cap, "MPS not supported");
+            return 7;
+        }
+        id<MTLBuffer> bufG = (__bridge id<MTLBuffer>)buf_g_ptr;
+        id<MTLBuffer> bufX = buf_x_ptr ? (__bridge id<MTLBuffer>)buf_x_ptr : nil;
+        id<MTLBuffer> bufWF16 = buf_w_f16_ptr ? (__bridge id<MTLBuffer>)buf_w_f16_ptr : nil;
+        id<MTLBuffer> bufDX = buf_dx_ptr ? (__bridge id<MTLBuffer>)buf_dx_ptr : nil;
+        id<MTLBuffer> bufDW = buf_dw_f32_ptr ? (__bridge id<MTLBuffer>)buf_dw_f32_ptr : nil;
+        id<MTLBuffer> bufDB = buf_db_f32_ptr ? (__bridge id<MTLBuffer>)buf_db_f32_ptr : nil;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufG.device.registryID != dev_id ||
+            (bufX && bufX.device.registryID != dev_id) ||
+            (bufWF16 && bufWF16.device.registryID != dev_id) ||
+            (bufDX && bufDX.device.registryID != dev_id) ||
+            (bufDW && bufDW.device.registryID != dev_id) ||
+            (bufDB && bufDB.device.registryID != dev_id)) {
+            snprintf(err_buf, err_cap, "amp linear bwd MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint64_t x_elems = 0, w_elems = 0, g_elems = 0;
+        uint64_t x_bytes = 0, w_f16_bytes = 0, g_bytes = 0, dx_bytes = 0, dw_bytes = 0, db_bytes = 0;
+        if (!checked_mul_u64((uint64_t)M, (uint64_t)d_in, &x_elems) ||
+            !checked_mul_u64((uint64_t)d_in, (uint64_t)d_out, &w_elems) ||
+            !checked_mul_u64((uint64_t)M, (uint64_t)d_out, &g_elems) ||
+            !checked_mul_u64(x_elems, x_is_f16 ? 2 : 4, &x_bytes) ||
+            !checked_mul_u64(w_elems, 2, &w_f16_bytes) ||
+            !checked_mul_u64(g_elems, g_is_f16 ? 2 : 4, &g_bytes) ||
+            !checked_mul_u64(x_elems, dx_is_f16 ? 2 : 4, &dx_bytes) ||
+            !checked_mul_u64(w_elems, 4, &dw_bytes) ||
+            !checked_mul_u64((uint64_t)d_out, 4, &db_bytes)) {
+            snprintf(err_buf, err_cap, "amp linear bwd byte size overflow");
+            return 6;
+        }
+        if (g_offset > (uint64_t)bufG.length || g_bytes > (uint64_t)bufG.length - g_offset ||
+            (bufX && (x_offset > (uint64_t)bufX.length || x_bytes > (uint64_t)bufX.length - x_offset)) ||
+            (bufWF16 && (w_f16_offset > (uint64_t)bufWF16.length || w_f16_bytes > (uint64_t)bufWF16.length - w_f16_offset)) ||
+            (bufDX && (dx_offset > (uint64_t)bufDX.length || dx_bytes > (uint64_t)bufDX.length - dx_offset)) ||
+            (bufDW && (dw_offset > (uint64_t)bufDW.length || dw_bytes > (uint64_t)bufDW.length - dw_offset)) ||
+            (bufDB && (db_offset > (uint64_t)bufDB.length || db_bytes > (uint64_t)bufDB.length - db_offset))) {
+            snprintf(err_buf, err_cap, "amp linear bwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+
+        // 1. Bias grad directly on input G (FP32 or FP16 -> strict FP32 accumulation)
+        if (bufDB) {
+            if (!g_is_f16) {
+                uint32_t split_m = 1;
+                int32_t rcb = validate_and_encode_bias_grad(
+                    state, cb, M, d_out, buf_g_ptr, g_offset, buf_db_f32_ptr, db_offset,
+                    &split_m, err_buf, err_cap
+                );
+                if (rcb != 0) return rcb;
+            } else {
+                int32_t rcb = encode_t4_bias_grad_f16(
+                    state, cb, M, d_out, bufG, g_offset, bufDB, db_offset, err_buf, err_cap
+                );
+                if (rcb != 0) return rcb;
+            }
+        }
+
+        // 2. Ensure G is FP16 for dX and dW
+        id<MTLBuffer> bufGF16 = bufG;
+        uint64_t eff_g_off = g_offset;
+        if ((bufDX || bufDW) && !g_is_f16) {
+            bufGF16 = ensure_scratch_f16_a(state, (size_t)(g_elems * 2));
+            if (!bufGF16) {
+                snprintf(err_buf, err_cap, "failed allocating scratchF16A for G_f16");
+                return -3;
+            }
+            eff_g_off = 0;
+            encode_t4_cast_f32_to_f16(state, cb, bufG, g_offset, bufGF16, 0, (uint32_t)g_elems);
+        }
+
+        // 3. dX = G_f16 @ W^T
+        if (bufDX) {
+            id<MTLBuffer> bufDXMps = bufDX;
+            uint64_t eff_dx_off = dx_offset;
+            if (!dx_is_f16) {
+                bufDXMps = ensure_scratch_f16_c(state, (size_t)(x_elems * 2));
+                if (!bufDXMps) {
+                    snprintf(err_buf, err_cap, "failed allocating scratchF16C for dX_f16");
+                    return -3;
+                }
+                eff_dx_off = 0;
+            }
+            // If W is stored transposed [d_out, d_in], then dX = G @ W_T (NN)!
+            // If W is stored non-transposed [d_in, d_out], then dX = G @ W^T (NT)!
+            BOOL tR = w_is_transposed ? NO : YES;
+            NSUInteger wRows = w_is_transposed ? d_out : d_in;
+            NSUInteger wCols = w_is_transposed ? d_in : d_out;
+            MPSMatrixDescriptor *dG = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                            columns:d_out
+                                                                           rowBytes:(NSUInteger)d_out * 2
+                                                                           dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *dW = [MPSMatrixDescriptor matrixDescriptorWithRows:wRows
+                                                                            columns:wCols
+                                                                           rowBytes:(NSUInteger)wCols * 2
+                                                                           dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *dDX = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                             columns:d_in
+                                                                            rowBytes:(NSUInteger)d_in * 2
+                                                                            dataType:MPSDataTypeFloat16];
+            MPSMatrix *mG = [[MPSMatrix alloc] initWithBuffer:bufGF16 offset:(NSUInteger)eff_g_off descriptor:dG];
+            MPSMatrix *mW = [[MPSMatrix alloc] initWithBuffer:bufWF16 offset:(NSUInteger)w_f16_offset descriptor:dW];
+            MPSMatrix *mDX = [[MPSMatrix alloc] initWithBuffer:bufDXMps offset:(NSUInteger)eff_dx_off descriptor:dDX];
+            MPSMatrixMultiplication *op = get_or_create_mps_op(state, NO, tR, M, d_in, d_out);
+            if (!mG || !mW || !mDX || !op) {
+                snprintf(err_buf, err_cap, "failed creating AMP dX MPSMatrixMultiplication");
+                return -2;
+            }
+            [op encodeToCommandBuffer:cb leftMatrix:mG rightMatrix:mW resultMatrix:mDX];
+            if (!dx_is_f16) {
+                encode_t4_cast_f16_to_f32(state, cb, bufDXMps, 0, bufDX, dx_offset, (uint32_t)x_elems);
+            }
+        }
+
+        // 4. dW = X_f16^T @ G_f16 -> FP32
+        uint32_t dw_sk = 1;
+        if (bufDW) {
+            id<MTLBuffer> bufXF16 = bufX;
+            uint64_t eff_x_off = x_offset;
+            if (!x_is_f16) {
+                bufXF16 = ensure_scratch_f16_b(state, (size_t)(x_elems * 2));
+                if (!bufXF16) {
+                    snprintf(err_buf, err_cap, "failed allocating scratchF16B for X_f16");
+                    return -3;
+                }
+                eff_x_off = 0;
+                encode_t4_cast_f32_to_f16(state, cb, bufX, x_offset, bufXF16, 0, (uint32_t)x_elems);
+            }
+            int32_t rcdw = encode_t4_dw_f16_to_f32(
+                state, cb, M, d_in, d_out, bufXF16, eff_x_off, bufGF16, eff_g_off,
+                bufDW, dw_offset, &dw_sk, err_buf, err_cap
+            );
+            if (rcdw != 0) return rcdw;
+        }
+
+        BellowsMetalTracePreCommit tinfo = {
+            14, bufDX ? 1 : 0, bufDW ? 1 : 0, M, d_in, d_out, dw_sk,
+            bufDB ? 1 : 0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "amp_linear_bwd", err_buf, err_cap
+        );
+    }
+}
+
+int32_t bellows_metal_exec_amp_qkv_fwd_raw(
+    void *ctx_ptr,
+    uint32_t M,
+    uint32_t D,
+    int32_t has_bias,
+    void *buf_x_f16_ptr,
+    uint64_t x_offset,
+    void *buf_wq_f32_ptr,
+    uint64_t wq_offset,
+    void *buf_wk_f32_ptr,
+    uint64_t wk_offset,
+    void *buf_wv_f32_ptr,
+    uint64_t wv_offset,
+    void *buf_bq_f32_ptr,
+    uint64_t bq_offset,
+    void *buf_bk_f32_ptr,
+    uint64_t bk_offset,
+    void *buf_bv_f32_ptr,
+    uint64_t bv_offset,
+    void *buf_wqkv_t_f16_ptr,
+    uint64_t wqkv_offset,
+    void *buf_q_f16_ptr,
+    uint64_t q_offset,
+    void *buf_k_f16_ptr,
+    uint64_t k_offset,
+    void *buf_v_f16_ptr,
+    uint64_t v_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_x_f16_ptr || !buf_wq_f32_ptr || !buf_wk_f32_ptr || !buf_wv_f32_ptr ||
+        !buf_q_f16_ptr || !buf_k_f16_ptr || !buf_v_f16_ptr) {
+        snprintf(err_buf, err_cap, "null context or buffer for amp qkv fwd");
+        return -1;
+    }
+    if (has_bias && (!buf_bq_f32_ptr || !buf_bk_f32_ptr || !buf_bv_f32_ptr)) {
+        snprintf(err_buf, err_cap, "null bias buffer for amp qkv fwd");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (M == 0 || D == 0 || (D & 1) != 0 || D > (UINT32_MAX / 3)) {
+        snprintf(err_buf, err_cap, "amp qkv fwd requires even D > 0");
+        return 2;
+    }
+    if ((x_offset & 3) != 0 || (wq_offset & 3) != 0 || (wk_offset & 3) != 0 || (wv_offset & 3) != 0 ||
+        (q_offset & 3) != 0 || (k_offset & 3) != 0 || (v_offset & 3) != 0 ||
+        (buf_wqkv_t_f16_ptr && (wqkv_offset & 3) != 0) ||
+        (has_bias && ((bq_offset & 3) != 0 || (bk_offset & 3) != 0 || (bv_offset & 3) != 0))) {
+        snprintf(err_buf, err_cap, "amp qkv fwd requires 4B aligned offsets");
+        return 2;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        if (!MPSSupportsMTLDevice(state.device)) {
+            snprintf(err_buf, err_cap, "MPS not supported");
+            return 7;
+        }
+        id<MTLBuffer> bufX = (__bridge id<MTLBuffer>)buf_x_f16_ptr;
+        id<MTLBuffer> bufWq = (__bridge id<MTLBuffer>)buf_wq_f32_ptr;
+        id<MTLBuffer> bufWk = (__bridge id<MTLBuffer>)buf_wk_f32_ptr;
+        id<MTLBuffer> bufWv = (__bridge id<MTLBuffer>)buf_wv_f32_ptr;
+        id<MTLBuffer> bufBq = has_bias ? (__bridge id<MTLBuffer>)buf_bq_f32_ptr : bufWq;
+        id<MTLBuffer> bufBk = has_bias ? (__bridge id<MTLBuffer>)buf_bk_f32_ptr : bufWk;
+        id<MTLBuffer> bufBv = has_bias ? (__bridge id<MTLBuffer>)buf_bv_f32_ptr : bufWv;
+        uint64_t eff_bq = has_bias ? bq_offset : wq_offset;
+        uint64_t eff_bk = has_bias ? bk_offset : wk_offset;
+        uint64_t eff_bv = has_bias ? bv_offset : wv_offset;
+        id<MTLBuffer> bufWqkvOut = buf_wqkv_t_f16_ptr ? (__bridge id<MTLBuffer>)buf_wqkv_t_f16_ptr : nil;
+        id<MTLBuffer> bufQ = (__bridge id<MTLBuffer>)buf_q_f16_ptr;
+        id<MTLBuffer> bufK = (__bridge id<MTLBuffer>)buf_k_f16_ptr;
+        id<MTLBuffer> bufV = (__bridge id<MTLBuffer>)buf_v_f16_ptr;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufX.device.registryID != dev_id || bufWq.device.registryID != dev_id ||
+            bufWk.device.registryID != dev_id || bufWv.device.registryID != dev_id ||
+            bufBq.device.registryID != dev_id || bufBk.device.registryID != dev_id ||
+            bufBv.device.registryID != dev_id || bufQ.device.registryID != dev_id ||
+            bufK.device.registryID != dev_id || bufV.device.registryID != dev_id ||
+            (bufWqkvOut && bufWqkvOut.device.registryID != dev_id)) {
+            snprintf(err_buf, err_cap, "amp qkv fwd MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint64_t md = 0, dd = 0, act_bytes = 0, w_bytes = 0, wqkv_bytes = 0, qkv_bytes = 0, b_bytes = 0;
+        if (!checked_mul_u64((uint64_t)M, (uint64_t)D, &md) ||
+            !checked_mul_u64((uint64_t)D, (uint64_t)D, &dd) ||
+            !checked_mul_u64(md, 2, &act_bytes) ||
+            !checked_mul_u64(dd, 4, &w_bytes) ||
+            !checked_mul_u64(dd, 6, &wqkv_bytes) ||
+            !checked_mul_u64(md, 6, &qkv_bytes) ||
+            !checked_mul_u64((uint64_t)D, 4, &b_bytes)) {
+            snprintf(err_buf, err_cap, "amp qkv fwd size overflow");
+            return 6;
+        }
+        if (x_offset > (uint64_t)bufX.length || act_bytes > (uint64_t)bufX.length - x_offset ||
+            wq_offset > (uint64_t)bufWq.length || w_bytes > (uint64_t)bufWq.length - wq_offset ||
+            wk_offset > (uint64_t)bufWk.length || w_bytes > (uint64_t)bufWk.length - wk_offset ||
+            wv_offset > (uint64_t)bufWv.length || w_bytes > (uint64_t)bufWv.length - wv_offset ||
+            q_offset > (uint64_t)bufQ.length || act_bytes > (uint64_t)bufQ.length - q_offset ||
+            k_offset > (uint64_t)bufK.length || act_bytes > (uint64_t)bufK.length - k_offset ||
+            v_offset > (uint64_t)bufV.length || act_bytes > (uint64_t)bufV.length - v_offset ||
+            (bufWqkvOut && (wqkv_offset > (uint64_t)bufWqkvOut.length || wqkv_bytes > (uint64_t)bufWqkvOut.length - wqkv_offset)) ||
+            (has_bias && (bq_offset > (uint64_t)bufBq.length || b_bytes > (uint64_t)bufBq.length - bq_offset ||
+                          bk_offset > (uint64_t)bufBk.length || b_bytes > (uint64_t)bufBk.length - bk_offset ||
+                          bv_offset > (uint64_t)bufBv.length || b_bytes > (uint64_t)bufBv.length - bv_offset))) {
+            snprintf(err_buf, err_cap, "amp qkv fwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLBuffer> bufWqkv = bufWqkvOut;
+        uint64_t eff_wqkv_off = bufWqkvOut ? wqkv_offset : 0;
+        if (!bufWqkv) {
+            bufWqkv = ensure_scratch_f16_b(state, (size_t)wqkv_bytes);
+            if (!bufWqkv) {
+                snprintf(err_buf, err_cap, "failed allocating scratchF16B for W_qkv_T");
+                return -3;
+            }
+        }
+        id<MTLBuffer> bufQKV = ensure_scratch_f16_c(state, (size_t)qkv_bytes);
+        if (!bufQKV) {
+            snprintf(err_buf, err_cap, "failed allocating scratchF16C for QKV");
+            return -3;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+
+        // 1. Pack & transpose Wq/Wk/Wv -> W_qkv_T [3*D, D] FP16
+        {
+            MetalT4QkvParams qp = { M, D, has_bias ? 1u : 0u, 0 };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:state.pipelines[@"t4_pack_qkv_weights_t_w64"]];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:0];
+            [enc setBuffer:bufWq offset:(NSUInteger)wq_offset atIndex:1];
+            [enc setBuffer:bufWk offset:(NSUInteger)wk_offset atIndex:2];
+            [enc setBuffer:bufWv offset:(NSUInteger)wv_offset atIndex:3];
+            [enc setBuffer:bufWqkv offset:(NSUInteger)eff_wqkv_off atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 31) / 32, (D + 31) / 32, 3)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            [enc endEncoding];
+        }
+
+        // 2. Single MPS_F16 NT GEMM: QKV [M, 3*D] = X [M, D] @ W_qkv_T [3*D, D]^T (21.2 TF/s!)
+        {
+            uint32_t d3 = 3 * D;
+            MPSMatrixDescriptor *dA = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                            columns:D
+                                                                           rowBytes:(NSUInteger)D * 2
+                                                                           dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *dB = [MPSMatrixDescriptor matrixDescriptorWithRows:d3
+                                                                            columns:D
+                                                                           rowBytes:(NSUInteger)D * 2
+                                                                           dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *dC = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                            columns:d3
+                                                                           rowBytes:(NSUInteger)d3 * 2
+                                                                           dataType:MPSDataTypeFloat16];
+            MPSMatrix *mA = [[MPSMatrix alloc] initWithBuffer:bufX offset:(NSUInteger)x_offset descriptor:dA];
+            MPSMatrix *mB = [[MPSMatrix alloc] initWithBuffer:bufWqkv offset:(NSUInteger)eff_wqkv_off descriptor:dB];
+            MPSMatrix *mC = [[MPSMatrix alloc] initWithBuffer:bufQKV offset:0 descriptor:dC];
+            MPSMatrixMultiplication *op = get_or_create_mps_op(state, NO, YES, M, d3, D);
+            if (!mA || !mB || !mC || !op) {
+                snprintf(err_buf, err_cap, "failed creating AMP QKV fwd MPS op");
+                return -2;
+            }
+            [op encodeToCommandBuffer:cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
+        }
+
+        // 3. Split QKV + add optional FP32 biases -> (Q, K, V) FP16
+        {
+            uint32_t aligned = ((D & 3) == 0 && (q_offset & 7) == 0 && (k_offset & 7) == 0 && (v_offset & 7) == 0 &&
+                                (!has_bias || ((bq_offset & 15) == 0 && (bk_offset & 15) == 0 && (bv_offset & 15) == 0))) ? 1u : 0u;
+            MetalT4QkvParams qp = { M, D, has_bias ? 1u : 0u, aligned };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:state.pipelines[@"t4_split_qkv_bias_f16_w64"]];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:0];
+            [enc setBuffer:bufQKV offset:0 atIndex:1];
+            [enc setBuffer:bufBq offset:(NSUInteger)eff_bq atIndex:2];
+            [enc setBuffer:bufBk offset:(NSUInteger)eff_bk atIndex:3];
+            [enc setBuffer:bufBv offset:(NSUInteger)eff_bv atIndex:4];
+            [enc setBuffer:bufQ offset:(NSUInteger)q_offset atIndex:5];
+            [enc setBuffer:bufK offset:(NSUInteger)k_offset atIndex:6];
+            [enc setBuffer:bufV offset:(NSUInteger)v_offset atIndex:7];
+            uint64_t vecs = (md + 3) / 4;
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((vecs + 255) / 256), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+        }
+
+        BellowsMetalTracePreCommit tinfo = {
+            15, has_bias ? 1 : 0, 0, M, 3 * D, D, 1,
+            0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "amp_qkv_fwd", err_buf, err_cap
+        );
+    }
+}
+
+int32_t bellows_metal_exec_amp_qkv_bwd_raw(
+    void *ctx_ptr,
+    uint32_t M,
+    uint32_t D,
+    void *buf_x_f16_ptr,
+    uint64_t x_offset,
+    void *buf_wqkv_t_f16_ptr,
+    uint64_t wqkv_offset,
+    void *buf_dq_f16_ptr,
+    uint64_t dq_offset,
+    void *buf_dk_f16_ptr,
+    uint64_t dk_offset,
+    void *buf_dv_f16_ptr,
+    uint64_t dv_offset,
+    void *buf_dx_f16_ptr,
+    uint64_t dx_offset,
+    void *buf_dwq_f32_ptr,
+    uint64_t dwq_offset,
+    void *buf_dwk_f32_ptr,
+    uint64_t dwk_offset,
+    void *buf_dwv_f32_ptr,
+    uint64_t dwv_offset,
+    void *buf_dbq_f32_ptr,
+    uint64_t dbq_offset,
+    void *buf_dbk_f32_ptr,
+    uint64_t dbk_offset,
+    void *buf_dbv_f32_ptr,
+    uint64_t dbv_offset,
+    int32_t wait_until_completed,
+    BellowsCompletionFn on_complete,
+    void *on_complete_ctx,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx_ptr || !buf_dq_f16_ptr || !buf_dk_f16_ptr || !buf_dv_f16_ptr) {
+        snprintf(err_buf, err_cap, "null context or dQ/dK/dV buffer for amp qkv bwd");
+        return -1;
+    }
+    if (buf_dx_f16_ptr && !buf_wqkv_t_f16_ptr) {
+        snprintf(err_buf, err_cap, "null wqkv_t buffer when computing dX");
+        return -1;
+    }
+    if ((buf_dwq_f32_ptr || buf_dwk_f32_ptr || buf_dwv_f32_ptr) && !buf_x_f16_ptr) {
+        snprintf(err_buf, err_cap, "null x_f16 buffer when computing dWq/dWk/dWv");
+        return -1;
+    }
+    if (wait_until_completed != 0 && on_complete != NULL) {
+        snprintf(err_buf, err_cap, "on_complete cannot combine with wait_until_completed");
+        return 1;
+    }
+    if (M == 0 || D == 0 || (D & 1) != 0 || D > (UINT32_MAX / 3)) {
+        snprintf(err_buf, err_cap, "amp qkv bwd requires even D > 0");
+        return 2;
+    }
+    if ((dq_offset & 3) != 0 || (dk_offset & 3) != 0 || (dv_offset & 3) != 0 ||
+        (buf_x_f16_ptr && (x_offset & 3) != 0) ||
+        (buf_wqkv_t_f16_ptr && (wqkv_offset & 3) != 0) ||
+        (buf_dx_f16_ptr && (dx_offset & 3) != 0) ||
+        (buf_dwq_f32_ptr && (dwq_offset & 3) != 0) ||
+        (buf_dwk_f32_ptr && (dwk_offset & 3) != 0) ||
+        (buf_dwv_f32_ptr && (dwv_offset & 3) != 0) ||
+        (buf_dbq_f32_ptr && (dbq_offset & 3) != 0) ||
+        (buf_dbk_f32_ptr && (dbk_offset & 3) != 0) ||
+        (buf_dbv_f32_ptr && (dbv_offset & 3) != 0)) {
+        snprintf(err_buf, err_cap, "amp qkv bwd requires 4B aligned offsets");
+        return 2;
+    }
+
+    @autoreleasepool {
+        BellowsMetalState *state = (__bridge BellowsMetalState *)ctx_ptr;
+        if (!MPSSupportsMTLDevice(state.device)) {
+            snprintf(err_buf, err_cap, "MPS not supported");
+            return 7;
+        }
+        id<MTLBuffer> bufDQ = (__bridge id<MTLBuffer>)buf_dq_f16_ptr;
+        id<MTLBuffer> bufDK = (__bridge id<MTLBuffer>)buf_dk_f16_ptr;
+        id<MTLBuffer> bufDV = (__bridge id<MTLBuffer>)buf_dv_f16_ptr;
+        id<MTLBuffer> bufX = buf_x_f16_ptr ? (__bridge id<MTLBuffer>)buf_x_f16_ptr : nil;
+        id<MTLBuffer> bufWqkv = buf_wqkv_t_f16_ptr ? (__bridge id<MTLBuffer>)buf_wqkv_t_f16_ptr : nil;
+        id<MTLBuffer> bufDX = buf_dx_f16_ptr ? (__bridge id<MTLBuffer>)buf_dx_f16_ptr : nil;
+        id<MTLBuffer> bufDWq = buf_dwq_f32_ptr ? (__bridge id<MTLBuffer>)buf_dwq_f32_ptr : nil;
+        id<MTLBuffer> bufDWk = buf_dwk_f32_ptr ? (__bridge id<MTLBuffer>)buf_dwk_f32_ptr : nil;
+        id<MTLBuffer> bufDWv = buf_dwv_f32_ptr ? (__bridge id<MTLBuffer>)buf_dwv_f32_ptr : nil;
+        id<MTLBuffer> bufDBq = buf_dbq_f32_ptr ? (__bridge id<MTLBuffer>)buf_dbq_f32_ptr : nil;
+        id<MTLBuffer> bufDBk = buf_dbk_f32_ptr ? (__bridge id<MTLBuffer>)buf_dbk_f32_ptr : nil;
+        id<MTLBuffer> bufDBv = buf_dbv_f32_ptr ? (__bridge id<MTLBuffer>)buf_dbv_f32_ptr : nil;
+
+        uint64_t dev_id = state.device.registryID;
+        if (bufDQ.device.registryID != dev_id || bufDK.device.registryID != dev_id ||
+            bufDV.device.registryID != dev_id ||
+            (bufX && bufX.device.registryID != dev_id) ||
+            (bufWqkv && bufWqkv.device.registryID != dev_id) ||
+            (bufDX && bufDX.device.registryID != dev_id) ||
+            (bufDWq && bufDWq.device.registryID != dev_id) ||
+            (bufDWk && bufDWk.device.registryID != dev_id) ||
+            (bufDWv && bufDWv.device.registryID != dev_id) ||
+            (bufDBq && bufDBq.device.registryID != dev_id) ||
+            (bufDBk && bufDBk.device.registryID != dev_id) ||
+            (bufDBv && bufDBv.device.registryID != dev_id)) {
+            snprintf(err_buf, err_cap, "amp qkv bwd MTLBuffer device mismatch");
+            return 5;
+        }
+
+        uint64_t md = 0, dd = 0, act_bytes = 0, w_bytes = 0, wqkv_bytes = 0, qkv_bytes = 0, b_bytes = 0;
+        if (!checked_mul_u64((uint64_t)M, (uint64_t)D, &md) ||
+            !checked_mul_u64((uint64_t)D, (uint64_t)D, &dd) ||
+            !checked_mul_u64(md, 2, &act_bytes) ||
+            !checked_mul_u64(dd, 4, &w_bytes) ||
+            !checked_mul_u64(dd, 6, &wqkv_bytes) ||
+            !checked_mul_u64(md, 6, &qkv_bytes) ||
+            !checked_mul_u64((uint64_t)D, 4, &b_bytes)) {
+            snprintf(err_buf, err_cap, "amp qkv bwd size overflow");
+            return 6;
+        }
+        if (dq_offset > (uint64_t)bufDQ.length || act_bytes > (uint64_t)bufDQ.length - dq_offset ||
+            dk_offset > (uint64_t)bufDK.length || act_bytes > (uint64_t)bufDK.length - dk_offset ||
+            dv_offset > (uint64_t)bufDV.length || act_bytes > (uint64_t)bufDV.length - dv_offset ||
+            (bufX && (x_offset > (uint64_t)bufX.length || act_bytes > (uint64_t)bufX.length - x_offset)) ||
+            (bufWqkv && (wqkv_offset > (uint64_t)bufWqkv.length || wqkv_bytes > (uint64_t)bufWqkv.length - wqkv_offset)) ||
+            (bufDX && (dx_offset > (uint64_t)bufDX.length || act_bytes > (uint64_t)bufDX.length - dx_offset)) ||
+            (bufDWq && (dwq_offset > (uint64_t)bufDWq.length || w_bytes > (uint64_t)bufDWq.length - dwq_offset)) ||
+            (bufDWk && (dwk_offset > (uint64_t)bufDWk.length || w_bytes > (uint64_t)bufDWk.length - dwk_offset)) ||
+            (bufDWv && (dwv_offset > (uint64_t)bufDWv.length || w_bytes > (uint64_t)bufDWv.length - dwv_offset)) ||
+            (bufDBq && (dbq_offset > (uint64_t)bufDBq.length || b_bytes > (uint64_t)bufDBq.length - dbq_offset)) ||
+            (bufDBk && (dbk_offset > (uint64_t)bufDBk.length || b_bytes > (uint64_t)bufDBk.length - dbk_offset)) ||
+            (bufDBv && (dbv_offset > (uint64_t)bufDBv.length || b_bytes > (uint64_t)bufDBv.length - dbv_offset))) {
+            snprintf(err_buf, err_cap, "amp qkv bwd MTLBuffer bounds exceeded");
+            return 6;
+        }
+
+        id<MTLCommandBuffer> cb = [state.queue commandBuffer];
+        if (!cb) {
+            snprintf(err_buf, err_cap, "failed creating MTLCommandBuffer");
+            return -4;
+        }
+
+        // 1. Single fused dX = dQKV [M, 3*D] @ W_qkv_T [3*D, D] (NN, 21.1 TF/s!)
+        if (bufDX) {
+            id<MTLBuffer> bufDQKV = ensure_scratch_f16_a(state, (size_t)qkv_bytes);
+            if (!bufDQKV) {
+                snprintf(err_buf, err_cap, "failed allocating scratchF16A for dQKV");
+                return -3;
+            }
+            uint32_t aligned = ((D & 3) == 0 && (dq_offset & 7) == 0 && (dk_offset & 7) == 0 && (dv_offset & 7) == 0) ? 1u : 0u;
+            MetalT4QkvParams qp = { M, D, 0, aligned };
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:state.pipelines[@"t4_concat_dqkv_f16_w64"]];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:0];
+            [enc setBuffer:bufDQ offset:(NSUInteger)dq_offset atIndex:1];
+            [enc setBuffer:bufDK offset:(NSUInteger)dk_offset atIndex:2];
+            [enc setBuffer:bufDV offset:(NSUInteger)dv_offset atIndex:3];
+            [enc setBuffer:bufDQKV offset:0 atIndex:4];
+            uint64_t vecs = (md + 3) / 4;
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((vecs + 255) / 256), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+
+            uint32_t d3 = 3 * D;
+            MPSMatrixDescriptor *dG = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                            columns:d3
+                                                                           rowBytes:(NSUInteger)d3 * 2
+                                                                           dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *dW = [MPSMatrixDescriptor matrixDescriptorWithRows:d3
+                                                                            columns:D
+                                                                           rowBytes:(NSUInteger)D * 2
+                                                                           dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *dDX = [MPSMatrixDescriptor matrixDescriptorWithRows:M
+                                                                             columns:D
+                                                                            rowBytes:(NSUInteger)D * 2
+                                                                            dataType:MPSDataTypeFloat16];
+            MPSMatrix *mG = [[MPSMatrix alloc] initWithBuffer:bufDQKV offset:0 descriptor:dG];
+            MPSMatrix *mW = [[MPSMatrix alloc] initWithBuffer:bufWqkv offset:(NSUInteger)wqkv_offset descriptor:dW];
+            MPSMatrix *mDX = [[MPSMatrix alloc] initWithBuffer:bufDX offset:(NSUInteger)dx_offset descriptor:dDX];
+            MPSMatrixMultiplication *op = get_or_create_mps_op(state, NO, NO, M, D, d3);
+            if (!mG || !mW || !mDX || !op) {
+                snprintf(err_buf, err_cap, "failed creating AMP QKV dX MPS op");
+                return -2;
+            }
+            [op encodeToCommandBuffer:cb leftMatrix:mG rightMatrix:mW resultMatrix:mDX];
+        }
+
+        // 2. Three batched Split-K MPS_F16 dW GEMMs -> FP32 (19.0 TF/s each!)
+        uint32_t sk_out = 1;
+        if (bufDWq) {
+            int32_t rc = encode_t4_dw_f16_to_f32(state, cb, M, D, D, bufX, x_offset, bufDQ, dq_offset, bufDWq, dwq_offset, &sk_out, err_buf, err_cap);
+            if (rc != 0) return rc;
+        }
+        if (bufDWk) {
+            int32_t rc = encode_t4_dw_f16_to_f32(state, cb, M, D, D, bufX, x_offset, bufDK, dk_offset, bufDWk, dwk_offset, &sk_out, err_buf, err_cap);
+            if (rc != 0) return rc;
+        }
+        if (bufDWv) {
+            int32_t rc = encode_t4_dw_f16_to_f32(state, cb, M, D, D, bufX, x_offset, bufDV, dv_offset, bufDWv, dwv_offset, &sk_out, err_buf, err_cap);
+            if (rc != 0) return rc;
+        }
+
+        // 3. Three FP16->FP32 bias grads
+        if (bufDBq) {
+            int32_t rc = encode_t4_bias_grad_f16(state, cb, M, D, bufDQ, dq_offset, bufDBq, dbq_offset, err_buf, err_cap);
+            if (rc != 0) return rc;
+        }
+        if (bufDBk) {
+            int32_t rc = encode_t4_bias_grad_f16(state, cb, M, D, bufDK, dk_offset, bufDBk, dbk_offset, err_buf, err_cap);
+            if (rc != 0) return rc;
+        }
+        if (bufDBv) {
+            int32_t rc = encode_t4_bias_grad_f16(state, cb, M, D, bufDV, dv_offset, bufDBv, dbv_offset, err_buf, err_cap);
+            if (rc != 0) return rc;
+        }
+
+        BellowsMetalTracePreCommit tinfo = {
+            16, bufDX ? 1 : 0, (bufDWq || bufDWk || bufDWv) ? 1 : 0, M, D, 3 * D, sk_out,
+            (bufDBq || bufDBk || bufDBv) ? 1 : 0, 0, 0, 0, 0, 0,
+            0.0
+        };
+        return commit_and_track_cb(
+            state, cb, &tinfo, wait_until_completed, on_complete, on_complete_ctx,
+            "amp_qkv_bwd", err_buf, err_cap
         );
     }
 }

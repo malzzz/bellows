@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 use burn::module::{Module, Param};
 use burn::nn::loss::CrossEntropyLossConfig;
 use burn::nn::{Embedding, LayerNorm, LayerNormConfig, Linear};
-use burn::tensor::activation::{gelu, softmax};
-use burn::tensor::{Bool, Device, Gradients, Int, Tensor, TensorData};
+use burn::tensor::activation::softmax;
+use burn::tensor::{Bool, DType, Device, Gradients, Int, Tensor, TensorData};
 
 use crate::config::ModelConfig;
 use crate::metal_linear::{
-    MetalOpMode, attn_accel_mode, bellows_causal_attn_tensor, embedding_forward, linear_forward,
+    MetalOpMode, PrecisionMode, amp_linear_forward, amp_qkv_causal_attn_forward, attn_accel_mode,
+    bellows_causal_attn_tensor, embedding_forward, gelu_forward, layernorm_forward, linear_forward,
+    precision_mode,
 };
 use crate::rng::SeededRng;
 
@@ -96,6 +98,33 @@ impl CausalSelfAttention {
         let dh = self.d_head;
         debug_assert_eq!(d, h * dh);
 
+        if precision_mode() == PrecisionMode::AmpFp16 {
+            if matches!(dh, 16 | 32 | 64) {
+                let x_f16 = if x.dtype() == DType::F16 {
+                    x
+                } else {
+                    x.cast(DType::F16)
+                };
+                let ctx = amp_qkv_causal_attn_forward(&self.w_q, &self.w_k, &self.w_v, x_f16, h);
+                return amp_linear_forward(&self.w_o, ctx, false);
+            }
+            // Fallback for unusual head dims under AMP: run AMP QKV -> FP32 softmax (protecting
+            // -1e9 causal mask semantics) -> AMP output projection back to FP32 residual stream.
+            let q_lin = amp_linear_forward(&self.w_q, x.clone(), false);
+            let k_lin = amp_linear_forward(&self.w_k, x.clone(), false);
+            let v_lin = amp_linear_forward(&self.w_v, x, false);
+            let q = q_lin.reshape([b, t, h, dh]).swap_dims(1, 2);
+            let k = k_lin.reshape([b, t, h, dh]).swap_dims(1, 2);
+            let v = v_lin.reshape([b, t, h, dh]).swap_dims(1, 2);
+            let scale = 1.0_f32 / (dh as f32).sqrt();
+            let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale);
+            let mask = causal_mask.expand([b, h, t, t]);
+            let masked_scores = scores.mask_fill(mask, -1.0e9_f32);
+            let attn = softmax(masked_scores, 3);
+            let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, t, d]);
+            return amp_linear_forward(&self.w_o, ctx, false);
+        }
+
         let q_lin = linear_forward(&self.w_q, x.clone());
         let k_lin = linear_forward(&self.w_k, x.clone());
         let v_lin = linear_forward(&self.w_v, x);
@@ -132,7 +161,11 @@ pub struct Mlp {
 
 impl Mlp {
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let h = gelu(linear_forward(&self.fc1, x));
+        if precision_mode() == PrecisionMode::AmpFp16 {
+            let h = gelu_forward(amp_linear_forward(&self.fc1, x, true));
+            return amp_linear_forward(&self.fc2, h, false);
+        }
+        let h = gelu_forward(linear_forward(&self.fc1, x));
         linear_forward(&self.fc2, h)
     }
 }
@@ -146,9 +179,12 @@ pub struct TransformerBlock {
 }
 
 impl TransformerBlock {
-    pub fn forward(&self, x: Tensor<3>, causal_mask: Tensor<4, Bool>) -> Tensor<3> {
-        let h = x.clone() + self.attn.forward(self.ln1.forward(x), causal_mask);
-        h.clone() + self.mlp.forward(self.ln2.forward(h))
+    pub fn forward(&self, x: Tensor<3>, causal_mask: Tensor<4, Bool>, ln_eps: f32) -> Tensor<3> {
+        let is_amp = precision_mode() == PrecisionMode::AmpFp16;
+        let ln1_out = layernorm_forward(&self.ln1, x.clone(), ln_eps, is_amp);
+        let h = x + self.attn.forward(ln1_out, causal_mask);
+        let ln2_out = layernorm_forward(&self.ln2, h.clone(), ln_eps, is_amp);
+        h + self.mlp.forward(ln2_out)
     }
 }
 
@@ -565,12 +601,16 @@ impl CausalLm {
         let pos_h = self.pos_emb.forward(cache.pos_ids_for(t));
         let mut x = tok_h + pos_h;
 
+        let ln_eps = self.config.ln_eps as f32;
         let mask = cache.mask_for(t);
         for block in &self.blocks {
-            x = block.forward(x, mask.clone());
+            x = block.forward(x, mask.clone(), ln_eps);
         }
 
-        let x = self.ln_f.forward(x);
+        // Keep final LayerNorm (ln_f), lm_head logits, and CrossEntropyLoss strictly in FP32
+        // to protect log-softmax probabilities from FP16 logit quantization (lm_head is ~1%
+        // of total linear FLOPs at V=256).
+        let x = layernorm_forward(&self.ln_f, x, ln_eps, false);
         linear_forward(&self.lm_head, x)
     }
 

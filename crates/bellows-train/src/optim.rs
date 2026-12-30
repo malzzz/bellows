@@ -32,6 +32,137 @@ pub struct HostAdamState {
     pub moment_2: HostTensor,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GradScalerConfig {
+    pub enabled: bool,
+    pub dynamic: bool,
+    pub init_scale: f32,
+    pub growth_factor: f32,
+    pub backoff_factor: f32,
+    pub growth_interval: usize,
+    pub min_scale: f32,
+    pub max_scale: f32,
+}
+
+impl Default for GradScalerConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl GradScalerConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            dynamic: false,
+            init_scale: 1.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 200,
+            min_scale: 1.0,
+            max_scale: 65536.0,
+        }
+    }
+
+    /// Dynamic power-of-2 loss scaler tuned for AMP FP16 training on Vega II.
+    pub fn amp_default() -> Self {
+        Self {
+            enabled: true,
+            dynamic: true,
+            init_scale: 1024.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 200,
+            min_scale: 1.0,
+            max_scale: 65536.0,
+        }
+    }
+
+    pub fn fixed(scale: f32) -> Result<Self, String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!(
+                "fixed loss scale must be finite and > 0, got {scale}"
+            ));
+        }
+        Ok(Self {
+            enabled: true,
+            dynamic: false,
+            init_scale: scale,
+            growth_factor: 1.0,
+            backoff_factor: 1.0,
+            growth_interval: usize::MAX,
+            min_scale: scale,
+            max_scale: scale,
+        })
+    }
+
+    /// Parse `--loss-scale <off|dynamic|fixed:N>` with optional overrides.
+    pub fn from_cli(
+        spec: Option<&str>,
+        amp_enabled: bool,
+        init_scale_override: Option<f32>,
+        growth_interval_override: Option<usize>,
+    ) -> Result<Self, String> {
+        let mut cfg = match spec.map(|s| s.trim().to_ascii_lowercase()) {
+            None => {
+                if amp_enabled {
+                    Self::amp_default()
+                } else {
+                    Self::disabled()
+                }
+            }
+            Some(ref s) if s == "off" || s == "none" || s == "0" => Self::disabled(),
+            Some(ref s) if s == "dynamic" || s == "auto" => Self::amp_default(),
+            Some(ref s) if s.starts_with("fixed:") => {
+                let val_str = s.trim_start_matches("fixed:");
+                let scale: f32 = val_str
+                    .parse()
+                    .map_err(|_| format!("invalid fixed loss scale `{s}`"))?;
+                Self::fixed(scale)?
+            }
+            Some(other) => {
+                return Err(format!(
+                    "invalid --loss-scale `{other}`; expected off, dynamic, or fixed:<N>"
+                ));
+            }
+        };
+        if let Some(s) = init_scale_override {
+            if !s.is_finite() || s <= 0.0 {
+                return Err(format!("--init-loss-scale must be finite and > 0, got {s}"));
+            }
+            cfg.init_scale = s;
+            if cfg.max_scale < s {
+                cfg.max_scale = s;
+            }
+            if cfg.min_scale > s {
+                cfg.min_scale = s;
+            }
+        }
+        if let Some(gi) = growth_interval_override {
+            if gi == 0 {
+                return Err("--loss-scale-growth-interval must be >= 1".into());
+            }
+            cfg.growth_interval = gi;
+        }
+        Ok(cfg)
+    }
+
+    pub fn initial_state(&self) -> GradScalerState {
+        GradScalerState {
+            scale: if self.enabled { self.init_scale } else { 1.0 },
+            growth_tracker: 0,
+            overflow_steps: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GradScalerState {
+    pub scale: f32,
+    pub growth_tracker: usize,
+    pub overflow_steps: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct StepStats {
     pub loss: f32,
@@ -39,16 +170,22 @@ pub struct StepStats {
     pub clip_scale: f32,
     pub lr: f64,
     pub optimizer_step: usize,
+    pub loss_scale: f32,
+    pub skipped_overflow: bool,
 }
 
 /// Stock Burn `AdamW` driver with:
 /// - True global L2 gradient norm clipping across all trainable parameters on GPU.
+/// - Optional dynamic/fixed FP16 loss scaling (`GradScaler`) with overflow skip preserving
+///   master FP32 weights and AdamW moments bit-identically.
 /// - Explicit decoupled weight-decay exclusions (2D weights decayed; 1D norms/biases excluded).
 /// - Single 8-byte `[loss, total_sq_norm]` GPU->host diagnostic readback per step.
 /// - Explicit-device state residency & bit-exact checkpoint serialization (never calls `Device::default()`).
 pub struct GlobalClipAdamW {
     pub config: OptimConfig,
     pub step: usize,
+    pub scaler_config: GradScalerConfig,
+    pub scaler_state: GradScalerState,
     adamw_decay: AdamW,
     adamw_no_decay: AdamW,
     states: BTreeMap<String, ParamAdamState>,
@@ -56,6 +193,10 @@ pub struct GlobalClipAdamW {
 
 impl GlobalClipAdamW {
     pub fn new(config: &OptimConfig) -> Self {
+        Self::new_with_scaler(config, GradScalerConfig::disabled())
+    }
+
+    pub fn new_with_scaler(config: &OptimConfig, scaler_config: GradScalerConfig) -> Self {
         let adamw_decay = AdamWConfig::new()
             .with_beta_1(config.beta1)
             .with_beta_2(config.beta2)
@@ -68,12 +209,70 @@ impl GlobalClipAdamW {
             .with_epsilon(config.epsilon)
             .with_weight_decay(0.0)
             .build();
+        let scaler_state = scaler_config.initial_state();
         Self {
             config: config.clone(),
             step: 0,
+            scaler_config,
+            scaler_state,
             adamw_decay,
             adamw_no_decay,
             states: BTreeMap::new(),
+        }
+    }
+
+    pub fn current_loss_scale(&self) -> f32 {
+        if self.scaler_config.enabled {
+            self.scaler_state.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Scale `loss` before calling `.backward()`. No-op when `GradScaler` is disabled or scale == 1.0.
+    pub fn scale_loss(&self, loss: Tensor<1>) -> Tensor<1> {
+        let scale = self.current_loss_scale();
+        if self.scaler_config.enabled && scale != 1.0 {
+            loss.mul_scalar(scale)
+        } else {
+            loss
+        }
+    }
+
+    pub fn restore_scaler(
+        &mut self,
+        cfg: Option<GradScalerConfig>,
+        state: Option<GradScalerState>,
+    ) {
+        if let Some(c) = cfg {
+            self.scaler_config = c;
+        }
+        if let Some(s) = state {
+            self.scaler_state = s;
+        } else {
+            self.scaler_state = self.scaler_config.initial_state();
+        }
+    }
+
+    fn record_overflow_skip(&mut self) {
+        self.scaler_state.overflow_steps += 1;
+        self.scaler_state.growth_tracker = 0;
+        if self.scaler_config.dynamic {
+            self.scaler_state.scale = (self.scaler_state.scale * self.scaler_config.backoff_factor)
+                .max(self.scaler_config.min_scale);
+        }
+    }
+
+    fn record_clean_step(&mut self) {
+        self.step += 1;
+        if self.scaler_config.enabled && self.scaler_config.dynamic {
+            self.scaler_state.growth_tracker += 1;
+            if self.scaler_state.growth_tracker >= self.scaler_config.growth_interval {
+                self.scaler_state.growth_tracker = 0;
+                self.scaler_state.scale = (self.scaler_state.scale
+                    * self.scaler_config.growth_factor)
+                    .min(self.scaler_config.max_scale);
+            }
         }
     }
 
@@ -95,14 +294,21 @@ impl GlobalClipAdamW {
 
         let mut extracted: Vec<(String, ExtractedGrad)> = Vec::new();
         let mut total_sq_norm: Option<Tensor<1>> = None;
+        let used_scale = self.current_loss_scale();
+        let inv_scale = 1.0_f32 / used_scale;
+        let has_loss_scale = self.scaler_config.enabled && used_scale != 1.0;
 
-        // Pass 1: extract every parameter's gradient and accumulate squared L2 norm on GPU.
+        // Pass 1: extract every parameter's gradient and accumulate unscaled squared L2 norm on GPU.
         model.visit_named_params(|name, param| match param {
             ParamTensorRef::D1(p) => {
                 let g = p
                     .grad(grads)
                     .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
-                let sq = g.clone().square().sum();
+                let sq = if has_loss_scale {
+                    g.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    g.clone().square().sum()
+                };
                 total_sq_norm = Some(match total_sq_norm.take() {
                     Some(acc) => acc + sq,
                     None => sq,
@@ -113,7 +319,11 @@ impl GlobalClipAdamW {
                 let g = p
                     .grad(grads)
                     .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
-                let sq = g.clone().square().sum();
+                let sq = if has_loss_scale {
+                    g.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    g.clone().square().sum()
+                };
                 total_sq_norm = Some(match total_sq_norm.take() {
                     Some(acc) => acc + sq,
                     None => sq,
@@ -133,27 +343,37 @@ impl GlobalClipAdamW {
         if !loss_val.is_finite() {
             return Err(format!("non-finite loss detected: {loss_val}"));
         }
-        if !sq_norm_val.is_finite() || sq_norm_val < 0.0 {
+        let grad_overflow =
+            !sq_norm_val.is_finite() || sq_norm_val < 0.0 || !sq_norm_val.sqrt().is_finite();
+        if grad_overflow {
+            if self.scaler_config.enabled {
+                drop(extracted);
+                self.record_overflow_skip();
+                return Ok(StepStats {
+                    loss: loss_val,
+                    pre_clip_grad_norm: f32::INFINITY,
+                    clip_scale: 0.0,
+                    lr: self.config.lr,
+                    optimizer_step: self.step,
+                    loss_scale: used_scale,
+                    skipped_overflow: true,
+                });
+            }
             return Err(format!(
                 "invalid squared gradient norm detected: {sq_norm_val}"
             ));
         }
 
         let pre_clip_grad_norm = sq_norm_val.sqrt();
-        if !pre_clip_grad_norm.is_finite() {
-            return Err(format!(
-                "non-finite pre-clip gradient norm detected: {pre_clip_grad_norm}"
-            ));
-        }
-
         let max_norm = self.config.grad_clip_norm;
         let clip_scale = if max_norm > 0.0 && pre_clip_grad_norm > max_norm {
             max_norm / pre_clip_grad_norm
         } else {
             1.0_f32
         };
+        let effective_grad_scale = inv_scale * clip_scale;
 
-        // Pass 2: apply global clip scale + stock Burn AdamW update on GPU.
+        // Pass 2: apply combined unscale * clip multiplier + stock Burn AdamW update on GPU.
         let mut grad_iter = extracted.into_iter();
         let lr = self.config.lr;
         let decay_opt = &self.adamw_decay;
@@ -168,8 +388,8 @@ impl GlobalClipAdamW {
 
             match (param, g_enum) {
                 (ParamTensorMut::D1(p), ExtractedGrad::D1(mut g)) => {
-                    if cfg!(feature = "fusion") || clip_scale < 1.0 {
-                        g = g.mul_scalar(clip_scale);
+                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
+                        g = g.mul_scalar(effective_grad_scale);
                     }
                     let opt = if param_uses_weight_decay(&name, 1) {
                         decay_opt
@@ -190,8 +410,8 @@ impl GlobalClipAdamW {
                     *p = Param::initialized(id, w_new);
                 }
                 (ParamTensorMut::D2(p), ExtractedGrad::D2(mut g)) => {
-                    if cfg!(feature = "fusion") || clip_scale < 1.0 {
-                        g = g.mul_scalar(clip_scale);
+                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
+                        g = g.mul_scalar(effective_grad_scale);
                     }
                     let opt = if param_uses_weight_decay(&name, 2) {
                         decay_opt
@@ -216,13 +436,15 @@ impl GlobalClipAdamW {
         });
         assert!(grad_iter.next().is_none(), "leftover gradients after step");
 
-        self.step += 1;
+        self.record_clean_step();
         Ok(StepStats {
             loss: loss_val,
             pre_clip_grad_norm,
             clip_scale,
             lr,
             optimizer_step: self.step,
+            loss_scale: used_scale,
+            skipped_overflow: false,
         })
     }
 
@@ -246,6 +468,9 @@ impl GlobalClipAdamW {
 
         let mut extracted: Vec<(String, ExtractedGrad)> = Vec::new();
         let mut total_sq_norm: Option<Tensor<1>> = None;
+        let used_scale = self.current_loss_scale();
+        let inv_scale = 1.0_f32 / used_scale;
+        let has_loss_scale = self.scaler_config.enabled && used_scale != 1.0;
 
         // Pass 1: remove every parameter's gradient in deterministic order and accumulate sq norm.
         model.visit_named_params(|name, param| match param {
@@ -253,7 +478,11 @@ impl GlobalClipAdamW {
                 let g = p
                     .grad_remove(&mut grads)
                     .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
-                let sq = g.clone().square().sum();
+                let sq = if has_loss_scale {
+                    g.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    g.clone().square().sum()
+                };
                 total_sq_norm = Some(match total_sq_norm.take() {
                     Some(acc) => acc + sq,
                     None => sq,
@@ -264,7 +493,11 @@ impl GlobalClipAdamW {
                 let g = p
                     .grad_remove(&mut grads)
                     .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
-                let sq = g.clone().square().sum();
+                let sq = if has_loss_scale {
+                    g.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    g.clone().square().sum()
+                };
                 total_sq_norm = Some(match total_sq_norm.take() {
                     Some(acc) => acc + sq,
                     None => sq,
@@ -284,27 +517,42 @@ impl GlobalClipAdamW {
         if !loss_val.is_finite() {
             return Err(format!("non-finite loss detected: {loss_val}"));
         }
-        if !sq_norm_val.is_finite() || sq_norm_val < 0.0 {
+        let grad_overflow =
+            !sq_norm_val.is_finite() || sq_norm_val < 0.0 || !sq_norm_val.sqrt().is_finite();
+        if grad_overflow {
+            if self.scaler_config.enabled {
+                drop(extracted);
+                if flush_after_step {
+                    device
+                        .flush()
+                        .map_err(|e| format!("post-overflow flush failed: {e:?}"))?;
+                }
+                self.record_overflow_skip();
+                return Ok(StepStats {
+                    loss: loss_val,
+                    pre_clip_grad_norm: f32::INFINITY,
+                    clip_scale: 0.0,
+                    lr: self.config.lr,
+                    optimizer_step: self.step,
+                    loss_scale: used_scale,
+                    skipped_overflow: true,
+                });
+            }
             return Err(format!(
                 "invalid squared gradient norm detected: {sq_norm_val}"
             ));
         }
 
         let pre_clip_grad_norm = sq_norm_val.sqrt();
-        if !pre_clip_grad_norm.is_finite() {
-            return Err(format!(
-                "non-finite pre-clip gradient norm detected: {pre_clip_grad_norm}"
-            ));
-        }
-
         let max_norm = self.config.grad_clip_norm;
         let clip_scale = if max_norm > 0.0 && pre_clip_grad_norm > max_norm {
             max_norm / pre_clip_grad_norm
         } else {
             1.0_f32
         };
+        let effective_grad_scale = inv_scale * clip_scale;
 
-        // Pass 2: apply global clip scale + stock Burn AdamW update on GPU.
+        // Pass 2: apply combined unscale * clip multiplier + stock Burn AdamW update on GPU.
         let mut grad_iter = extracted.into_iter();
         let lr = self.config.lr;
         let decay_opt = &self.adamw_decay;
@@ -319,8 +567,8 @@ impl GlobalClipAdamW {
 
             match (param, g_enum) {
                 (ParamTensorMut::D1(p), ExtractedGrad::D1(mut g)) => {
-                    if cfg!(feature = "fusion") || clip_scale < 1.0 {
-                        g = g.mul_scalar(clip_scale);
+                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
+                        g = g.mul_scalar(effective_grad_scale);
                     }
                     let opt = if param_uses_weight_decay(&name, 1) {
                         decay_opt
@@ -341,8 +589,8 @@ impl GlobalClipAdamW {
                     *p = Param::initialized(id, w_new);
                 }
                 (ParamTensorMut::D2(p), ExtractedGrad::D2(mut g)) => {
-                    if cfg!(feature = "fusion") || clip_scale < 1.0 {
-                        g = g.mul_scalar(clip_scale);
+                    if cfg!(feature = "fusion") || effective_grad_scale != 1.0 {
+                        g = g.mul_scalar(effective_grad_scale);
                     }
                     let opt = if param_uses_weight_decay(&name, 2) {
                         decay_opt
@@ -373,13 +621,15 @@ impl GlobalClipAdamW {
                 .map_err(|e| format!("post-step device flush failed: {e:?}"))?;
         }
 
-        self.step += 1;
+        self.record_clean_step();
         Ok(StepStats {
             loss: loss_val,
             pre_clip_grad_norm,
             clip_scale,
             lr,
             optimizer_step: self.step,
+            loss_scale: used_scale,
+            skipped_overflow: false,
         })
     }
 
@@ -451,6 +701,9 @@ impl GlobalClipAdamW {
         let norm_t0 = Instant::now();
         let mut extracted: Vec<(String, ExtractedGrad)> = Vec::new();
         let mut total_sq_norm: Option<Tensor<1>> = None;
+        let used_scale = self.current_loss_scale();
+        let inv_scale = 1.0_f32 / used_scale;
+        let has_loss_scale = self.scaler_config.enabled && used_scale != 1.0;
 
         model.visit_named_params(|name, param| match param {
             ParamTensorRef::D1(p) => {
@@ -460,7 +713,11 @@ impl GlobalClipAdamW {
                     p.grad(grads_ref.expect("either grads_ref or grads_owned required"))
                 }
                 .unwrap_or_else(|| panic!("missing gradient for 1D parameter {name}"));
-                let sq = g.clone().square().sum();
+                let sq = if has_loss_scale {
+                    g.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    g.clone().square().sum()
+                };
                 total_sq_norm = Some(match total_sq_norm.take() {
                     Some(acc) => acc + sq,
                     None => sq,
@@ -474,7 +731,11 @@ impl GlobalClipAdamW {
                     p.grad(grads_ref.expect("either grads_ref or grads_owned required"))
                 }
                 .unwrap_or_else(|| panic!("missing gradient for 2D parameter {name}"));
-                let sq = g.clone().square().sum();
+                let sq = if has_loss_scale {
+                    g.clone().mul_scalar(inv_scale).square().sum()
+                } else {
+                    g.clone().square().sum()
+                };
                 total_sq_norm = Some(match total_sq_norm.take() {
                     Some(acc) => acc + sq,
                     None => sq,
@@ -494,33 +755,67 @@ impl GlobalClipAdamW {
         if !loss_val.is_finite() {
             return Err(format!("non-finite loss detected: {loss_val}"));
         }
-        if !sq_norm_val.is_finite() || sq_norm_val < 0.0 {
+        let global_norm_ms = norm_t0.elapsed().as_secs_f64() * 1000.0;
+        let clip_fused_into_adamw = cfg!(feature = "fusion");
+
+        let grad_overflow =
+            !sq_norm_val.is_finite() || sq_norm_val < 0.0 || !sq_norm_val.sqrt().is_finite();
+        if grad_overflow {
+            if self.scaler_config.enabled {
+                drop(extracted);
+                if flush_after_step {
+                    device
+                        .flush()
+                        .map_err(|e| format!("post-overflow flush failed: {e:?}"))?;
+                }
+                device
+                    .sync()
+                    .map_err(|e| format!("post-overflow sync failed: {e:?}"))?;
+                self.record_overflow_skip();
+                return Ok((
+                    StepStats {
+                        loss: loss_val,
+                        pre_clip_grad_norm: f32::INFINITY,
+                        clip_scale: 0.0,
+                        lr: self.config.lr,
+                        optimizer_step: self.step,
+                        loss_scale: used_scale,
+                        skipped_overflow: true,
+                    },
+                    PhasedOptimTiming {
+                        global_norm_ms,
+                        clip_scale_ms: 0.0,
+                        global_norm_clip_ms: global_norm_ms,
+                        adamw_ms: 0.0,
+                        clip_fused_into_adamw,
+                    },
+                ));
+            }
             return Err(format!(
                 "invalid squared gradient norm detected: {sq_norm_val}"
             ));
         }
+
         let pre_clip_grad_norm = sq_norm_val.sqrt();
-        if !pre_clip_grad_norm.is_finite() {
-            return Err(format!(
-                "non-finite pre-clip gradient norm detected: {pre_clip_grad_norm}"
-            ));
-        }
         let max_norm = self.config.grad_clip_norm;
         let clip_scale = if max_norm > 0.0 && pre_clip_grad_norm > max_norm {
             max_norm / pre_clip_grad_norm
         } else {
             1.0_f32
         };
-        let global_norm_ms = norm_t0.elapsed().as_secs_f64() * 1000.0;
+        let effective_grad_scale = inv_scale * clip_scale;
 
-        let clip_fused_into_adamw = cfg!(feature = "fusion");
-        let (extracted, clip_scale_ms) = if !clip_fused_into_adamw && clip_scale < 1.0 {
+        let (extracted, clip_scale_ms) = if !clip_fused_into_adamw && effective_grad_scale != 1.0 {
             let clip_t0 = Instant::now();
             let scaled: Vec<(String, ExtractedGrad)> = extracted
                 .into_iter()
                 .map(|(name, g)| match g {
-                    ExtractedGrad::D1(t) => (name, ExtractedGrad::D1(t.mul_scalar(clip_scale))),
-                    ExtractedGrad::D2(t) => (name, ExtractedGrad::D2(t.mul_scalar(clip_scale))),
+                    ExtractedGrad::D1(t) => {
+                        (name, ExtractedGrad::D1(t.mul_scalar(effective_grad_scale)))
+                    }
+                    ExtractedGrad::D2(t) => {
+                        (name, ExtractedGrad::D2(t.mul_scalar(effective_grad_scale)))
+                    }
                 })
                 .collect();
             device
@@ -549,7 +844,7 @@ impl GlobalClipAdamW {
             match (param, g_enum) {
                 (ParamTensorMut::D1(p), ExtractedGrad::D1(mut g)) => {
                     if clip_fused_into_adamw {
-                        g = g.mul_scalar(clip_scale);
+                        g = g.mul_scalar(effective_grad_scale);
                     }
                     let opt = if param_uses_weight_decay(&name, 1) {
                         decay_opt
@@ -571,7 +866,7 @@ impl GlobalClipAdamW {
                 }
                 (ParamTensorMut::D2(p), ExtractedGrad::D2(mut g)) => {
                     if clip_fused_into_adamw {
-                        g = g.mul_scalar(clip_scale);
+                        g = g.mul_scalar(effective_grad_scale);
                     }
                     let opt = if param_uses_weight_decay(&name, 2) {
                         decay_opt
@@ -605,7 +900,7 @@ impl GlobalClipAdamW {
             .map_err(|e| format!("post-adamw sync failed: {e:?}"))?;
         let adamw_ms = adamw_t0.elapsed().as_secs_f64() * 1000.0;
 
-        self.step += 1;
+        self.record_clean_step();
         Ok((
             StepStats {
                 loss: loss_val,
@@ -613,6 +908,8 @@ impl GlobalClipAdamW {
                 clip_scale,
                 lr,
                 optimizer_step: self.step,
+                loss_scale: used_scale,
+                skipped_overflow: false,
             },
             PhasedOptimTiming {
                 global_norm_ms,

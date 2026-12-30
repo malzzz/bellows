@@ -7,8 +7,10 @@ use bellows_train::metal_linear::{
 };
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
 use bellows_train::metal_linear::{
-    linear_accel_stats, reset_linear_accel_stats, wgpu_metal_async_error_count,
-    wgpu_metal_audit_t5_pipelines,
+    PrecisionMode, bellows_amp_linear_tensor, bellows_amp_qkv_attn_tensor, bellows_gelu_tensor,
+    bellows_layernorm_tensor, linear_accel_stats, reset_linear_accel_stats, set_gelu_accel_mode,
+    set_ln_accel_mode, set_precision_mode, wgpu_metal_async_error_count,
+    wgpu_metal_audit_t4_pipelines, wgpu_metal_audit_t5_pipelines,
 };
 use bellows_train::telemetry::make_flex_device;
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
@@ -2262,4 +2264,1405 @@ fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
         }
         std::thread::yield_now();
     }
+}
+
+/// Comprehensive GPU verification of all 43 T4 Metal pipelines (PSO `th_max >= 512`, wave64),
+/// fused LayerNorm (FP32 & FP16), fused GELU (FP32 & FP16), FP16-IO/FP32-internal Causal Attn
+/// (DH=16/32/64, odd T, extreme logits, exact 0.0 causality), AMP Linear (transposed W_T, Split-K
+/// dW, frozen subsets, odd-dim fallback), Fused AMP QKV+Attn, and live GPU GradScaler overflow
+/// injection & recovery on Vega II (`DiscreteGpu(0)`).
+///
+/// Run sequentially under `tools/bellows-gpu-run` with `MTL_DEBUG_LAYER=1` and
+/// `MTL_SHADER_VALIDATION=1`.
+#[test]
+#[ignore]
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+fn test_t4_mixed_precision_ops_and_pso_audit_on_vega() {
+    use bellows_train::config::{ModelConfig, OptimConfig};
+    use bellows_train::data::TrainSampler;
+    use bellows_train::model::{CausalLm, CausalRuntimeCache};
+    use bellows_train::optim::{GlobalClipAdamW, GradScalerConfig};
+    use bellows_train::telemetry::make_wgpu_device;
+    use burn::tensor::DType;
+
+    let device = make_wgpu_device(0);
+    let flex = make_flex_device();
+
+    // 1. Audit ALL 43 T4 Metal compute pipelines: every PSO must be wave64 and th_max >= 512.
+    let audit = wgpu_metal_audit_t4_pipelines(0).expect("audit_t4_pipelines");
+    assert_eq!(audit.len(), 43, "expected 43 T4 pipelines");
+    for (name, th_max, th_width) in &audit {
+        eprintln!("  [t4-pso] {name:40} th_max={th_max:4} th_width={th_width}");
+        assert_eq!(
+            *th_width, 64,
+            "pipeline {name} expected wave64, got {th_width}"
+        );
+        assert!(
+            *th_max >= 512,
+            "pipeline {name} spilled registers: th_max={th_max} < 512"
+        );
+    }
+    eprintln!("[t4-test] 1/7 PSO audit PASSED (43/43 pipelines wave64, th_max>=512)");
+
+    let mut rng = DetRng::new(0x7404_9001);
+
+    // 2. Metal LayerNorm (FP32->FP32 and FP32->FP16, aligned D=512 & odd D=131, with/without beta,
+    //    and frozen parent subsets).
+    for &(m, d, out_f16, with_beta) in &[
+        (128usize, 512usize, false, true),
+        (128, 512, true, true),
+        (17, 131, false, true),
+        (17, 131, true, false),
+    ] {
+        let xv = rng.fill_vec(m * d, 1.5);
+        let gv = rng
+            .fill_vec(d, 0.5)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>();
+        let bv = rng.fill_vec(d, 0.2);
+        let dyv = rng.fill_vec(m * d, 0.4);
+
+        let xr = Tensor::<2>::from_data(TensorData::new(xv.clone(), [m, d]), &flex).require_grad();
+        let gr = Tensor::<1>::from_data(TensorData::new(gv.clone(), [d]), &flex).require_grad();
+        let br = with_beta.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bv.clone(), [d]), &flex).require_grad()
+        });
+        let dyr = Tensor::<2>::from_data(TensorData::new(dyv.clone(), [m, d]), &flex);
+        let mean_r = xr.clone().mean_dim(1);
+        let centered_r = xr.clone() - mean_r;
+        let var_r = centered_r.clone().square().mean_dim(1);
+        let mut yr = centered_r / (var_r + 1e-5_f32).sqrt() * gr.clone().unsqueeze_dim::<2>(0);
+        if let Some(ref b) = br {
+            yr = yr + b.clone().unsqueeze_dim::<2>(0);
+        }
+        let gsr = (yr.clone() * dyr).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe = Tensor::<2>::from_data(TensorData::new(xv, [m, d]), &device).require_grad();
+        let ge = Tensor::<1>::from_data(TensorData::new(gv, [d]), &device).require_grad();
+        let be = with_beta
+            .then(|| Tensor::<1>::from_data(TensorData::new(bv, [d]), &device).require_grad());
+        let dye = Tensor::<2>::from_data(TensorData::new(dyv, [m, d]), &device);
+        let dye_in = if out_f16 { dye.cast(DType::F16) } else { dye };
+        let ye = bellows_layernorm_tensor(xe.clone(), ge.clone(), be.clone(), 1e-5, out_f16);
+        assert_eq!(ye.dtype(), if out_f16 { DType::F16 } else { DType::F32 });
+        let gse = (ye.clone() * dye_in).cast(DType::F32).sum().backward();
+        device.sync().expect("sync metal ln");
+
+        let stats = linear_accel_stats();
+        assert_eq!(
+            stats.metal_ln_fwd, 1,
+            "LN ({m}x{d}, f16={out_f16}): {stats:?}"
+        );
+        assert_eq!(
+            stats.metal_ln_bwd, 1,
+            "LN ({m}x{d}, f16={out_f16}): {stats:?}"
+        );
+        assert_eq!(stats.t4_op_fallbacks, 0, "LN fallback: {stats:?}");
+
+        let tol = if out_f16 { 5e-3 } else { 2e-5 };
+        let (_, y_rel) = rel_l2_diff(&to_vec_f32(&ye.cast(DType::F32)), &to_vec_f32(&yr));
+        let (_, dx_rel) = rel_l2_diff(
+            &to_vec_f32(&xe.grad(&gse).unwrap()),
+            &to_vec_f32(&xr.grad(&gsr).unwrap()),
+        );
+        let (_, dg_rel) = rel_l2_diff(
+            &to_vec_f32(&ge.grad(&gse).unwrap()),
+            &to_vec_f32(&gr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            y_rel < tol && dx_rel < tol && dg_rel < tol,
+            "LN ({m}x{d}, f16={out_f16}, beta={with_beta}) mismatch: y={y_rel:.2e} dx={dx_rel:.2e} dg={dg_rel:.2e}"
+        );
+        if with_beta {
+            let (_, db_rel) = rel_l2_diff(
+                &to_vec_f32(&be.unwrap().grad(&gse).unwrap()),
+                &to_vec_f32(&br.unwrap().grad(&gsr).unwrap()),
+            );
+            assert!(db_rel < tol, "LN db mismatch: {db_rel:.2e}");
+        }
+    }
+    eprintln!("[t4-test] 2/7 Metal LayerNorm PASSED");
+
+    // 3. Metal GELU (FP32 and FP16, aligned 4096 and odd 1027).
+    for &(n, is_f16) in &[
+        (4096usize, false),
+        (4096, true),
+        (1027, false),
+        (1027, true),
+    ] {
+        let xv = rng.fill_vec(n, 4.0);
+        let dyv = rng.fill_vec(n, 0.5);
+
+        let xr = Tensor::<1>::from_data(TensorData::new(xv.clone(), [n]), &flex).require_grad();
+        let dyr = Tensor::<1>::from_data(TensorData::new(dyv.clone(), [n]), &flex);
+        let yr = gelu(xr.clone());
+        let gsr = (yr.clone() * dyr).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe_base = Tensor::<1>::from_data(TensorData::new(xv, [n]), &device);
+        let xe = if is_f16 {
+            xe_base.cast(DType::F16).require_grad()
+        } else {
+            xe_base.require_grad()
+        };
+        let dye_base = Tensor::<1>::from_data(TensorData::new(dyv, [n]), &device);
+        let dye = if is_f16 {
+            dye_base.cast(DType::F16)
+        } else {
+            dye_base
+        };
+        let ye = bellows_gelu_tensor(xe.clone());
+        assert_eq!(ye.dtype(), if is_f16 { DType::F16 } else { DType::F32 });
+        let gse = (ye.clone() * dye).cast(DType::F32).sum().backward();
+        device.sync().expect("sync metal gelu");
+
+        let stats = linear_accel_stats();
+        assert_eq!(
+            stats.metal_gelu_fwd, 1,
+            "GELU ({n}, f16={is_f16}): {stats:?}"
+        );
+        assert_eq!(
+            stats.metal_gelu_bwd, 1,
+            "GELU ({n}, f16={is_f16}): {stats:?}"
+        );
+        assert_eq!(stats.t4_op_fallbacks, 0, "{stats:?}");
+
+        let tol = if is_f16 { 5e-3 } else { 2e-5 };
+        let (_, y_rel) = rel_l2_diff(&to_vec_f32(&ye.cast(DType::F32)), &to_vec_f32(&yr));
+        let (_, dx_rel) = rel_l2_diff(
+            &to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&xr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            y_rel < tol && dx_rel < tol,
+            "GELU ({n}, f16={is_f16}) mismatch: y={y_rel:.2e} dx={dx_rel:.2e}"
+        );
+    }
+    eprintln!("[t4-test] 3/7 Metal GELU PASSED");
+
+    // 4. FP16-IO / FP32-internal Causal Self-Attention (DH=16/32/64, odd T=1/13/128/257, extreme logits,
+    //    and exact 0.0 causality leakage).
+    for &(b, t, h, dh, scale) in &[
+        (2usize, 1usize, 2usize, 16usize, 1.0_f32),
+        (2, 13, 4, 16, 1.0),
+        (2, 128, 4, 32, 1.0),
+        (1, 257, 2, 64, 1.0),
+        (2, 33, 2, 32, 8.0), // extreme Q/K magnitudes -> large pre-softmax logits
+    ] {
+        let d = h * dh;
+        let qv = rng.fill_vec(b * t * d, scale);
+        let kv = rng.fill_vec(b * t * d, scale);
+        let vv = rng.fill_vec(b * t * d, 1.0);
+        let dov = rng.fill_vec(b * t * d, 0.5);
+
+        let qr =
+            Tensor::<3>::from_data(TensorData::new(qv.clone(), [b, t, d]), &flex).require_grad();
+        let kr =
+            Tensor::<3>::from_data(TensorData::new(kv.clone(), [b, t, d]), &flex).require_grad();
+        let vr =
+            Tensor::<3>::from_data(TensorData::new(vv.clone(), [b, t, d]), &flex).require_grad();
+        let dor = Tensor::<3>::from_data(TensorData::new(dov.clone(), [b, t, d]), &flex);
+        let or = stock_causal_attn_ref(qr.clone(), kr.clone(), vr.clone(), h);
+        let gsr = (or.clone() * dor).sum().backward();
+
+        reset_linear_accel_stats();
+        let qe = Tensor::<3>::from_data(TensorData::new(qv, [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ke = Tensor::<3>::from_data(TensorData::new(kv, [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ve = Tensor::<3>::from_data(TensorData::new(vv, [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let doe = Tensor::<3>::from_data(TensorData::new(dov, [b, t, d]), &device).cast(DType::F16);
+        let oe = bellows_causal_attn_tensor(qe.clone(), ke.clone(), ve.clone(), h);
+        assert_eq!(oe.dtype(), DType::F16);
+        let gse = (oe.clone() * doe).cast(DType::F32).sum().backward();
+        device.sync().expect("sync attn f16");
+
+        let stats = linear_accel_stats();
+        assert_eq!(
+            stats.metal_attn_f16_fwd, 1,
+            "attn16 ({b},{t},{h},{dh}): {stats:?}"
+        );
+        assert_eq!(
+            stats.metal_attn_f16_bwd, 1,
+            "attn16 ({b},{t},{h},{dh}): {stats:?}"
+        );
+        assert_eq!(stats.t4_op_fallbacks, 0, "{stats:?}");
+
+        let tol = if scale > 2.0 { 2e-2 } else { 5e-3 };
+        let (_, o_rel) = rel_l2_diff(&to_vec_f32(&oe.cast(DType::F32)), &to_vec_f32(&or));
+        let (_, dq_rel) = rel_l2_diff(
+            &to_vec_f32(&qe.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&qr.grad(&gsr).unwrap()),
+        );
+        let (_, dk_rel) = rel_l2_diff(
+            &to_vec_f32(&ke.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&kr.grad(&gsr).unwrap()),
+        );
+        let (_, dv_rel) = rel_l2_diff(
+            &to_vec_f32(&ve.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&vr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            o_rel < tol && dq_rel < tol && dk_rel < tol && dv_rel < tol,
+            "attn16 ({b},{t},{h},{dh}, s={scale}) mismatch: o={o_rel:.2e} dq={dq_rel:.2e} dk={dk_rel:.2e} dv={dv_rel:.2e}"
+        );
+    }
+    eprintln!("[t4-test] 4/7 FP16-IO Causal Attention PASSED");
+
+    // 5. AMP Linear: fc1 (transposed W_T_f16), fc2 (F16->F32), qkvo (Batched Split-K sk=8),
+    //    d128 (Batched Split-K sk=16), frozen parent subsets, and odd-dim clean fallback.
+    for &(m, d_in, d_out, x_f16, out_f16, with_bias) in &[
+        (64usize, 512usize, 2048usize, true, true, true), // fc1 W_T_f16
+        (64, 2048, 512, true, false, true),               // fc2 F16->F32
+        (1024, 512, 512, true, false, true),              // qkvo Split-K sk=8
+        (2048, 128, 512, true, true, false),              // d128 Split-K sk=16, no bias
+        (32, 64, 64, false, false, true),                 // F32->F32 through AMP
+    ] {
+        let xv = rng.fill_vec(m * d_in, 0.5);
+        let wv = rng.fill_vec(d_in * d_out, 0.05);
+        let bv = rng.fill_vec(d_out, 0.05);
+        let gv = rng.fill_vec(m * d_out, 0.1);
+
+        let xr =
+            Tensor::<2>::from_data(TensorData::new(xv.clone(), [m, d_in]), &flex).require_grad();
+        let wr = Tensor::<2>::from_data(TensorData::new(wv.clone(), [d_in, d_out]), &flex)
+            .require_grad();
+        let br = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bv.clone(), [d_out]), &flex).require_grad()
+        });
+        let gr = Tensor::<2>::from_data(TensorData::new(gv.clone(), [m, d_out]), &flex);
+        let yr = burn::tensor::module::linear(xr.clone(), wr.clone(), br.clone());
+        let gsr = (yr.clone() * gr).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe_base = Tensor::<2>::from_data(TensorData::new(xv, [m, d_in]), &device);
+        let xe = if x_f16 {
+            xe_base.cast(DType::F16).require_grad()
+        } else {
+            xe_base.require_grad()
+        };
+        let we = Tensor::<2>::from_data(TensorData::new(wv, [d_in, d_out]), &device).require_grad();
+        let be = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bv, [d_out]), &device).require_grad());
+        let ge_base = Tensor::<2>::from_data(TensorData::new(gv, [m, d_out]), &device);
+        let ge = if out_f16 {
+            ge_base.cast(DType::F16)
+        } else {
+            ge_base
+        };
+        let ye = bellows_amp_linear_tensor(xe.clone(), we.clone(), be.clone(), out_f16);
+        assert_eq!(ye.dtype(), if out_f16 { DType::F16 } else { DType::F32 });
+        let gse = (ye.clone() * ge).cast(DType::F32).sum().backward();
+        device.sync().expect("sync amp linear");
+
+        let stats = linear_accel_stats();
+        assert_eq!(
+            stats.amp_linear_fwd, 1,
+            "amp_lin ({m}x{d_in}x{d_out}): {stats:?}"
+        );
+        assert_eq!(
+            stats.amp_linear_bwd, 1,
+            "amp_lin ({m}x{d_in}x{d_out}): {stats:?}"
+        );
+        assert_eq!(stats.t4_op_fallbacks, 0, "{stats:?}");
+
+        let dw = we.grad(&gse).unwrap();
+        assert_eq!(dw.dtype(), DType::F32, "AMP dW must be strict FP32");
+        let (_, y_rel) = rel_l2_diff(&to_vec_f32(&ye.cast(DType::F32)), &to_vec_f32(&yr));
+        let (_, dx_rel) = rel_l2_diff(
+            &to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&xr.grad(&gsr).unwrap()),
+        );
+        let (_, dw_rel) = rel_l2_diff(&to_vec_f32(&dw), &to_vec_f32(&wr.grad(&gsr).unwrap()));
+        assert!(
+            y_rel < 5e-3 && dx_rel < 5e-3 && dw_rel < 5e-3,
+            "amp_lin ({m}x{d_in}x{d_out}) mismatch: y={y_rel:.2e} dx={dx_rel:.2e} dw={dw_rel:.2e}"
+        );
+        if with_bias {
+            let db = be.unwrap().grad(&gse).unwrap();
+            assert_eq!(db.dtype(), DType::F32, "AMP dB must be strict FP32");
+            let (_, db_rel) = rel_l2_diff(
+                &to_vec_f32(&db),
+                &to_vec_f32(&br.unwrap().grad(&gsr).unwrap()),
+            );
+            assert!(db_rel < 5e-3, "amp_lin dB mismatch: {db_rel:.2e}");
+        }
+    }
+
+    // 5b. Odd-dim AMP linear (131 -> 259) must cleanly fall back with 0 crashes.
+    {
+        let (m, d_in, d_out) = (17usize, 131usize, 259usize);
+        let xv = rng.fill_vec(m * d_in, 0.5);
+        let wv = rng.fill_vec(d_in * d_out, 0.05);
+        let gv = rng.fill_vec(m * d_out, 0.1);
+        let xr =
+            Tensor::<2>::from_data(TensorData::new(xv.clone(), [m, d_in]), &flex).require_grad();
+        let wr = Tensor::<2>::from_data(TensorData::new(wv.clone(), [d_in, d_out]), &flex)
+            .require_grad();
+        let gr = Tensor::<2>::from_data(TensorData::new(gv.clone(), [m, d_out]), &flex);
+        let yr = burn::tensor::module::linear(xr.clone(), wr.clone(), None);
+        let gsr = (yr.clone() * gr).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe = Tensor::<2>::from_data(TensorData::new(xv, [m, d_in]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let we = Tensor::<2>::from_data(TensorData::new(wv, [d_in, d_out]), &device).require_grad();
+        let ge = Tensor::<2>::from_data(TensorData::new(gv, [m, d_out]), &device);
+        let ye = bellows_amp_linear_tensor(xe.clone(), we.clone(), None, false);
+        let gse = (ye.clone() * ge).sum().backward();
+        device.sync().expect("sync odd amp fallback");
+        let stats = linear_accel_stats();
+        assert!(
+            stats.t4_op_fallbacks >= 2,
+            "odd dim must fall back cleanly: {stats:?}"
+        );
+        let (_, y_rel) = rel_l2_diff(&to_vec_f32(&ye), &to_vec_f32(&yr));
+        let (_, dw_rel) = rel_l2_diff(
+            &to_vec_f32(&we.grad(&gse).unwrap()),
+            &to_vec_f32(&wr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            y_rel < 5e-3 && dw_rel < 5e-3,
+            "odd fallback mismatch: y={y_rel} dw={dw_rel}"
+        );
+    }
+    // 5c. Frozen parent subsets on AMP Linear (x-only, w-only, b-only, x+b, w+b, x+w)
+    for &(track_x, track_w, track_b) in &[
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+    ] {
+        let (m, d_in, d_out) = (32usize, 64usize, 64usize);
+        let xv = rng.fill_vec(m * d_in, 0.5);
+        let wv = rng.fill_vec(d_in * d_out, 0.1);
+        let bv = rng.fill_vec(d_out, 0.05);
+        let gv = rng.fill_vec(m * d_out, 0.2);
+
+        let mut xr = Tensor::<2>::from_data(TensorData::new(xv.clone(), [m, d_in]), &flex);
+        let mut wr = Tensor::<2>::from_data(TensorData::new(wv.clone(), [d_in, d_out]), &flex);
+        let mut br = Tensor::<1>::from_data(TensorData::new(bv.clone(), [d_out]), &flex);
+        if track_x {
+            xr = xr.require_grad();
+        }
+        if track_w {
+            wr = wr.require_grad();
+        }
+        if track_b {
+            br = br.require_grad();
+        }
+        let gr = Tensor::<2>::from_data(TensorData::new(gv.clone(), [m, d_out]), &flex);
+        let yr = burn::tensor::module::linear(xr.clone(), wr.clone(), Some(br.clone()));
+        let gsr = (yr * gr).sum().backward();
+
+        reset_linear_accel_stats();
+        let mut xe =
+            Tensor::<2>::from_data(TensorData::new(xv, [m, d_in]), &device).cast(DType::F16);
+        let mut we = Tensor::<2>::from_data(TensorData::new(wv, [d_in, d_out]), &device);
+        let mut be = Tensor::<1>::from_data(TensorData::new(bv, [d_out]), &device);
+        if track_x {
+            xe = xe.require_grad();
+        }
+        if track_w {
+            we = we.require_grad();
+        }
+        if track_b {
+            be = be.require_grad();
+        }
+        let ge = Tensor::<2>::from_data(TensorData::new(gv, [m, d_out]), &device);
+        let ye = bellows_amp_linear_tensor(xe.clone(), we.clone(), Some(be.clone()), false);
+        let gse = (ye * ge).sum().backward();
+        device.sync().expect("sync frozen subset amp linear");
+
+        let stats = linear_accel_stats();
+        let expected_bwd = if (track_x ^ track_w) && track_b { 2 } else { 1 };
+        assert_eq!(stats.amp_linear_fwd, 1);
+        assert_eq!(stats.amp_linear_bwd, expected_bwd);
+        assert_eq!(stats.t4_op_fallbacks, 0);
+        if track_x {
+            let (_, rel) = rel_l2_diff(
+                &to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32)),
+                &to_vec_f32(&xr.grad(&gsr).unwrap()),
+            );
+            assert!(
+                rel < 5e-3,
+                "frozen ({track_x},{track_w},{track_b}) dx rel={rel}"
+            );
+        }
+        if track_w {
+            let (_, rel) = rel_l2_diff(
+                &to_vec_f32(&we.grad(&gse).unwrap()),
+                &to_vec_f32(&wr.grad(&gsr).unwrap()),
+            );
+            assert!(
+                rel < 5e-3,
+                "frozen ({track_x},{track_w},{track_b}) dw rel={rel}"
+            );
+        }
+        if track_b {
+            let (_, rel) = rel_l2_diff(
+                &to_vec_f32(&be.grad(&gse).unwrap()),
+                &to_vec_f32(&br.grad(&gsr).unwrap()),
+            );
+            assert!(
+                rel < 5e-3,
+                "frozen ({track_x},{track_w},{track_b}) db rel={rel}"
+            );
+        }
+    }
+    eprintln!("[t4-test] 5/7 AMP Linear (transposed/Split-K/fallback/frozen) PASSED");
+
+    // 6. Fused AMP QKV + Causal Attention (D=128 H=4 and D=512 H=16, with & without bias).
+    for &(b, t, d, h, with_bias) in &[
+        (4usize, 64usize, 128usize, 4usize, true),
+        (2, 128, 512, 16, true),
+        (2, 32, 128, 4, false),
+    ] {
+        let xv = rng.fill_vec(b * t * d, 0.5);
+        let wqv = rng.fill_vec(d * d, 0.05);
+        let wkv = rng.fill_vec(d * d, 0.05);
+        let wvv = rng.fill_vec(d * d, 0.05);
+        let bqv = rng.fill_vec(d, 0.05);
+        let bkv = rng.fill_vec(d, 0.05);
+        let bvv = rng.fill_vec(d, 0.05);
+        let dov = rng.fill_vec(b * t * d, 0.1);
+
+        let xr =
+            Tensor::<3>::from_data(TensorData::new(xv.clone(), [b, t, d]), &flex).require_grad();
+        let wqr =
+            Tensor::<2>::from_data(TensorData::new(wqv.clone(), [d, d]), &flex).require_grad();
+        let wkr =
+            Tensor::<2>::from_data(TensorData::new(wkv.clone(), [d, d]), &flex).require_grad();
+        let wvr =
+            Tensor::<2>::from_data(TensorData::new(wvv.clone(), [d, d]), &flex).require_grad();
+        let bqr = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bqv.clone(), [d]), &flex).require_grad()
+        });
+        let bkr = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bkv.clone(), [d]), &flex).require_grad()
+        });
+        let bvr = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bvv.clone(), [d]), &flex).require_grad()
+        });
+        let dor = Tensor::<3>::from_data(TensorData::new(dov.clone(), [b, t, d]), &flex);
+        let qr = burn::tensor::module::linear(xr.clone(), wqr.clone(), bqr.clone());
+        let kr = burn::tensor::module::linear(xr.clone(), wkr.clone(), bkr.clone());
+        let vr = burn::tensor::module::linear(xr.clone(), wvr.clone(), bvr.clone());
+        let or = stock_causal_attn_ref(qr, kr, vr, h);
+        let gsr = (or.clone() * dor).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe = Tensor::<3>::from_data(TensorData::new(xv, [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let wqe = Tensor::<2>::from_data(TensorData::new(wqv, [d, d]), &device).require_grad();
+        let wke = Tensor::<2>::from_data(TensorData::new(wkv, [d, d]), &device).require_grad();
+        let wve = Tensor::<2>::from_data(TensorData::new(wvv, [d, d]), &device).require_grad();
+        let bqe = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bqv, [d]), &device).require_grad());
+        let bke = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bkv, [d]), &device).require_grad());
+        let bve = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bvv, [d]), &device).require_grad());
+        let biases_e = match (bqe.clone(), bke.clone(), bve.clone()) {
+            (Some(q), Some(k), Some(v)) => Some([q, k, v]),
+            _ => None,
+        };
+        let doe = Tensor::<3>::from_data(TensorData::new(dov, [b, t, d]), &device).cast(DType::F16);
+        let oe = bellows_amp_qkv_attn_tensor(
+            xe.clone(),
+            wqe.clone(),
+            wke.clone(),
+            wve.clone(),
+            biases_e,
+            h,
+        );
+        let gse = (oe.clone() * doe).cast(DType::F32).sum().backward();
+        device.sync().expect("sync amp qkv attn");
+
+        let stats = linear_accel_stats();
+        assert_eq!(stats.amp_qkv_fwd, 1, "amp_qkv ({b},{t},{d}): {stats:?}");
+        assert_eq!(stats.amp_qkv_bwd, 1, "amp_qkv ({b},{t},{d}): {stats:?}");
+        assert_eq!(stats.metal_attn_f16_fwd, 1);
+        assert_eq!(stats.metal_attn_f16_bwd, 1);
+        assert_eq!(stats.t4_op_fallbacks, 0);
+
+        let (_, o_rel) = rel_l2_diff(&to_vec_f32(&oe.cast(DType::F32)), &to_vec_f32(&or));
+        let (_, dx_rel) = rel_l2_diff(
+            &to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&xr.grad(&gsr).unwrap()),
+        );
+        let (_, dwq_rel) = rel_l2_diff(
+            &to_vec_f32(&wqe.grad(&gse).unwrap()),
+            &to_vec_f32(&wqr.grad(&gsr).unwrap()),
+        );
+        let (_, dwk_rel) = rel_l2_diff(
+            &to_vec_f32(&wke.grad(&gse).unwrap()),
+            &to_vec_f32(&wkr.grad(&gsr).unwrap()),
+        );
+        let (_, dwv_rel) = rel_l2_diff(
+            &to_vec_f32(&wve.grad(&gse).unwrap()),
+            &to_vec_f32(&wvr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            o_rel < 5e-3 && dx_rel < 5e-3 && dwq_rel < 5e-3 && dwk_rel < 5e-3 && dwv_rel < 5e-3,
+            "amp_qkv ({b},{t},{d}, bias={with_bias}) mismatch: o={o_rel:.2e} dx={dx_rel:.2e} dwq={dwq_rel:.2e} dwk={dwk_rel:.2e} dwv={dwv_rel:.2e}"
+        );
+    }
+    eprintln!("[t4-test] 6/7 Fused AMP QKV + Causal Attention PASSED");
+
+    // 7. Live GPU GradScaler overflow injection & recovery on full CausalLm under AmpFp16!
+    {
+        set_precision_mode(PrecisionMode::AmpFp16);
+        set_emb_bwd_accel_mode(MetalOpMode::Metal).unwrap();
+        let cfg = ModelConfig::baseline();
+        let optim_cfg = OptimConfig::baseline();
+        let mut model = CausalLm::init_seeded(&cfg, &device);
+        let cache = CausalRuntimeCache::new(cfg.max_seq_len, &device);
+        let mut optim =
+            GlobalClipAdamW::new_with_scaler(&optim_cfg, GradScalerConfig::amp_default());
+        let mut sampler = TrainSampler::new(42);
+        let synth: Vec<u8> = (0..8192).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+
+        // Step 1: clean AMP step
+        let b1 = sampler.next_batch(&synth, 4, cfg.max_seq_len);
+        let (x1, y1) = b1.to_tensors(&device);
+        let l1 = model.forward_loss_only(x1, y1, &cache);
+        let g1 = optim.scale_loss(l1.clone()).backward();
+        let st1 = optim
+            .step_with_loss_consuming(&mut model, l1, g1, &device, true)
+            .unwrap();
+        assert!(!st1.skipped_overflow && st1.loss.is_finite() && st1.optimizer_step == 1);
+        model.audit_device_placement(&device, true);
+        optim.audit_device_placement(&device);
+
+        // Step 2: inject FP16 overflow via extreme scale (1e38) -> must skip update cleanly!
+        let w_before = model.export_host_weights();
+        let adam_before = optim.export_host_states();
+        optim.scaler_state.scale = 1e38_f32;
+        let b2 = sampler.next_batch(&synth, 4, cfg.max_seq_len);
+        let (x2, y2) = b2.to_tensors(&device);
+        let l2 = model.forward_loss_only(x2, y2, &cache);
+        let g2 = optim.scale_loss(l2.clone()).backward();
+        let st2 = optim
+            .step_with_loss_consuming(&mut model, l2, g2, &device, true)
+            .unwrap();
+        assert!(
+            st2.skipped_overflow,
+            "extreme scale must trigger overflow skip on GPU"
+        );
+        assert_eq!(st2.optimizer_step, 1);
+        assert_eq!(optim.scaler_state.overflow_steps, 1);
+        assert_eq!(optim.scaler_state.scale, 0.5e38_f32);
+        let w_after = model.export_host_weights();
+        let adam_after = optim.export_host_states();
+        for (name, wb) in &w_before {
+            assert_eq!(wb.data, w_after[name].data, "GPU overflow mutated {name}");
+            assert_eq!(adam_before[name].time, adam_after[name].time);
+            assert_eq!(
+                adam_before[name].moment_1.data,
+                adam_after[name].moment_1.data
+            );
+            assert_eq!(
+                adam_before[name].moment_2.data,
+                adam_after[name].moment_2.data
+            );
+        }
+
+        // Step 3: restore scale -> clean recovery
+        optim.scaler_state.scale = 1024.0;
+        let b3 = sampler.next_batch(&synth, 4, cfg.max_seq_len);
+        let (x3, y3) = b3.to_tensors(&device);
+        let l3 = model.forward_loss_only(x3, y3, &cache);
+        let g3 = optim.scale_loss(l3.clone()).backward();
+        let st3 = optim
+            .step_with_loss_consuming(&mut model, l3, g3, &device, true)
+            .unwrap();
+        assert!(!st3.skipped_overflow && st3.loss.is_finite() && st3.optimizer_step == 2);
+        device.sync().expect("sync after amp recovery");
+    }
+    eprintln!("[t4-test] 7/7 Live GPU GradScaler overflow skip & recovery PASSED");
+
+    set_precision_mode(PrecisionMode::Fp32);
+    set_ln_accel_mode(MetalOpMode::Stock).unwrap();
+    set_gelu_accel_mode(MetalOpMode::Stock).unwrap();
+    set_emb_bwd_accel_mode(MetalOpMode::Stock).unwrap();
+    assert_eq!(wgpu_metal_async_error_count(0), 0);
+}
+
+/// Adversarial GPU probe targeting T4 corner cases:
+/// 1. Fused AMP QKV+Attn across DH=16/32/64, odd T=1/13/63/65/129, explicit dbq/dbk/dbv parity,
+///    near-zero softmax key bias gradient (`|dbk| < 1e-6`), exact 0.0 causality, and frozen subsets.
+/// 2. Causal attention Inf/NaN isolation (future Inf must not poison past tokens; valid NaN in a
+///    sole active sub-block slot must propagate rather than be swallowed by `fmax(-INFINITY, NaN)`).
+/// 3. AMP Linear non-multiple-of-4 even dims (`6x10`, `34x66`, `34x1026` swap_t), Split-K `M=1025/1028/1032/2048`,
+///    scalar bias epilogues/grads, and non-contiguous/transposed/sliced inputs.
+/// 4. Full `CausalLm` with `linear_bias = false` under `AmpFp16`.
+/// 5. LayerNorm tiny/odd/boundary `D` & `M` (`split_m = 1` vs `> 1`), non-contiguous inputs, and
+///    GELU tiny/odd counts + extreme values.
+#[test]
+#[ignore]
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+fn test_t4_adversarial_edge_cases_on_vega() {
+    use bellows_train::config::{ModelConfig, OptimConfig};
+    use bellows_train::data::TrainSampler;
+    use bellows_train::model::{CausalLm, CausalRuntimeCache};
+    use bellows_train::optim::{GlobalClipAdamW, GradScalerConfig};
+    use bellows_train::telemetry::make_wgpu_device;
+    use burn::tensor::DType;
+
+    let device = make_wgpu_device(0);
+    let flex = make_flex_device();
+    let mut rng = DetRng::new(0x74AD_0001);
+
+    // 1. Fused AMP QKV + Attn across DH=16/32/64, odd T=1/13/63/65/129, with explicit dbq/dbk/dbv checks!
+    for &(b, t, h, dh, with_bias) in &[
+        (2usize, 1usize, 2usize, 16usize, true),
+        (2, 13, 4, 16, true),
+        (2, 63, 2, 32, true),
+        (2, 65, 2, 64, true),
+        (1, 129, 2, 64, true),
+        (2, 13, 2, 64, false),
+    ] {
+        let d = h * dh;
+        let xv = rng.fill_vec(b * t * d, 0.5);
+        let wqv = rng.fill_vec(d * d, 0.06);
+        let wkv = rng.fill_vec(d * d, 0.06);
+        let wvv = rng.fill_vec(d * d, 0.06);
+        let bqv = rng.fill_vec(d, 0.05);
+        let bkv = rng.fill_vec(d, 0.05);
+        let bvv = rng.fill_vec(d, 0.05);
+        let dov = rng.fill_vec(b * t * d, 0.2);
+
+        let xr =
+            Tensor::<3>::from_data(TensorData::new(xv.clone(), [b, t, d]), &flex).require_grad();
+        let wqr =
+            Tensor::<2>::from_data(TensorData::new(wqv.clone(), [d, d]), &flex).require_grad();
+        let wkr =
+            Tensor::<2>::from_data(TensorData::new(wkv.clone(), [d, d]), &flex).require_grad();
+        let wvr =
+            Tensor::<2>::from_data(TensorData::new(wvv.clone(), [d, d]), &flex).require_grad();
+        let bqr = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bqv.clone(), [d]), &flex).require_grad()
+        });
+        let bkr = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bkv.clone(), [d]), &flex).require_grad()
+        });
+        let bvr = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bvv.clone(), [d]), &flex).require_grad()
+        });
+        let dor = Tensor::<3>::from_data(TensorData::new(dov.clone(), [b, t, d]), &flex);
+        let qr = burn::tensor::module::linear(xr.clone(), wqr.clone(), bqr.clone());
+        let kr = burn::tensor::module::linear(xr.clone(), wkr.clone(), bkr.clone());
+        let vr = burn::tensor::module::linear(xr.clone(), wvr.clone(), bvr.clone());
+        let or = stock_causal_attn_ref(qr, kr, vr, h);
+        let gsr = (or.clone() * dor).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe = Tensor::<3>::from_data(TensorData::new(xv, [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let wqe = Tensor::<2>::from_data(TensorData::new(wqv, [d, d]), &device).require_grad();
+        let wke = Tensor::<2>::from_data(TensorData::new(wkv, [d, d]), &device).require_grad();
+        let wve = Tensor::<2>::from_data(TensorData::new(wvv, [d, d]), &device).require_grad();
+        let bqe = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bqv, [d]), &device).require_grad());
+        let bke = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bkv, [d]), &device).require_grad());
+        let bve = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bvv, [d]), &device).require_grad());
+        let biases_e = match (bqe.clone(), bke.clone(), bve.clone()) {
+            (Some(q), Some(k), Some(v)) => Some([q, k, v]),
+            _ => None,
+        };
+        let doe = Tensor::<3>::from_data(TensorData::new(dov, [b, t, d]), &device).cast(DType::F16);
+        let oe = bellows_amp_qkv_attn_tensor(
+            xe.clone(),
+            wqe.clone(),
+            wke.clone(),
+            wve.clone(),
+            biases_e,
+            h,
+        );
+        let gse = (oe.clone() * doe).cast(DType::F32).sum().backward();
+        device.sync().expect("sync adv amp qkv");
+
+        let stats = linear_accel_stats();
+        assert_eq!(stats.amp_qkv_fwd, 1, "({b},{t},{h},{dh}) {stats:?}");
+        assert_eq!(stats.amp_qkv_bwd, 1, "({b},{t},{h},{dh}) {stats:?}");
+        assert_eq!(stats.t4_op_fallbacks, 0, "({b},{t},{h},{dh}) {stats:?}");
+
+        let (_, o_rel) = rel_l2_diff(&to_vec_f32(&oe.cast(DType::F32)), &to_vec_f32(&or));
+        let (_, dx_rel) = rel_l2_diff(
+            &to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&xr.grad(&gsr).unwrap()),
+        );
+        let (_, dwq_rel) = rel_l2_diff(
+            &to_vec_f32(&wqe.grad(&gse).unwrap()),
+            &to_vec_f32(&wqr.grad(&gsr).unwrap()),
+        );
+        let (_, dwk_rel) = rel_l2_diff(
+            &to_vec_f32(&wke.grad(&gse).unwrap()),
+            &to_vec_f32(&wkr.grad(&gsr).unwrap()),
+        );
+        let (_, dwv_rel) = rel_l2_diff(
+            &to_vec_f32(&wve.grad(&gse).unwrap()),
+            &to_vec_f32(&wvr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            o_rel < 5e-3 && dx_rel < 5e-3 && dwq_rel < 5e-3 && dwk_rel < 5e-3 && dwv_rel < 5e-3,
+            "adv amp_qkv ({b},{t},{h},{dh}, bias={with_bias}): o={o_rel:.2e} dx={dx_rel:.2e} dwq={dwq_rel:.2e} dwk={dwk_rel:.2e} dwv={dwv_rel:.2e}"
+        );
+        if with_bias {
+            let dbq_e = to_vec_f32(&bqe.unwrap().grad(&gse).unwrap());
+            let dbq_r = to_vec_f32(&bqr.unwrap().grad(&gsr).unwrap());
+            let dbk_e = to_vec_f32(&bke.unwrap().grad(&gse).unwrap());
+            let dbv_e = to_vec_f32(&bve.unwrap().grad(&gse).unwrap());
+            let dbv_r = to_vec_f32(&bvr.unwrap().grad(&gsr).unwrap());
+            let (dbq_max, dbq_rel) = rel_l2_diff(&dbq_e, &dbq_r);
+            let (dbv_max, dbv_rel) = rel_l2_diff(&dbv_e, &dbv_r);
+            let dbk_max = dbk_e.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+            assert!(
+                dbq_rel < 5e-3 || dbq_max < 1e-4,
+                "adv amp_qkv ({b},{t},{h},{dh}) dbq mismatch: max={dbq_max:.2e} rel={dbq_rel:.2e}"
+            );
+            assert!(
+                dbv_rel < 5e-3 || dbv_max < 1e-4,
+                "adv amp_qkv ({b},{t},{h},{dh}) dbv mismatch: max={dbv_max:.2e} rel={dbv_rel:.2e}"
+            );
+            assert!(
+                dbk_max < 1e-4,
+                "adv amp_qkv ({b},{t},{h},{dh}) dbk must cancel near zero, got max={dbk_max:.2e}"
+            );
+        }
+    }
+    eprintln!("[t4-adv] 1/5 Fused AMP QKV+Attn DH=16/32/64 odd-T + dbq/dbk/dbv PASSED");
+
+    // 2. Causal attention Inf/NaN isolation & NaN propagation attack!
+    {
+        let (b, t, h, dh) = (1usize, 8usize, 1usize, 16usize);
+        let d = h * dh;
+        let qv = rng.fill_vec(b * t * d, 0.5);
+        let kv = rng.fill_vec(b * t * d, 0.5);
+        let vv = rng.fill_vec(b * t * d, 0.5);
+
+        // 2a. Baseline output without Inf/NaN
+        let o_base = to_vec_f32(
+            &bellows_causal_attn_tensor(
+                Tensor::<3>::from_data(TensorData::new(qv.clone(), [b, t, d]), &device)
+                    .cast(DType::F16),
+                Tensor::<3>::from_data(TensorData::new(kv.clone(), [b, t, d]), &device)
+                    .cast(DType::F16),
+                Tensor::<3>::from_data(TensorData::new(vv.clone(), [b, t, d]), &device)
+                    .cast(DType::F16),
+                h,
+            )
+            .cast(DType::F32),
+        );
+
+        // 2b. Put +INFINITY in future V[5] (same BQ=64 block!) -> past O[0..5] MUST stay finite & identical!
+        let mut vv_inf = vv.clone();
+        for c in 0..d {
+            vv_inf[5 * d + c] = f32::INFINITY;
+        }
+        let o_vinf = to_vec_f32(
+            &bellows_causal_attn_tensor(
+                Tensor::<3>::from_data(TensorData::new(qv.clone(), [b, t, d]), &device)
+                    .cast(DType::F16),
+                Tensor::<3>::from_data(TensorData::new(kv.clone(), [b, t, d]), &device)
+                    .cast(DType::F16),
+                Tensor::<3>::from_data(TensorData::new(vv_inf, [b, t, d]), &device)
+                    .cast(DType::F16),
+                h,
+            )
+            .cast(DType::F32),
+        );
+        for ti in 0..5 {
+            for c in 0..d {
+                let got = o_vinf[ti * d + c];
+                let exp = o_base[ti * d + c];
+                assert!(
+                    got.is_finite() && (got - exp).abs() == 0.0,
+                    "future V[5]=Inf poisoned past O[{ti}][{c}]: got={got} exp={exp}"
+                );
+            }
+        }
+
+        // 2c. Put NaN in K[4] (sole active element in j0=4..7 sub-block for q_idx=4) -> O[4] MUST be NaN,
+        //     while past O[0..4] remain finite and bit-identical!
+        let mut kv_nan = kv.clone();
+        kv_nan[4 * d] = f32::NAN;
+        let o_knan = to_vec_f32(
+            &bellows_causal_attn_tensor(
+                Tensor::<3>::from_data(TensorData::new(qv.clone(), [b, t, d]), &device)
+                    .cast(DType::F16),
+                Tensor::<3>::from_data(TensorData::new(kv_nan, [b, t, d]), &device)
+                    .cast(DType::F16),
+                Tensor::<3>::from_data(TensorData::new(vv.clone(), [b, t, d]), &device)
+                    .cast(DType::F16),
+                h,
+            )
+            .cast(DType::F32),
+        );
+        assert!(
+            o_knan[4 * d].is_nan(),
+            "valid K[4]=NaN was silently swallowed: O[4][0]={}",
+            o_knan[4 * d]
+        );
+        for ti in 0..4 {
+            assert!(
+                o_knan[ti * d].is_finite() && (o_knan[ti * d] - o_base[ti * d]).abs() == 0.0,
+                "future K[4]=NaN poisoned past O[{ti}][0]: got={} exp={}",
+                o_knan[ti * d],
+                o_base[ti * d]
+            );
+        }
+
+        // 2d. Backward Inf isolation:
+        //     - past dO[0]=Inf & Q[0]=Inf must not poison future dK[5]/dV[5] (k=5 only attends to q>=5).
+        //     - future K[5]=Inf must not poison past dQ[0..5] (q<5 only attends to k<=q<5).
+        let dov = rng.fill_vec(b * t * d, 0.25);
+        let qe0 = Tensor::<3>::from_data(TensorData::new(qv.clone(), [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ke0 = Tensor::<3>::from_data(TensorData::new(kv.clone(), [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ve0 = Tensor::<3>::from_data(TensorData::new(vv.clone(), [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let doe0 = Tensor::<3>::from_data(TensorData::new(dov.clone(), [b, t, d]), &device)
+            .cast(DType::F16);
+        let gs0 = (bellows_causal_attn_tensor(qe0.clone(), ke0.clone(), ve0.clone(), h) * doe0)
+            .cast(DType::F32)
+            .sum()
+            .backward();
+        let dq_base = to_vec_f32(&qe0.grad(&gs0).unwrap().cast(DType::F32));
+        let dk_base = to_vec_f32(&ke0.grad(&gs0).unwrap().cast(DType::F32));
+        let dv_base = to_vec_f32(&ve0.grad(&gs0).unwrap().cast(DType::F32));
+
+        let mut dov_inf = dov.clone();
+        let mut qv_inf = qv.clone();
+        for c in 0..d {
+            dov_inf[c] = f32::INFINITY; // q=0 < k=5
+            qv_inf[c] = f32::INFINITY;
+        }
+        let qe1 = Tensor::<3>::from_data(TensorData::new(qv_inf, [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ke1 = Tensor::<3>::from_data(TensorData::new(kv.clone(), [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ve1 = Tensor::<3>::from_data(TensorData::new(vv.clone(), [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let doe1 =
+            Tensor::<3>::from_data(TensorData::new(dov_inf, [b, t, d]), &device).cast(DType::F16);
+        let gs1 = (bellows_causal_attn_tensor(qe1.clone(), ke1.clone(), ve1.clone(), h) * doe1)
+            .cast(DType::F32)
+            .sum()
+            .backward();
+        let dk_inf = to_vec_f32(&ke1.grad(&gs1).unwrap().cast(DType::F32));
+        let dv_inf = to_vec_f32(&ve1.grad(&gs1).unwrap().cast(DType::F32));
+        for c in 0..d {
+            assert!(
+                dk_inf[5 * d + c].is_finite()
+                    && (dk_inf[5 * d + c] - dk_base[5 * d + c]).abs() == 0.0,
+                "past Q[0]/dO[0]=Inf poisoned future dK[5][{c}]: got={} exp={}",
+                dk_inf[5 * d + c],
+                dk_base[5 * d + c]
+            );
+            assert!(
+                dv_inf[5 * d + c].is_finite()
+                    && (dv_inf[5 * d + c] - dv_base[5 * d + c]).abs() == 0.0,
+                "past Q[0]/dO[0]=Inf poisoned future dV[5][{c}]: got={} exp={}",
+                dv_inf[5 * d + c],
+                dv_base[5 * d + c]
+            );
+        }
+
+        let mut kv_inf = kv.clone();
+        for c in 0..d {
+            kv_inf[5 * d + c] = f32::INFINITY; // k=5 > q=4
+        }
+        let qe2 = Tensor::<3>::from_data(TensorData::new(qv.clone(), [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ke2 = Tensor::<3>::from_data(TensorData::new(kv_inf, [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let ve2 = Tensor::<3>::from_data(TensorData::new(vv.clone(), [b, t, d]), &device)
+            .cast(DType::F16)
+            .require_grad();
+        let doe2 =
+            Tensor::<3>::from_data(TensorData::new(dov, [b, t, d]), &device).cast(DType::F16);
+        let gs2 = (bellows_causal_attn_tensor(qe2.clone(), ke2.clone(), ve2.clone(), h) * doe2)
+            .cast(DType::F32)
+            .sum()
+            .backward();
+        let dq_inf = to_vec_f32(&qe2.grad(&gs2).unwrap().cast(DType::F32));
+        for ti in 0..5 {
+            for c in 0..d {
+                assert!(
+                    dq_inf[ti * d + c].is_finite()
+                        && (dq_inf[ti * d + c] - dq_base[ti * d + c]).abs() == 0.0,
+                    "future K[5]=Inf poisoned past dQ[{ti}][{c}]: got={} exp={}",
+                    dq_inf[ti * d + c],
+                    dq_base[ti * d + c]
+                );
+            }
+        }
+    }
+    eprintln!("[t4-adv] 2/5 Causal Attention Inf/NaN isolation & propagation PASSED");
+
+    // 3. AMP Linear non-multiple-of-4 even dims (`6->10`, `34->66`, `34->1026` swap_t),
+    //    Split-K M=1025/1028/1032, scalar bias paths, and transposed/sliced inputs.
+    for &(m, d_in, d_out, x_f16, out_f16, with_bias) in &[
+        (17usize, 6usize, 10usize, true, true, true),
+        (19, 34, 66, true, false, true),
+        (19, 34, 66, true, true, false),
+        (33, 34, 1026, true, true, true), // store_t=true + non-mult4 even dims
+        (1025, 64, 64, true, false, true), // M >= 1024, odd M -> sk=1
+        (1028, 64, 64, true, false, true), // M % 4 == 0, M % 8 != 0 -> sk=4
+        (1032, 64, 64, true, false, true), // M % 8 == 0 -> sk=8
+    ] {
+        let xv = rng.fill_vec(m * d_in, 0.5);
+        let wv = rng.fill_vec(d_in * d_out, 0.06);
+        let bv = rng.fill_vec(d_out, 0.05);
+        let gv = rng.fill_vec(m * d_out, 0.1);
+
+        let xr =
+            Tensor::<2>::from_data(TensorData::new(xv.clone(), [m, d_in]), &flex).require_grad();
+        let wr = Tensor::<2>::from_data(TensorData::new(wv.clone(), [d_in, d_out]), &flex)
+            .require_grad();
+        let br = with_bias.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bv.clone(), [d_out]), &flex).require_grad()
+        });
+        let gr = Tensor::<2>::from_data(TensorData::new(gv.clone(), [m, d_out]), &flex);
+        let yr = burn::tensor::module::linear(xr.clone(), wr.clone(), br.clone());
+        let gsr = (yr.clone() * gr).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe_base = Tensor::<2>::from_data(TensorData::new(xv, [m, d_in]), &device);
+        let xe = if x_f16 {
+            xe_base.cast(DType::F16).require_grad()
+        } else {
+            xe_base.require_grad()
+        };
+        let we = Tensor::<2>::from_data(TensorData::new(wv, [d_in, d_out]), &device).require_grad();
+        let be = with_bias
+            .then(|| Tensor::<1>::from_data(TensorData::new(bv, [d_out]), &device).require_grad());
+        let ge_base = Tensor::<2>::from_data(TensorData::new(gv, [m, d_out]), &device);
+        let ge = if out_f16 {
+            ge_base.cast(DType::F16)
+        } else {
+            ge_base
+        };
+        let ye = bellows_amp_linear_tensor(xe.clone(), we.clone(), be.clone(), out_f16);
+        let gse = (ye.clone() * ge).cast(DType::F32).sum().backward();
+        device.sync().expect("sync adv amp linear");
+
+        let stats = linear_accel_stats();
+        assert_eq!(stats.amp_linear_fwd, 1, "({m},{d_in},{d_out}) {stats:?}");
+        assert_eq!(stats.amp_linear_bwd, 1, "({m},{d_in},{d_out}) {stats:?}");
+        assert_eq!(stats.t4_op_fallbacks, 0, "({m},{d_in},{d_out}) {stats:?}");
+
+        let (_, y_rel) = rel_l2_diff(&to_vec_f32(&ye.cast(DType::F32)), &to_vec_f32(&yr));
+        let (_, dx_rel) = rel_l2_diff(
+            &to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32)),
+            &to_vec_f32(&xr.grad(&gsr).unwrap()),
+        );
+        let (_, dw_rel) = rel_l2_diff(
+            &to_vec_f32(&we.grad(&gse).unwrap()),
+            &to_vec_f32(&wr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            y_rel < 5e-3 && dx_rel < 5e-3 && dw_rel < 5e-3,
+            "adv amp_lin ({m}x{d_in}x{d_out}): y={y_rel:.2e} dx={dx_rel:.2e} dw={dw_rel:.2e}"
+        );
+        if with_bias {
+            let (_, db_rel) = rel_l2_diff(
+                &to_vec_f32(&be.unwrap().grad(&gse).unwrap()),
+                &to_vec_f32(&br.unwrap().grad(&gsr).unwrap()),
+            );
+            assert!(
+                db_rel < 5e-3,
+                "adv amp_lin ({m}x{d_in}x{d_out}) db_rel={db_rel:.2e}"
+            );
+        }
+    }
+    eprintln!("[t4-adv] 3/5 AMP Linear scalar/non-mult4/Split-K edge cases PASSED");
+
+    // 4. Full CausalLm with `linear_bias = false` under `AmpFp16` on GPU!
+    {
+        set_precision_mode(PrecisionMode::AmpFp16);
+        set_emb_bwd_accel_mode(MetalOpMode::Metal).unwrap();
+        let mut cfg = ModelConfig::baseline();
+        cfg.linear_bias = false;
+        let optim_cfg = OptimConfig::baseline();
+        let mut model = CausalLm::init_seeded(&cfg, &device);
+        let cache = CausalRuntimeCache::new(cfg.max_seq_len, &device);
+        let mut optim =
+            GlobalClipAdamW::new_with_scaler(&optim_cfg, GradScalerConfig::amp_default());
+        let mut sampler = TrainSampler::new(77);
+        let synth: Vec<u8> = (0..4096).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+        reset_linear_accel_stats();
+        for _ in 0..3 {
+            let batch = sampler.next_batch(&synth, 4, cfg.max_seq_len);
+            let (x, y) = batch.to_tensors(&device);
+            let loss = model.forward_loss_only(x, y, &cache);
+            let grads = optim.scale_loss(loss.clone()).backward();
+            let st = optim
+                .step_with_loss_consuming(&mut model, loss, grads, &device, true)
+                .unwrap();
+            assert!(st.loss.is_finite() && !st.skipped_overflow);
+        }
+        device.sync().expect("sync bias=false amp");
+        let stats = linear_accel_stats();
+        assert_eq!(
+            stats.t4_op_fallbacks, 0,
+            "bias=false AMP fallbacks: {stats:?}"
+        );
+        assert!(stats.amp_qkv_fwd >= 12 && stats.amp_linear_fwd >= 36);
+        set_precision_mode(PrecisionMode::Fp32);
+        set_emb_bwd_accel_mode(MetalOpMode::Stock).unwrap();
+    }
+    eprintln!("[t4-adv] 4/5 Full CausalLm linear_bias=false under AmpFp16 PASSED");
+
+    // 5. LayerNorm tiny/odd/boundary D & M + transposed input, and GELU tiny/odd/extreme values.
+    for &(m, d, out_f16, with_beta) in &[
+        (1usize, 1usize, false, true),
+        (1, 3, true, true),
+        (3, 5, false, false),
+        (5, 63, true, true),
+        (127, 65, true, false),
+        (129, 65, true, true), // split_m > 1 with odd D
+    ] {
+        let xv = rng.fill_vec(m * d, 1.2);
+        let gv = rng
+            .fill_vec(d, 0.3)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect::<Vec<_>>();
+        let bv = rng.fill_vec(d, 0.2);
+        let dyv = rng.fill_vec(m * d, 0.3);
+
+        let xr = Tensor::<2>::from_data(TensorData::new(xv.clone(), [m, d]), &flex).require_grad();
+        let gr = Tensor::<1>::from_data(TensorData::new(gv.clone(), [d]), &flex).require_grad();
+        let br = with_beta.then(|| {
+            Tensor::<1>::from_data(TensorData::new(bv.clone(), [d]), &flex).require_grad()
+        });
+        let dyr = Tensor::<2>::from_data(TensorData::new(dyv.clone(), [m, d]), &flex);
+        let mean_r = xr.clone().mean_dim(1);
+        let centered_r = xr.clone() - mean_r;
+        let var_r = centered_r.clone().square().mean_dim(1);
+        let mut yr = centered_r / (var_r + 1e-5_f32).sqrt() * gr.clone().unsqueeze_dim::<2>(0);
+        if let Some(ref b) = br {
+            yr = yr + b.clone().unsqueeze_dim::<2>(0);
+        }
+        let gsr = (yr.clone() * dyr).sum().backward();
+
+        reset_linear_accel_stats();
+        let xe = Tensor::<2>::from_data(TensorData::new(xv, [m, d]), &device).require_grad();
+        let ge = Tensor::<1>::from_data(TensorData::new(gv, [d]), &device).require_grad();
+        let be = with_beta
+            .then(|| Tensor::<1>::from_data(TensorData::new(bv, [d]), &device).require_grad());
+        let dye = Tensor::<2>::from_data(TensorData::new(dyv, [m, d]), &device);
+        let dye_in = if out_f16 { dye.cast(DType::F16) } else { dye };
+        let ye = bellows_layernorm_tensor(xe.clone(), ge.clone(), be.clone(), 1e-5, out_f16);
+        let gse = (ye.clone() * dye_in).cast(DType::F32).sum().backward();
+        device.sync().expect("sync adv ln");
+
+        let stats = linear_accel_stats();
+        assert_eq!(stats.metal_ln_fwd, 1);
+        assert_eq!(stats.metal_ln_bwd, 1);
+        assert_eq!(stats.t4_op_fallbacks, 0);
+        let tol = if out_f16 { 6e-3 } else { 3e-5 };
+        let (y_max, y_rel) = rel_l2_diff(&to_vec_f32(&ye.cast(DType::F32)), &to_vec_f32(&yr));
+        let (dx_max, dx_rel) = rel_l2_diff(
+            &to_vec_f32(&xe.grad(&gse).unwrap()),
+            &to_vec_f32(&xr.grad(&gsr).unwrap()),
+        );
+        let (dg_max, dg_rel) = rel_l2_diff(
+            &to_vec_f32(&ge.grad(&gse).unwrap()),
+            &to_vec_f32(&gr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            (y_rel < tol || y_max < tol)
+                && (dx_rel < tol || dx_max < tol)
+                && (dg_rel < tol || dg_max < tol),
+            "adv LN ({m}x{d}, f16={out_f16}): y=({y_max:.2e},{y_rel:.2e}) dx=({dx_max:.2e},{dx_rel:.2e}) dg=({dg_max:.2e},{dg_rel:.2e})"
+        );
+    }
+
+    // GELU tiny odd + extreme values
+    for &is_f16 in &[false, true] {
+        let vals = vec![-100.0_f32, -15.0, -5.0, -1.0, 0.0, 1.0, 5.0, 15.0, 100.0];
+        let dyv = vec![0.5_f32; vals.len()];
+        let xr = Tensor::<1>::from_data(TensorData::new(vals.clone(), [vals.len()]), &flex)
+            .require_grad();
+        let dyr = Tensor::<1>::from_data(TensorData::new(dyv.clone(), [vals.len()]), &flex);
+        let yr = gelu(xr.clone());
+        let gsr = (yr.clone() * dyr).sum().backward();
+
+        let xe_base = Tensor::<1>::from_data(TensorData::new(vals.clone(), [vals.len()]), &device);
+        let xe = if is_f16 {
+            xe_base.cast(DType::F16).require_grad()
+        } else {
+            xe_base.require_grad()
+        };
+        let dye_base = Tensor::<1>::from_data(TensorData::new(dyv, [vals.len()]), &device);
+        let dye = if is_f16 {
+            dye_base.cast(DType::F16)
+        } else {
+            dye_base
+        };
+        let ye = bellows_gelu_tensor(xe.clone());
+        let gse = (ye.clone() * dye).cast(DType::F32).sum().backward();
+        device.sync().expect("sync adv gelu");
+        let y_e = to_vec_f32(&ye.cast(DType::F32));
+        let dx_e = to_vec_f32(&xe.grad(&gse).unwrap().cast(DType::F32));
+        assert!(
+            y_e.iter().all(|v| v.is_finite()),
+            "GELU extreme y non-finite: {y_e:?}"
+        );
+        assert!(
+            dx_e.iter().all(|v| v.is_finite()),
+            "GELU extreme dx non-finite: {dx_e:?}"
+        );
+        let tol = if is_f16 { 5e-3 } else { 2e-5 };
+        let (_, y_rel) = rel_l2_diff(&y_e, &to_vec_f32(&yr));
+        let (_, dx_rel) = rel_l2_diff(&dx_e, &to_vec_f32(&xr.grad(&gsr).unwrap()));
+        assert!(
+            y_rel < tol && dx_rel < tol,
+            "adv GELU f16={is_f16}: y={y_rel} dx={dx_rel}"
+        );
+    }
+    // 5b. Non-contiguous / transposed inputs to LayerNorm, GELU, and AMP Linear on GPU.
+    {
+        let (m, d_in, d_out) = (16usize, 32usize, 64usize);
+        let xv_t = rng.fill_vec(d_in * m, 0.7); // [d_in, m] -> transpose to [m, d_in]
+        let gv = vec![1.0_f32; d_in];
+        let wv = rng.fill_vec(d_in * d_out, 0.08);
+        let dyv = rng.fill_vec(m * d_out, 0.2);
+
+        let xr = Tensor::<2>::from_data(TensorData::new(xv_t.clone(), [d_in, m]), &flex)
+            .swap_dims(0, 1)
+            .require_grad();
+        let gr = Tensor::<1>::from_data(TensorData::new(gv.clone(), [d_in]), &flex).require_grad();
+        let wr = Tensor::<2>::from_data(TensorData::new(wv.clone(), [d_in, d_out]), &flex)
+            .require_grad();
+        let dyr = Tensor::<2>::from_data(TensorData::new(dyv.clone(), [m, d_out]), &flex);
+        let mean_r = xr.clone().mean_dim(1);
+        let centered_r = xr.clone() - mean_r;
+        let var_r = centered_r.clone().square().mean_dim(1);
+        let ln_r = centered_r / (var_r + 1e-5_f32).sqrt() * gr.clone().unsqueeze_dim::<2>(0);
+        let y_r = gelu(burn::tensor::module::linear(ln_r, wr.clone(), None));
+        let gsr = (y_r.clone() * dyr).sum().backward();
+
+        let xe = Tensor::<2>::from_data(TensorData::new(xv_t, [d_in, m]), &device)
+            .swap_dims(0, 1)
+            .require_grad();
+        let ge = Tensor::<1>::from_data(TensorData::new(gv, [d_in]), &device).require_grad();
+        let we = Tensor::<2>::from_data(TensorData::new(wv, [d_in, d_out]), &device).require_grad();
+        let dye =
+            Tensor::<2>::from_data(TensorData::new(dyv, [m, d_out]), &device).cast(DType::F16);
+        let ln_e = bellows_layernorm_tensor(xe.clone(), ge.clone(), None, 1e-5, true);
+        let y_e = bellows_gelu_tensor(bellows_amp_linear_tensor(ln_e, we.clone(), None, true));
+        let gse = (y_e.clone() * dye).cast(DType::F32).sum().backward();
+        device.sync().expect("sync non-contiguous t4 chain");
+        let (_, y_rel) = rel_l2_diff(&to_vec_f32(&y_e.cast(DType::F32)), &to_vec_f32(&y_r));
+        let (_, dw_rel) = rel_l2_diff(
+            &to_vec_f32(&we.grad(&gse).unwrap()),
+            &to_vec_f32(&wr.grad(&gsr).unwrap()),
+        );
+        assert!(
+            y_rel < 5e-3 && dw_rel < 5e-3,
+            "non-contiguous T4 chain mismatch: y={y_rel:.2e} dw={dw_rel:.2e}"
+        );
+    }
+
+    // 5c. Raw LayerNorm backward with frozen gamma (`buf_dg = None`) and trainable beta (`buf_db = Some`)
+    //     at both `split_m = 1` (`M = 16`) and `split_m > 1` (`M = 256`), verifying zero read/write aliasing.
+    {
+        use bellows_metal::MetalExternalContext;
+        use cubecl_wgpu::wgpu;
+        use std::ffi::c_void;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapters = pollster_block_on(instance.enumerate_adapters(wgpu::Backends::METAL));
+        let adapter = adapters
+            .into_iter()
+            .find(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu)
+            .expect("discrete Vega II adapter");
+        let (wdev, wqueue) =
+            pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("request wgpu device");
+        let mut ctx = unsafe {
+            let raw_dev = {
+                let h = wdev.as_hal::<wgpu_hal::api::Metal>().unwrap();
+                (&**h.raw_device()) as *const _ as *mut c_void
+            };
+            let raw_q = {
+                let h = wqueue.as_hal::<wgpu_hal::api::Metal>().unwrap();
+                h.as_raw() as *const _ as *mut c_void
+            };
+            MetalExternalContext::from_raw_device_and_queue(raw_dev, raw_q).expect("external ctx")
+        };
+
+        let f32_to_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &f in v {
+                out.extend_from_slice(&f.to_ne_bytes());
+            }
+            out
+        };
+        let make_buf = |size: u64, usage: wgpu::BufferUsages| {
+            wdev.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+
+        for &m in &[16usize, 256usize] {
+            let d = 64usize;
+            let xv = rng.fill_vec(m * d, 0.8);
+            let dyv = rng.fill_vec(m * d, 0.3);
+            let gv = vec![1.0_f32; d];
+            let mv = vec![0.0_f32; m];
+            let rv = vec![1.0_f32; m];
+            let mut exp_db = vec![0.0_f32; d];
+            for r in 0..m {
+                for c in 0..d {
+                    exp_db[c] += dyv[r * d + c];
+                }
+            }
+
+            let bx = make_buf(
+                (m * d * 4) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let bdy = make_buf(
+                (m * d * 4) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let bg = make_buf(
+                (d * 4) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let bm = make_buf(
+                (m * 4) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let br = make_buf(
+                (m * 4) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let bdb = make_buf(
+                (d * 4) as u64,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            );
+            let bstg = make_buf(
+                (d * 4) as u64,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            );
+
+            wqueue.write_buffer(&bx, 0, &f32_to_bytes(&xv));
+            wqueue.write_buffer(&bdy, 0, &f32_to_bytes(&dyv));
+            wqueue.write_buffer(&bg, 0, &f32_to_bytes(&gv));
+            wqueue.write_buffer(&bm, 0, &f32_to_bytes(&mv));
+            wqueue.write_buffer(&br, 0, &f32_to_bytes(&rv));
+            let mut init_enc =
+                wdev.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            init_enc.clear_buffer(&bdb, 0, None);
+            wqueue.submit([init_enc.finish()]);
+
+            let (px, pdy, pg, pm, pr, pdb) = unsafe {
+                (
+                    bx.as_hal::<wgpu_hal::api::Metal>().unwrap().raw_handle() as *const _
+                        as *mut c_void,
+                    bdy.as_hal::<wgpu_hal::api::Metal>().unwrap().raw_handle() as *const _
+                        as *mut c_void,
+                    bg.as_hal::<wgpu_hal::api::Metal>().unwrap().raw_handle() as *const _
+                        as *mut c_void,
+                    bm.as_hal::<wgpu_hal::api::Metal>().unwrap().raw_handle() as *const _
+                        as *mut c_void,
+                    br.as_hal::<wgpu_hal::api::Metal>().unwrap().raw_handle() as *const _
+                        as *mut c_void,
+                    bdb.as_hal::<wgpu_hal::api::Metal>().unwrap().raw_handle() as *const _
+                        as *mut c_void,
+                )
+            };
+            unsafe {
+                ctx.exec_layernorm_bwd_raw(
+                    m,
+                    d,
+                    1e-5,
+                    false,
+                    px,
+                    0,
+                    pdy,
+                    0,
+                    pg,
+                    0,
+                    pm,
+                    0,
+                    pr,
+                    0,
+                    None,
+                    None,
+                    Some((pdb, 0)),
+                    true,
+                    None,
+                )
+            }
+            .expect("raw ln bwd frozen gamma");
+
+            let mut enc = wdev.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_buffer_to_buffer(&bdb, 0, &bstg, 0, (d * 4) as u64);
+            wqueue.submit([enc.finish()]);
+            let slice = bstg.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = wdev.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().expect("map db staging");
+            let mapped = slice.get_mapped_range().unwrap();
+            let got: Vec<f32> = mapped
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_ne_bytes(c))
+                .collect();
+            drop(mapped);
+            bstg.unmap();
+            let (_, db_rel) = rel_l2_diff(&got, &exp_db);
+            assert!(
+                db_rel < 1e-5,
+                "raw ln bwd frozen-gamma M={m} dbeta mismatch: rel={db_rel:.2e}"
+            );
+        }
+    }
+
+    eprintln!(
+        "[t4-adv] 5/5 LayerNorm & GELU tiny/odd/extreme/non-contig/frozen-gamma edge cases PASSED"
+    );
+    assert_eq!(wgpu_metal_async_error_count(0), 0);
 }

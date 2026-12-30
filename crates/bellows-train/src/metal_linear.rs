@@ -10,8 +10,8 @@ use burn::backend::autodiff::{
 use burn::backend::ops::{FloatTensorOps, ModuleOps};
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::backend::{Backend, Dispatch, Flex, TensorMetadata, backend_extension};
-use burn::nn::{Embedding, Linear};
-use burn::tensor::{Int, Shape, Tensor, TensorData};
+use burn::nn::{Embedding, LayerNorm, Linear};
+use burn::tensor::{DType, FloatDType, Int, Shape, Slice, Tensor, TensorData};
 use burn_cubecl::CubeBackend;
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +28,6 @@ use bellows_metal::{
 };
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
 use burn::backend::Device as CubeDeviceTrait;
-#[cfg(all(target_os = "macos", feature = "mps-linear"))]
-use burn::tensor::DType;
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
 use burn_cubecl::cubecl::device::DeviceId;
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
@@ -123,10 +121,65 @@ impl FromStr for MetalOpMode {
     }
 }
 
+/// Training precision mode (T4).
+///
+/// Default is strict `Fp32` so all prior T0..T5 behavior is preserved unchanged.
+/// `AmpFp16` executes linear GEMMs, fused QKV, GELU, and attention I/O in FP16 while strictly
+/// preserving FP32 accumulation, FP32 residual stream, FP32 LayerNorm stats, FP32 softmax/LSE,
+/// FP32 Cross-Entropy logits, FP32 master weights, FP32 parameter gradients, and FP32 AdamW state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PrecisionMode {
+    Fp32 = 0,
+    AmpFp16 = 1,
+}
+
+impl PrecisionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::AmpFp16 => "amp-fp16",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::AmpFp16,
+            _ => Self::Fp32,
+        }
+    }
+}
+
+impl FromStr for PrecisionMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fp32" | "f32" | "off" | "stock" => Ok(Self::Fp32),
+            "amp-fp16" | "amp_fp16" | "amp" | "fp16" | "f16" => Ok(Self::AmpFp16),
+            other => Err(format!(
+                "invalid precision mode `{other}`; expected fp32 or amp-fp16"
+            )),
+        }
+    }
+}
+
+/// Deterministic orientation policy for cached AMP FP16 linear weights.
+///
+/// Storing `W` transposed (`[d_out, d_in]`) for wide expansion projections (`d_out > d_in &&
+/// d_out >= 1024`, e.g., MLP `fc1` `512 -> 2048`) puts forward (`NT`) and backward `dX` (`NN`)
+/// onto Apple MPS's highest-throughput tile paths (`19.7` and `16.2 TFLOP/s` on Vega II).
+pub fn amp_linear_store_w_transposed(d_in: usize, d_out: usize) -> bool {
+    d_out > d_in && d_out >= 1024
+}
+
 static LINEAR_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
 static ATTN_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
 static BIAS_GRAD_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
 static EMB_BWD_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
+static LN_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
+static GELU_ACCEL_MODE: AtomicU8 = AtomicU8::new(0);
+static PRECISION_MODE: AtomicU8 = AtomicU8::new(0);
 static SKIP_EMPTY_SUBMITS: AtomicBool = AtomicBool::new(false);
 
 static STAT_MPS_FWD: AtomicU64 = AtomicU64::new(0);
@@ -142,6 +195,58 @@ static STAT_METAL_BIAS_GRAD_FUSED: AtomicU64 = AtomicU64::new(0);
 static STAT_METAL_BIAS_GRAD_STANDALONE: AtomicU64 = AtomicU64::new(0);
 static STAT_METAL_EMB_BWD: AtomicU64 = AtomicU64::new(0);
 static STAT_T5_OP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_LN_FWD: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_LN_BWD: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_GELU_FWD: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_GELU_BWD: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_ATTN_F16_FWD: AtomicU64 = AtomicU64::new(0);
+static STAT_METAL_ATTN_F16_BWD: AtomicU64 = AtomicU64::new(0);
+static STAT_AMP_LINEAR_FWD: AtomicU64 = AtomicU64::new(0);
+static STAT_AMP_LINEAR_BWD: AtomicU64 = AtomicU64::new(0);
+static STAT_AMP_QKV_FWD: AtomicU64 = AtomicU64::new(0);
+static STAT_AMP_QKV_BWD: AtomicU64 = AtomicU64::new(0);
+static STAT_T4_OP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_ln_fwd() {
+    STAT_METAL_LN_FWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_ln_bwd() {
+    STAT_METAL_LN_BWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_gelu_fwd() {
+    STAT_METAL_GELU_FWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_gelu_bwd() {
+    STAT_METAL_GELU_BWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_attn_f16_fwd() {
+    STAT_METAL_ATTN_F16_FWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_metal_attn_f16_bwd() {
+    STAT_METAL_ATTN_F16_BWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_amp_linear_fwd() {
+    STAT_AMP_LINEAR_FWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_amp_linear_bwd() {
+    STAT_AMP_LINEAR_BWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_amp_qkv_fwd() {
+    STAT_AMP_QKV_FWD.fetch_add(1, Ordering::Relaxed);
+}
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub(crate) fn record_amp_qkv_bwd() {
+    STAT_AMP_QKV_BWD.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Snapshot of runtime dispatch counters proving which kernels executed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +270,28 @@ pub struct LinearAccelStats {
     pub metal_emb_bwd: u64,
     #[serde(default)]
     pub t5_op_fallbacks: u64,
+    #[serde(default)]
+    pub metal_ln_fwd: u64,
+    #[serde(default)]
+    pub metal_ln_bwd: u64,
+    #[serde(default)]
+    pub metal_gelu_fwd: u64,
+    #[serde(default)]
+    pub metal_gelu_bwd: u64,
+    #[serde(default)]
+    pub metal_attn_f16_fwd: u64,
+    #[serde(default)]
+    pub metal_attn_f16_bwd: u64,
+    #[serde(default)]
+    pub amp_linear_fwd: u64,
+    #[serde(default)]
+    pub amp_linear_bwd: u64,
+    #[serde(default)]
+    pub amp_qkv_fwd: u64,
+    #[serde(default)]
+    pub amp_qkv_bwd: u64,
+    #[serde(default)]
+    pub t4_op_fallbacks: u64,
 }
 
 impl LinearAccelStats {
@@ -179,6 +306,16 @@ impl LinearAccelStats {
             + self.metal_bias_grad_fused
             + self.metal_bias_grad_standalone
             + self.metal_emb_bwd
+            + self.metal_ln_fwd
+            + self.metal_ln_bwd
+            + self.metal_gelu_fwd
+            + self.metal_gelu_bwd
+            + self.metal_attn_f16_fwd
+            + self.metal_attn_f16_bwd
+            + self.amp_linear_fwd
+            + self.amp_linear_bwd
+            + self.amp_qkv_fwd
+            + self.amp_qkv_bwd
     }
 }
 
@@ -275,6 +412,93 @@ pub fn emb_bwd_accel_mode_from_env() -> Result<MetalOpMode, String> {
     }
 }
 
+pub fn ln_accel_mode() -> MetalOpMode {
+    MetalOpMode::from_u8(LN_ACCEL_MODE.load(Ordering::Relaxed))
+}
+
+pub fn set_ln_accel_mode(mode: MetalOpMode) -> Result<(), String> {
+    if mode != MetalOpMode::Stock && !mps_linear_compiled() {
+        return Err(
+            "metal layernorm acceleration requires macOS and `--features mps-linear` on bellows-train"
+                .into(),
+        );
+    }
+    LN_ACCEL_MODE.store(mode as u8, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn ln_accel_mode_from_env() -> Result<MetalOpMode, String> {
+    match std::env::var("BELLOWS_LN_BACKEND") {
+        Ok(val) if !val.trim().is_empty() => MetalOpMode::from_str(&val),
+        _ => Ok(MetalOpMode::Stock),
+    }
+}
+
+pub fn gelu_accel_mode() -> MetalOpMode {
+    MetalOpMode::from_u8(GELU_ACCEL_MODE.load(Ordering::Relaxed))
+}
+
+pub fn set_gelu_accel_mode(mode: MetalOpMode) -> Result<(), String> {
+    if mode != MetalOpMode::Stock && !mps_linear_compiled() {
+        return Err(
+            "metal gelu acceleration requires macOS and `--features mps-linear` on bellows-train"
+                .into(),
+        );
+    }
+    GELU_ACCEL_MODE.store(mode as u8, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn gelu_accel_mode_from_env() -> Result<MetalOpMode, String> {
+    match std::env::var("BELLOWS_GELU_BACKEND") {
+        Ok(val) if !val.trim().is_empty() => MetalOpMode::from_str(&val),
+        _ => Ok(MetalOpMode::Stock),
+    }
+}
+
+pub fn precision_mode() -> PrecisionMode {
+    PrecisionMode::from_u8(PRECISION_MODE.load(Ordering::Relaxed))
+}
+
+/// Effective FP32 linear backend mode: respects explicit `--linear-backend` in FP32 mode, and
+/// upgrades FP32-protected layers (such as `lm_head`) to `MpsSplitK` under `AmpFp16` so they
+/// run on Apple MPS FP32 instead of falling back to WGSL.
+#[inline]
+fn effective_fp32_linear_mode() -> LinearAccelMode {
+    let mode = linear_accel_mode();
+    if mode != LinearAccelMode::Stock {
+        mode
+    } else if precision_mode() == PrecisionMode::AmpFp16 && mps_linear_compiled() {
+        LinearAccelMode::MpsSplitK
+    } else {
+        LinearAccelMode::Stock
+    }
+}
+
+/// Effective FP32 linear bias-gradient mode (upgrades to `Metal` under `AmpFp16` for FP32 layers).
+#[inline]
+fn effective_fp32_bias_grad_mode() -> MetalOpMode {
+    let mode = bias_grad_accel_mode();
+    if mode != MetalOpMode::Stock {
+        mode
+    } else if precision_mode() == PrecisionMode::AmpFp16 && mps_linear_compiled() {
+        MetalOpMode::Metal
+    } else {
+        MetalOpMode::Stock
+    }
+}
+
+pub fn set_precision_mode(mode: PrecisionMode) {
+    PRECISION_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+pub fn precision_mode_from_env() -> Result<PrecisionMode, String> {
+    match std::env::var("BELLOWS_PRECISION") {
+        Ok(val) if !val.trim().is_empty() => PrecisionMode::from_str(&val),
+        _ => Ok(PrecisionMode::Fp32),
+    }
+}
+
 pub fn skip_empty_submits() -> bool {
     SKIP_EMPTY_SUBMITS.load(Ordering::Relaxed)
 }
@@ -308,6 +532,17 @@ pub fn linear_accel_stats() -> LinearAccelStats {
         metal_bias_grad_standalone: STAT_METAL_BIAS_GRAD_STANDALONE.load(Ordering::Relaxed),
         metal_emb_bwd: STAT_METAL_EMB_BWD.load(Ordering::Relaxed),
         t5_op_fallbacks: STAT_T5_OP_FALLBACKS.load(Ordering::Relaxed),
+        metal_ln_fwd: STAT_METAL_LN_FWD.load(Ordering::Relaxed),
+        metal_ln_bwd: STAT_METAL_LN_BWD.load(Ordering::Relaxed),
+        metal_gelu_fwd: STAT_METAL_GELU_FWD.load(Ordering::Relaxed),
+        metal_gelu_bwd: STAT_METAL_GELU_BWD.load(Ordering::Relaxed),
+        metal_attn_f16_fwd: STAT_METAL_ATTN_F16_FWD.load(Ordering::Relaxed),
+        metal_attn_f16_bwd: STAT_METAL_ATTN_F16_BWD.load(Ordering::Relaxed),
+        amp_linear_fwd: STAT_AMP_LINEAR_FWD.load(Ordering::Relaxed),
+        amp_linear_bwd: STAT_AMP_LINEAR_BWD.load(Ordering::Relaxed),
+        amp_qkv_fwd: STAT_AMP_QKV_FWD.load(Ordering::Relaxed),
+        amp_qkv_bwd: STAT_AMP_QKV_BWD.load(Ordering::Relaxed),
+        t4_op_fallbacks: STAT_T4_OP_FALLBACKS.load(Ordering::Relaxed),
     }
 }
 
@@ -325,13 +560,24 @@ pub fn reset_linear_accel_stats() {
     STAT_METAL_BIAS_GRAD_STANDALONE.store(0, Ordering::Relaxed);
     STAT_METAL_EMB_BWD.store(0, Ordering::Relaxed);
     STAT_T5_OP_FALLBACKS.store(0, Ordering::Relaxed);
+    STAT_METAL_LN_FWD.store(0, Ordering::Relaxed);
+    STAT_METAL_LN_BWD.store(0, Ordering::Relaxed);
+    STAT_METAL_GELU_FWD.store(0, Ordering::Relaxed);
+    STAT_METAL_GELU_BWD.store(0, Ordering::Relaxed);
+    STAT_METAL_ATTN_F16_FWD.store(0, Ordering::Relaxed);
+    STAT_METAL_ATTN_F16_BWD.store(0, Ordering::Relaxed);
+    STAT_AMP_LINEAR_FWD.store(0, Ordering::Relaxed);
+    STAT_AMP_LINEAR_BWD.store(0, Ordering::Relaxed);
+    STAT_AMP_QKV_FWD.store(0, Ordering::Relaxed);
+    STAT_AMP_QKV_BWD.store(0, Ordering::Relaxed);
+    STAT_T4_OP_FALLBACKS.store(0, Ordering::Relaxed);
 }
 
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
-struct WgpuMetalInterop {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    ctx: Mutex<MetalExternalContext>,
+pub(crate) struct WgpuMetalInterop {
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) ctx: Mutex<MetalExternalContext>,
 }
 
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
@@ -455,6 +701,27 @@ pub fn wgpu_metal_audit_t5_pipelines(
     Err("mps-linear feature not compiled".into())
 }
 
+#[cfg(all(target_os = "macos", feature = "mps-linear"))]
+pub fn wgpu_metal_audit_t4_pipelines(
+    discrete_index: usize,
+) -> Result<Vec<(String, u32, u32)>, String> {
+    let wgpu_dev = WgpuDevice::new(WgpuDeviceKind::DiscreteGpu(discrete_index));
+    let interop = {
+        let reg = interop_registry().lock().unwrap();
+        reg.get(&wgpu_dev.to_id()).cloned()
+    }
+    .ok_or_else(|| "wgpu Metal interop not registered for device".to_string())?;
+    let ctx = interop.ctx.lock().unwrap();
+    ctx.audit_t4_pipelines()
+}
+
+#[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+pub fn wgpu_metal_audit_t4_pipelines(
+    _discrete_index: usize,
+) -> Result<Vec<(String, u32, u32)>, String> {
+    Err("mps-linear feature not compiled".into())
+}
+
 /// Wait for the last asynchronously committed external Metal command buffer on all registered
 /// `wgpu` Metal interop contexts. Needed when `--skip-empty-submits` is enabled or when draining
 /// trace completion handlers before reading records.
@@ -551,12 +818,26 @@ fn causal_mask_bool<B: Backend>(
     B::bool_expand(base, Shape::new([b, h, t, t]))
 }
 
+fn cast_float_if_needed<B: Backend>(t: FloatTensor<B>, target: FloatDType) -> FloatTensor<B> {
+    let target_dt: DType = target.into();
+    if t.dtype() == target_dt {
+        t
+    } else {
+        B::float_cast(t, target)
+    }
+}
+
 fn causal_attn_fwd_fallback<B: Backend>(
     q: FloatTensor<B>,
     k: FloatTensor<B>,
     v: FloatTensor<B>,
     n_heads: usize,
 ) -> (FloatTensor<B>, FloatTensor<B>) {
+    let orig_dtype = q.dtype();
+    let q = cast_float_if_needed::<B>(q, FloatDType::F32);
+    let k = cast_float_if_needed::<B>(k, FloatDType::F32);
+    let v = cast_float_if_needed::<B>(v, FloatDType::F32);
+
     let q_shape = q.shape();
     let b = q_shape[0];
     let t = q_shape[1];
@@ -584,7 +865,12 @@ fn causal_attn_fwd_fallback<B: Backend>(
     );
     let attn = B::float_div(exp_s, sum_e);
     let o4 = B::float_matmul(attn, v4);
-    let o = B::float_reshape(B::float_swap_dims(o4, 1, 2), Shape::new([b, t, d]));
+    let o_f32 = B::float_reshape(B::float_swap_dims(o4, 1, 2), Shape::new([b, t, d]));
+    let o = if orig_dtype == DType::F16 {
+        B::float_cast(o_f32, FloatDType::F16)
+    } else {
+        o_f32
+    };
     (o, lse)
 }
 
@@ -598,6 +884,14 @@ fn causal_attn_bwd_fallback<B: Backend>(
     grad_o: FloatTensor<B>,
     n_heads: usize,
 ) -> (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>) {
+    let orig_dtype = q.dtype();
+    let q = cast_float_if_needed::<B>(q, FloatDType::F32);
+    let k = cast_float_if_needed::<B>(k, FloatDType::F32);
+    let v = cast_float_if_needed::<B>(v, FloatDType::F32);
+    let o = cast_float_if_needed::<B>(o, FloatDType::F32);
+    let lse = cast_float_if_needed::<B>(lse, FloatDType::F32);
+    let grad_o = cast_float_if_needed::<B>(grad_o, FloatDType::F32);
+
     let q_shape = q.shape();
     let b = q_shape[0];
     let t = q_shape[1];
@@ -633,10 +927,328 @@ fn causal_attn_bwd_fallback<B: Backend>(
     let dq4 = B::float_matmul(ds.clone(), k4);
     let dk4 = B::float_matmul(B::float_swap_dims(ds, 2, 3), q4);
 
-    let dq = B::float_reshape(B::float_swap_dims(dq4, 1, 2), Shape::new([b, t, d]));
-    let dk = B::float_reshape(B::float_swap_dims(dk4, 1, 2), Shape::new([b, t, d]));
-    let dv = B::float_reshape(B::float_swap_dims(dv4, 1, 2), Shape::new([b, t, d]));
-    (dq, dk, dv)
+    let dq_f32 = B::float_reshape(B::float_swap_dims(dq4, 1, 2), Shape::new([b, t, d]));
+    let dk_f32 = B::float_reshape(B::float_swap_dims(dk4, 1, 2), Shape::new([b, t, d]));
+    let dv_f32 = B::float_reshape(B::float_swap_dims(dv4, 1, 2), Shape::new([b, t, d]));
+    if orig_dtype == DType::F16 {
+        (
+            B::float_cast(dq_f32, FloatDType::F16),
+            B::float_cast(dk_f32, FloatDType::F16),
+            B::float_cast(dv_f32, FloatDType::F16),
+        )
+    } else {
+        (dq_f32, dk_f32, dv_f32)
+    }
+}
+
+fn layernorm_fwd_fallback<B: Backend>(
+    x: FloatTensor<B>,
+    gamma: FloatTensor<B>,
+    beta: Option<FloatTensor<B>>,
+    eps: f32,
+    out_f16: bool,
+) -> (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>) {
+    let x_shape = x.shape();
+    let rank = x_shape.num_dims();
+    let d = x_shape[rank - 1];
+    let m = x_shape.num_elements() / d;
+    let x2 = B::float_reshape(x, Shape::new([m, d]));
+    let mean2 = B::float_mean_dim(x2.clone(), 1);
+    let centered = B::float_sub(x2, mean2.clone());
+    let var2 = B::float_mean_dim(B::float_mul(centered.clone(), centered.clone()), 1);
+    let rstd2 = B::float_recip(B::float_sqrt(B::float_add_scalar(var2, eps.into())));
+    let xhat = B::float_mul(centered, rstd2.clone());
+    let g2 = B::float_reshape(gamma, Shape::new([1, d]));
+    let mut y2 = B::float_mul(xhat, g2);
+    if let Some(b) = beta {
+        let b2 = B::float_reshape(b, Shape::new([1, d]));
+        y2 = B::float_add(y2, b2);
+    }
+    let y_f32 = B::float_reshape(y2, x_shape);
+    let y = if out_f16 {
+        B::float_cast(y_f32, FloatDType::F16)
+    } else {
+        y_f32
+    };
+    let mean = B::float_reshape(mean2, Shape::new([m]));
+    let rstd = B::float_reshape(rstd2, Shape::new([m]));
+    (y, mean, rstd)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn layernorm_bwd_fallback<B: Backend>(
+    x: FloatTensor<B>,
+    grad_y: FloatTensor<B>,
+    gamma: FloatTensor<B>,
+    mean: FloatTensor<B>,
+    rstd: FloatTensor<B>,
+    want_db: bool,
+) -> (FloatTensor<B>, FloatTensor<B>, Option<FloatTensor<B>>) {
+    let x_shape = x.shape();
+    let rank = x_shape.num_dims();
+    let d = x_shape[rank - 1];
+    let m = x_shape.num_elements() / d;
+    let x2 = B::float_reshape(x, Shape::new([m, d]));
+    let dy_f32 = cast_float_if_needed::<B>(grad_y, FloatDType::F32);
+    let dy2 = B::float_reshape(dy_f32, Shape::new([m, d]));
+    let mean2 = B::float_reshape(mean, Shape::new([m, 1]));
+    let rstd2 = B::float_reshape(rstd, Shape::new([m, 1]));
+    let g2 = B::float_reshape(gamma, Shape::new([1, d]));
+
+    let xhat = B::float_mul(B::float_sub(x2, mean2), rstd2.clone());
+    let dy_g = B::float_mul(dy2.clone(), g2);
+    let c1 = B::float_mean_dim(dy_g.clone(), 1);
+    let c2 = B::float_mean_dim(B::float_mul(dy_g.clone(), xhat.clone()), 1);
+    let dx2 = B::float_mul(
+        B::float_sub(B::float_sub(dy_g, c1), B::float_mul(xhat.clone(), c2)),
+        rstd2,
+    );
+    let dx = B::float_reshape(dx2, x_shape);
+    let dg = B::float_reshape(
+        B::float_sum_dim(B::float_mul(dy2.clone(), xhat), 0),
+        Shape::new([d]),
+    );
+    let db = want_db.then(|| B::float_reshape(B::float_sum_dim(dy2, 0), Shape::new([d])));
+    (dx, dg, db)
+}
+
+fn gelu_fwd_fallback<B: Backend>(x: FloatTensor<B>) -> FloatTensor<B> {
+    let orig_dtype = x.dtype();
+    let xf = cast_float_if_needed::<B>(x, FloatDType::F32);
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let erf_v = B::float_erf(B::float_mul_scalar(xf.clone(), inv_sqrt2.into()));
+    let y_f32 = B::float_mul(
+        B::float_mul_scalar(xf, 0.5_f32.into()),
+        B::float_add_scalar(erf_v, 1.0_f32.into()),
+    );
+    if orig_dtype == DType::F16 {
+        B::float_cast(y_f32, FloatDType::F16)
+    } else {
+        y_f32
+    }
+}
+
+fn gelu_bwd_fallback<B: Backend>(x: FloatTensor<B>, grad_y: FloatTensor<B>) -> FloatTensor<B> {
+    let orig_dtype = x.dtype();
+    let xf = cast_float_if_needed::<B>(x, FloatDType::F32);
+    let dy = cast_float_if_needed::<B>(grad_y, FloatDType::F32);
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let inv_sqrt_2pi: f32 = (2.0 * std::f32::consts::PI).sqrt().recip();
+    let cdf = B::float_mul_scalar(
+        B::float_add_scalar(
+            B::float_erf(B::float_mul_scalar(xf.clone(), inv_sqrt2.into())),
+            1.0_f32.into(),
+        ),
+        0.5_f32.into(),
+    );
+    let pdf = B::float_mul_scalar(
+        B::float_exp(B::float_mul_scalar(
+            B::float_mul(xf.clone(), xf.clone()),
+            (-0.5_f32).into(),
+        )),
+        inv_sqrt_2pi.into(),
+    );
+    let grad_scale = B::float_add(cdf, B::float_mul(xf, pdf));
+    let dx_f32 = B::float_mul(dy, grad_scale);
+    if orig_dtype == DType::F16 {
+        B::float_cast(dx_f32, FloatDType::F16)
+    } else {
+        dx_f32
+    }
+}
+
+fn amp_linear_fwd_fallback<B: Backend>(
+    x: FloatTensor<B>,
+    weight: FloatTensor<B>,
+    bias: Option<FloatTensor<B>>,
+    out_f16: bool,
+) -> (FloatTensor<B>, FloatTensor<B>) {
+    let w_shape = weight.shape();
+    let d_in = w_shape[0];
+    let d_out = w_shape[1];
+    let store_t = amp_linear_store_w_transposed(d_in, d_out);
+
+    let w_f16_base = B::float_cast(weight, FloatDType::F16);
+    let w_f16_saved = if store_t {
+        B::float_swap_dims(w_f16_base.clone(), 0, 1)
+    } else {
+        w_f16_base.clone()
+    };
+
+    // Match AMP rounding semantics: round X & W to FP16, accumulate strictly in FP32.
+    let x_q = B::float_cast(
+        cast_float_if_needed::<B>(x, FloatDType::F16),
+        FloatDType::F32,
+    );
+    let w_q = B::float_cast(w_f16_base, FloatDType::F32);
+    let y_f32 = <B as ModuleOps<B>>::linear(x_q, w_q, bias);
+    let y = if out_f16 {
+        B::float_cast(y_f32, FloatDType::F16)
+    } else {
+        y_f32
+    };
+    (y, w_f16_saved)
+}
+
+fn recover_amp_w_f32<B: Backend>(
+    w_f16: FloatTensor<B>,
+    d_in: usize,
+    d_out: usize,
+) -> FloatTensor<B> {
+    let store_t = amp_linear_store_w_transposed(d_in, d_out);
+    let wf = cast_float_if_needed::<B>(w_f16, FloatDType::F32);
+    if store_t {
+        B::float_swap_dims(wf, 0, 1)
+    } else {
+        wf
+    }
+}
+
+fn amp_linear_x_bwd_fallback<B: Backend>(
+    w_f16: FloatTensor<B>,
+    grad_y: FloatTensor<B>,
+    d_in: usize,
+    d_out: usize,
+    dx_f16: bool,
+) -> FloatTensor<B> {
+    let w_f32 = recover_amp_w_f32::<B>(w_f16, d_in, d_out);
+    let g_q = B::float_cast(
+        cast_float_if_needed::<B>(grad_y, FloatDType::F16),
+        FloatDType::F32,
+    );
+    let dx_f32 = <B as ModuleOps<B>>::linear_x_backward(w_f32, g_q);
+    if dx_f16 {
+        B::float_cast(dx_f32, FloatDType::F16)
+    } else {
+        dx_f32
+    }
+}
+
+fn amp_linear_w_bwd_fallback<B: Backend>(
+    x: FloatTensor<B>,
+    grad_y: FloatTensor<B>,
+) -> FloatTensor<B> {
+    let x_q = B::float_cast(
+        cast_float_if_needed::<B>(x, FloatDType::F16),
+        FloatDType::F32,
+    );
+    let g_q = B::float_cast(
+        cast_float_if_needed::<B>(grad_y, FloatDType::F16),
+        FloatDType::F32,
+    );
+    <B as ModuleOps<B>>::linear_weight_backward(x_q, g_q)
+}
+
+fn amp_linear_b_bwd_fallback<B: Backend>(grad_y: FloatTensor<B>) -> FloatTensor<B> {
+    let g_f32 = cast_float_if_needed::<B>(grad_y, FloatDType::F32);
+    <B as ModuleOps<B>>::linear_bias_backward(g_f32)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn amp_qkv_attn_fwd_fallback<B: Backend>(
+    x: FloatTensor<B>,
+    wq: FloatTensor<B>,
+    wk: FloatTensor<B>,
+    wv: FloatTensor<B>,
+    biases: Option<[FloatTensor<B>; 3]>,
+    n_heads: usize,
+) -> (
+    FloatTensor<B>,
+    FloatTensor<B>,
+    FloatTensor<B>,
+    FloatTensor<B>,
+    FloatTensor<B>,
+    FloatTensor<B>,
+    FloatTensor<B>,
+) {
+    let [bq, bk, bv] = match biases {
+        Some([q, k, v]) => [Some(q), Some(k), Some(v)],
+        None => [None, None, None],
+    };
+    let wq_t_f16 = B::float_swap_dims(B::float_cast(wq.clone(), FloatDType::F16), 0, 1);
+    let wk_t_f16 = B::float_swap_dims(B::float_cast(wk.clone(), FloatDType::F16), 0, 1);
+    let wv_t_f16 = B::float_swap_dims(B::float_cast(wv.clone(), FloatDType::F16), 0, 1);
+    let wqkv_t = B::float_cat(vec![wq_t_f16, wk_t_f16, wv_t_f16], 0);
+
+    let (q, _) = amp_linear_fwd_fallback::<B>(x.clone(), wq, bq, true);
+    let (k, _) = amp_linear_fwd_fallback::<B>(x.clone(), wk, bk, true);
+    let (v, _) = amp_linear_fwd_fallback::<B>(x, wv, bv, true);
+    let q_f32 = cast_float_if_needed::<B>(q.clone(), FloatDType::F32);
+    let k_f32 = cast_float_if_needed::<B>(k.clone(), FloatDType::F32);
+    let v_f32 = cast_float_if_needed::<B>(v.clone(), FloatDType::F32);
+    let (o_f32, lse) = causal_attn_fwd_fallback::<B>(q_f32, k_f32, v_f32, n_heads);
+    let o_f16 = B::float_cast(o_f32.clone(), FloatDType::F16);
+    (o_f16, o_f32, lse, q, k, v, wqkv_t)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn amp_qkv_attn_bwd_fallback<B: Backend>(
+    x: FloatTensor<B>,
+    wqkv_t: FloatTensor<B>,
+    q: FloatTensor<B>,
+    k: FloatTensor<B>,
+    v: FloatTensor<B>,
+    o: FloatTensor<B>,
+    lse: FloatTensor<B>,
+    grad_o: FloatTensor<B>,
+    n_heads: usize,
+    want_bias: bool,
+) -> (
+    FloatTensor<B>,
+    FloatTensor<B>,
+    FloatTensor<B>,
+    FloatTensor<B>,
+    Option<[FloatTensor<B>; 3]>,
+) {
+    let (dq, dk, dv) = causal_attn_bwd_fallback::<B>(q, k, v, o, lse, grad_o, n_heads);
+    let wqkv_f32 = cast_float_if_needed::<B>(wqkv_t, FloatDType::F32);
+    let d = wqkv_f32.shape()[1];
+    let wq_f32 = B::float_swap_dims(
+        B::float_slice(wqkv_f32.clone(), &[Slice::from(0..d), Slice::from(0..d)]),
+        0,
+        1,
+    );
+    let wk_f32 = B::float_swap_dims(
+        B::float_slice(
+            wqkv_f32.clone(),
+            &[Slice::from(d..(2 * d)), Slice::from(0..d)],
+        ),
+        0,
+        1,
+    );
+    let wv_f32 = B::float_swap_dims(
+        B::float_slice(
+            wqkv_f32,
+            &[Slice::from((2 * d)..(3 * d)), Slice::from(0..d)],
+        ),
+        0,
+        1,
+    );
+
+    let dq_f32 = cast_float_if_needed::<B>(dq.clone(), FloatDType::F32);
+    let dk_f32 = cast_float_if_needed::<B>(dk.clone(), FloatDType::F32);
+    let dv_f32 = cast_float_if_needed::<B>(dv.clone(), FloatDType::F32);
+    let dx_q = <B as ModuleOps<B>>::linear_x_backward(wq_f32, dq_f32.clone());
+    let dx_k = <B as ModuleOps<B>>::linear_x_backward(wk_f32, dk_f32.clone());
+    let dx_v = <B as ModuleOps<B>>::linear_x_backward(wv_f32, dv_f32.clone());
+    let dx = B::float_cast(
+        B::float_add(B::float_add(dx_q, dx_k), dx_v),
+        FloatDType::F16,
+    );
+
+    let x_f32 = cast_float_if_needed::<B>(x, FloatDType::F32);
+    let dwq = <B as ModuleOps<B>>::linear_weight_backward(x_f32.clone(), dq_f32.clone());
+    let dwk = <B as ModuleOps<B>>::linear_weight_backward(x_f32.clone(), dk_f32.clone());
+    let dwv = <B as ModuleOps<B>>::linear_weight_backward(x_f32, dv_f32.clone());
+
+    let db = want_bias.then(|| {
+        [
+            <B as ModuleOps<B>>::linear_bias_backward(dq_f32),
+            <B as ModuleOps<B>>::linear_bias_backward(dk_f32),
+            <B as ModuleOps<B>>::linear_bias_backward(dv_f32),
+        ]
+    });
+    (dx, dwq, dwk, dwv, db)
 }
 
 #[backend_extension(Autodiff, Cube, Flex)]
@@ -708,6 +1320,222 @@ pub trait BellowsLinearBackend: Backend {
         output_grad: FloatTensor<Self>,
         indices: IntTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    // ---- T4: Fused Wave64 LayerNorm (FP32->FP32 and FP32->FP16; strict FP32 stats) ----
+    fn bellows_layernorm_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self>;
+
+    fn bellows_layernorm_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self>;
+
+    #[allow(clippy::type_complexity)]
+    fn bellows_layernorm_fwd_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    #[allow(clippy::type_complexity)]
+    fn bellows_layernorm_fwd_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    #[allow(clippy::too_many_arguments)]
+    fn bellows_layernorm_bwd_no_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn bellows_layernorm_bwd_with_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    // ---- T4: Fused Wave64 GELU (FP32 and FP16-IO / strict FP32 erf) ----
+    fn bellows_gelu(x: FloatTensor<Self>) -> FloatTensor<Self>;
+
+    fn bellows_gelu_bwd(x: FloatTensor<Self>, grad_y: FloatTensor<Self>) -> FloatTensor<Self>;
+
+    // ---- T4: AMP Linear (MPS_F16 strict FP32 acc + Batched Split-K dW -> FP32) ----
+    fn bellows_amp_linear_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self>;
+
+    fn bellows_amp_linear_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self>;
+
+    fn bellows_amp_linear_fwd_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    fn bellows_amp_linear_fwd_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    #[allow(clippy::type_complexity)]
+    fn bellows_amp_linear_xwb_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
+    fn bellows_amp_linear_xw_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    fn bellows_amp_linear_x_backward(
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+        dx_f16: bool,
+    ) -> FloatTensor<Self>;
+
+    fn bellows_amp_linear_w_backward(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> FloatTensor<Self>;
+
+    fn bellows_amp_linear_b_backward(grad_y: FloatTensor<Self>) -> FloatTensor<Self>;
+
+    // ---- T4: Fused AMP QKV Projection + FP16-IO Causal Attention ----
+    fn bellows_amp_qkv_attn_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn bellows_amp_qkv_attn_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self>;
+
+    #[allow(clippy::type_complexity)]
+    fn bellows_amp_qkv_attn_fwd_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    );
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn bellows_amp_qkv_attn_fwd_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    );
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn bellows_amp_qkv_attn_bwd_no_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    );
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn bellows_amp_qkv_attn_bwd_with_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    );
 }
 
 impl BellowsLinearBackend for Flex {
@@ -809,6 +1637,268 @@ impl BellowsLinearBackend for Flex {
     ) -> FloatTensor<Self> {
         <Flex as ModuleOps<Flex>>::embedding_backward(weights, output_grad, indices)
     }
+
+    fn bellows_layernorm_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        layernorm_fwd_fallback::<Flex>(x, gamma, None, eps, out_f16).0
+    }
+
+    fn bellows_layernorm_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        layernorm_fwd_fallback::<Flex>(x, gamma, Some(beta), eps, out_f16).0
+    }
+
+    fn bellows_layernorm_fwd_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        layernorm_fwd_fallback::<Flex>(x, gamma, None, eps, out_f16)
+    }
+
+    fn bellows_layernorm_fwd_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        layernorm_fwd_fallback::<Flex>(x, gamma, Some(beta), eps, out_f16)
+    }
+
+    fn bellows_layernorm_bwd_no_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        _eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let (dx, dg, _) = layernorm_bwd_fallback::<Flex>(x, grad_y, gamma, mean, rstd, false);
+        (dx, dg)
+    }
+
+    fn bellows_layernorm_bwd_with_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        _eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let (dx, dg, db) = layernorm_bwd_fallback::<Flex>(x, grad_y, gamma, mean, rstd, true);
+        (dx, dg, db.unwrap())
+    }
+
+    fn bellows_gelu(x: FloatTensor<Self>) -> FloatTensor<Self> {
+        gelu_fwd_fallback::<Flex>(x)
+    }
+
+    fn bellows_gelu_bwd(x: FloatTensor<Self>, grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        gelu_bwd_fallback::<Flex>(x, grad_y)
+    }
+
+    fn bellows_amp_linear_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        amp_linear_fwd_fallback::<Flex>(x, weight, None, out_f16).0
+    }
+
+    fn bellows_amp_linear_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        amp_linear_fwd_fallback::<Flex>(x, weight, Some(bias), out_f16).0
+    }
+
+    fn bellows_amp_linear_fwd_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        amp_linear_fwd_fallback::<Flex>(x, weight, None, out_f16)
+    }
+
+    fn bellows_amp_linear_fwd_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        amp_linear_fwd_fallback::<Flex>(x, weight, Some(bias), out_f16)
+    }
+
+    fn bellows_amp_linear_xwb_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let dx_f16 = x.dtype() == DType::F16;
+        let dx = amp_linear_x_bwd_fallback::<Flex>(w_f16, grad_y.clone(), d_in, d_out, dx_f16);
+        let dw = amp_linear_w_bwd_fallback::<Flex>(x, grad_y.clone());
+        let db = amp_linear_b_bwd_fallback::<Flex>(grad_y);
+        (dx, dw, db)
+    }
+
+    fn bellows_amp_linear_xw_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let dx_f16 = x.dtype() == DType::F16;
+        let dx = amp_linear_x_bwd_fallback::<Flex>(w_f16, grad_y.clone(), d_in, d_out, dx_f16);
+        let dw = amp_linear_w_bwd_fallback::<Flex>(x, grad_y);
+        (dx, dw)
+    }
+
+    fn bellows_amp_linear_x_backward(
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+        dx_f16: bool,
+    ) -> FloatTensor<Self> {
+        amp_linear_x_bwd_fallback::<Flex>(w_f16, grad_y, d_in, d_out, dx_f16)
+    }
+
+    fn bellows_amp_linear_w_backward(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        _d_in: usize,
+        _d_out: usize,
+    ) -> FloatTensor<Self> {
+        amp_linear_w_bwd_fallback::<Flex>(x, grad_y)
+    }
+
+    fn bellows_amp_linear_b_backward(grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        amp_linear_b_bwd_fallback::<Flex>(grad_y)
+    }
+
+    fn bellows_amp_qkv_attn_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        amp_qkv_attn_fwd_fallback::<Flex>(x, wq, wk, wv, None, n_heads).0
+    }
+
+    fn bellows_amp_qkv_attn_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        amp_qkv_attn_fwd_fallback::<Flex>(x, wq, wk, wv, Some([bq, bk, bv]), n_heads).0
+    }
+
+    fn bellows_amp_qkv_attn_fwd_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        amp_qkv_attn_fwd_fallback::<Flex>(x, wq, wk, wv, None, n_heads)
+    }
+
+    fn bellows_amp_qkv_attn_fwd_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        amp_qkv_attn_fwd_fallback::<Flex>(x, wq, wk, wv, Some([bq, bk, bv]), n_heads)
+    }
+
+    fn bellows_amp_qkv_attn_bwd_no_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        let (dx, dwq, dwk, dwv, _) =
+            amp_qkv_attn_bwd_fallback::<Flex>(x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, false);
+        (dx, dwq, dwk, dwv)
+    }
+
+    fn bellows_amp_qkv_attn_bwd_with_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        let (dx, dwq, dwk, dwv, db) =
+            amp_qkv_attn_bwd_fallback::<Flex>(x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, true);
+        let [dbq, dbk, dbv] = db.unwrap();
+        (dx, dwq, dwk, dwv, dbq, dbk, dbv)
+    }
 }
 
 impl<B: BellowsLinearBackend, C: CheckpointStrategy> BellowsLinearBackend for Autodiff<B, C> {
@@ -907,7 +1997,7 @@ impl<B: BellowsLinearBackend, C: CheckpointStrategy> BellowsLinearBackend for Au
                     .map(|id| checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(id));
 
                 if let Some(node_b) = node_bias {
-                    let use_metal_bias = bias_grad_accel_mode() == MetalOpMode::Metal;
+                    let use_metal_bias = effective_fp32_bias_grad_mode() == MetalOpMode::Metal;
                     match (node_x, node_weight) {
                         (Some(nx), Some(nw)) => {
                             if use_metal_bias {
@@ -1192,6 +2282,783 @@ impl<B: BellowsLinearBackend, C: CheckpointStrategy> BellowsLinearBackend for Au
         _indices: IntTensor<Self>,
     ) -> FloatTensor<Self> {
         panic!("Cannot differentiate bellows_embedding_backward.");
+    }
+
+    fn bellows_layernorm_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct BellowsLayerNormNoBetaBackward;
+
+        impl<B: BellowsLinearBackend> Backward<B, 2> for BellowsLayerNormNoBetaBackward {
+            type State = (
+                NodeId,
+                NodeId,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                f32,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 2>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_g] = ops.parents;
+                let grad_y = grads.consume::<B>(&ops.node);
+                let (x_id, g_id, mean, rstd, eps) = ops.state;
+                let x = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(x_id);
+                let gamma = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(g_id);
+                let (dx, dg) = B::bellows_layernorm_bwd_no_beta(x, grad_y, gamma, mean, rstd, eps);
+                if let Some(nx) = node_x {
+                    grads.register::<B>(nx.id, dx);
+                }
+                if let Some(ng) = node_g {
+                    grads.register::<B>(ng.id, dg);
+                }
+            }
+        }
+
+        match BellowsLayerNormNoBetaBackward
+            .prepare::<C>([x.node(), gamma.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_id = prep.checkpoint(&x);
+                let g_id = prep.checkpoint(&gamma);
+                let (y, mean, rstd) = B::bellows_layernorm_fwd_no_beta(
+                    x.into_primitive(),
+                    gamma.into_primitive(),
+                    eps,
+                    out_f16,
+                );
+                prep.finish((x_id, g_id, mean, rstd, eps), y)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (y, _, _) = B::bellows_layernorm_fwd_no_beta(
+                    x.into_primitive(),
+                    gamma.into_primitive(),
+                    eps,
+                    out_f16,
+                );
+                prep.finish(y)
+            }
+        }
+    }
+
+    fn bellows_layernorm_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct BellowsLayerNormWithBetaBackward;
+
+        impl<B: BellowsLinearBackend> Backward<B, 3> for BellowsLayerNormWithBetaBackward {
+            type State = (
+                NodeId,
+                NodeId,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                f32,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 3>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_g, node_b] = ops.parents;
+                let grad_y = grads.consume::<B>(&ops.node);
+                let (x_id, g_id, mean, rstd, eps) = ops.state;
+                let x = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(x_id);
+                let gamma = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(g_id);
+                if let Some(nb) = node_b {
+                    let (dx, dg, db) =
+                        B::bellows_layernorm_bwd_with_beta(x, grad_y, gamma, mean, rstd, eps);
+                    if let Some(nx) = node_x {
+                        grads.register::<B>(nx.id, dx);
+                    }
+                    if let Some(ng) = node_g {
+                        grads.register::<B>(ng.id, dg);
+                    }
+                    grads.register::<B>(nb.id, db);
+                } else {
+                    let (dx, dg) =
+                        B::bellows_layernorm_bwd_no_beta(x, grad_y, gamma, mean, rstd, eps);
+                    if let Some(nx) = node_x {
+                        grads.register::<B>(nx.id, dx);
+                    }
+                    if let Some(ng) = node_g {
+                        grads.register::<B>(ng.id, dg);
+                    }
+                }
+            }
+        }
+
+        match BellowsLayerNormWithBetaBackward
+            .prepare::<C>([x.node(), gamma.node(), beta.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_id = prep.checkpoint(&x);
+                let g_id = prep.checkpoint(&gamma);
+                let (y, mean, rstd) = B::bellows_layernorm_fwd_with_beta(
+                    x.into_primitive(),
+                    gamma.into_primitive(),
+                    beta.into_primitive(),
+                    eps,
+                    out_f16,
+                );
+                prep.finish((x_id, g_id, mean, rstd, eps), y)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (y, _, _) = B::bellows_layernorm_fwd_with_beta(
+                    x.into_primitive(),
+                    gamma.into_primitive(),
+                    beta.into_primitive(),
+                    eps,
+                    out_f16,
+                );
+                prep.finish(y)
+            }
+        }
+    }
+
+    fn bellows_layernorm_fwd_no_beta(
+        _x: FloatTensor<Self>,
+        _gamma: FloatTensor<Self>,
+        _eps: f32,
+        _out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Use bellows_layernorm_no_beta for autodiff forward.");
+    }
+
+    fn bellows_layernorm_fwd_with_beta(
+        _x: FloatTensor<Self>,
+        _gamma: FloatTensor<Self>,
+        _beta: FloatTensor<Self>,
+        _eps: f32,
+        _out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Use bellows_layernorm_with_beta for autodiff forward.");
+    }
+
+    fn bellows_layernorm_bwd_no_beta(
+        _x: FloatTensor<Self>,
+        _grad_y: FloatTensor<Self>,
+        _gamma: FloatTensor<Self>,
+        _mean: FloatTensor<Self>,
+        _rstd: FloatTensor<Self>,
+        _eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Cannot differentiate bellows_layernorm_bwd_no_beta.");
+    }
+
+    fn bellows_layernorm_bwd_with_beta(
+        _x: FloatTensor<Self>,
+        _grad_y: FloatTensor<Self>,
+        _gamma: FloatTensor<Self>,
+        _mean: FloatTensor<Self>,
+        _rstd: FloatTensor<Self>,
+        _eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Cannot differentiate bellows_layernorm_bwd_with_beta.");
+    }
+
+    fn bellows_gelu(x: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct BellowsGeluBackward;
+
+        impl<B: BellowsLinearBackend> Backward<B, 1> for BellowsGeluBackward {
+            type State = NodeId;
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 1>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x] = ops.parents;
+                let grad_y = grads.consume::<B>(&ops.node);
+                if let Some(nx) = node_x {
+                    let x = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(ops.state);
+                    let dx = B::bellows_gelu_bwd(x, grad_y);
+                    grads.register::<B>(nx.id, dx);
+                }
+            }
+        }
+
+        match BellowsGeluBackward
+            .prepare::<C>([x.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_id = prep.checkpoint(&x);
+                prep.finish(x_id, B::bellows_gelu(x.into_primitive()))
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::bellows_gelu(x.into_primitive())),
+        }
+    }
+
+    fn bellows_gelu_bwd(_x: FloatTensor<Self>, _grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        panic!("Cannot differentiate bellows_gelu_bwd.");
+    }
+
+    fn bellows_amp_linear_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct BellowsAmpLinearNoBiasBackward;
+
+        impl<B: BellowsLinearBackend> Backward<B, 2> for BellowsAmpLinearNoBiasBackward {
+            type State = (
+                Option<NodeId>,
+                Option<B::FloatTensorPrimitive>,
+                usize,
+                usize,
+                bool,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 2>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_w] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (x_id, w_f16, d_in, d_out, dx_f16) = ops.state;
+                let x =
+                    x_id.map(|id| checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(id));
+                match (node_x, node_w) {
+                    (Some(nx), Some(nw)) => {
+                        let (dx, dw) = B::bellows_amp_linear_xw_backward(
+                            x.unwrap(),
+                            w_f16.unwrap(),
+                            grad,
+                            d_in,
+                            d_out,
+                        );
+                        grads.register::<B>(nx.id, dx);
+                        grads.register::<B>(nw.id, dw);
+                    }
+                    (Some(nx), None) => {
+                        let dx = B::bellows_amp_linear_x_backward(
+                            w_f16.unwrap(),
+                            grad,
+                            d_in,
+                            d_out,
+                            dx_f16,
+                        );
+                        grads.register::<B>(nx.id, dx);
+                    }
+                    (None, Some(nw)) => {
+                        let dw = B::bellows_amp_linear_w_backward(x.unwrap(), grad, d_in, d_out);
+                        grads.register::<B>(nw.id, dw);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+
+        let x_tracked = x.is_tracked();
+        let w_tracked = weight.is_tracked();
+        let dx_f16 = x.dtype() == DType::F16;
+        let w_shape = weight.shape();
+        let d_in = w_shape[0];
+        let d_out = w_shape[1];
+
+        match BellowsAmpLinearNoBiasBackward
+            .prepare::<C>([x.node(), weight.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_state = w_tracked.then(|| prep.checkpoint(&x));
+                let (y, w_f16) = B::bellows_amp_linear_fwd_no_bias(
+                    x.into_primitive(),
+                    weight.into_primitive(),
+                    out_f16,
+                );
+                let w_state = x_tracked.then_some(w_f16);
+                prep.finish((x_state, w_state, d_in, d_out, dx_f16), y)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (y, _) = B::bellows_amp_linear_fwd_no_bias(
+                    x.into_primitive(),
+                    weight.into_primitive(),
+                    out_f16,
+                );
+                prep.finish(y)
+            }
+        }
+    }
+
+    fn bellows_amp_linear_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct BellowsAmpLinearWithBiasBackward;
+
+        impl<B: BellowsLinearBackend> Backward<B, 3> for BellowsAmpLinearWithBiasBackward {
+            type State = (
+                Option<NodeId>,
+                Option<B::FloatTensorPrimitive>,
+                usize,
+                usize,
+                bool,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 3>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_w, node_b] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (x_id, w_f16, d_in, d_out, dx_f16) = ops.state;
+                let x =
+                    x_id.map(|id| checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(id));
+                match (node_x, node_w, node_b) {
+                    (Some(nx), Some(nw), Some(nb)) => {
+                        let (dx, dw, db) = B::bellows_amp_linear_xwb_backward(
+                            x.unwrap(),
+                            w_f16.unwrap(),
+                            grad,
+                            d_in,
+                            d_out,
+                        );
+                        grads.register::<B>(nx.id, dx);
+                        grads.register::<B>(nw.id, dw);
+                        grads.register::<B>(nb.id, db);
+                    }
+                    (Some(nx), Some(nw), None) => {
+                        let (dx, dw) = B::bellows_amp_linear_xw_backward(
+                            x.unwrap(),
+                            w_f16.unwrap(),
+                            grad,
+                            d_in,
+                            d_out,
+                        );
+                        grads.register::<B>(nx.id, dx);
+                        grads.register::<B>(nw.id, dw);
+                    }
+                    (Some(nx), None, Some(nb)) => {
+                        let dx = B::bellows_amp_linear_x_backward(
+                            w_f16.unwrap(),
+                            grad.clone(),
+                            d_in,
+                            d_out,
+                            dx_f16,
+                        );
+                        let db = B::bellows_amp_linear_b_backward(grad);
+                        grads.register::<B>(nx.id, dx);
+                        grads.register::<B>(nb.id, db);
+                    }
+                    (Some(nx), None, None) => {
+                        let dx = B::bellows_amp_linear_x_backward(
+                            w_f16.unwrap(),
+                            grad,
+                            d_in,
+                            d_out,
+                            dx_f16,
+                        );
+                        grads.register::<B>(nx.id, dx);
+                    }
+                    (None, Some(nw), Some(nb)) => {
+                        let dw =
+                            B::bellows_amp_linear_w_backward(x.unwrap(), grad.clone(), d_in, d_out);
+                        let db = B::bellows_amp_linear_b_backward(grad);
+                        grads.register::<B>(nw.id, dw);
+                        grads.register::<B>(nb.id, db);
+                    }
+                    (None, Some(nw), None) => {
+                        let dw = B::bellows_amp_linear_w_backward(x.unwrap(), grad, d_in, d_out);
+                        grads.register::<B>(nw.id, dw);
+                    }
+                    (None, None, Some(nb)) => {
+                        let db = B::bellows_amp_linear_b_backward(grad);
+                        grads.register::<B>(nb.id, db);
+                    }
+                    (None, None, None) => {}
+                }
+            }
+        }
+
+        let x_tracked = x.is_tracked();
+        let w_tracked = weight.is_tracked();
+        let dx_f16 = x.dtype() == DType::F16;
+        let w_shape = weight.shape();
+        let d_in = w_shape[0];
+        let d_out = w_shape[1];
+
+        match BellowsAmpLinearWithBiasBackward
+            .prepare::<C>([x.node(), weight.node(), bias.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_state = w_tracked.then(|| prep.checkpoint(&x));
+                let (y, w_f16) = B::bellows_amp_linear_fwd_with_bias(
+                    x.into_primitive(),
+                    weight.into_primitive(),
+                    bias.into_primitive(),
+                    out_f16,
+                );
+                let w_state = x_tracked.then_some(w_f16);
+                prep.finish((x_state, w_state, d_in, d_out, dx_f16), y)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (y, _) = B::bellows_amp_linear_fwd_with_bias(
+                    x.into_primitive(),
+                    weight.into_primitive(),
+                    bias.into_primitive(),
+                    out_f16,
+                );
+                prep.finish(y)
+            }
+        }
+    }
+
+    fn bellows_amp_linear_fwd_no_bias(
+        _x: FloatTensor<Self>,
+        _weight: FloatTensor<Self>,
+        _out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Use bellows_amp_linear_no_bias for autodiff forward.");
+    }
+
+    fn bellows_amp_linear_fwd_with_bias(
+        _x: FloatTensor<Self>,
+        _weight: FloatTensor<Self>,
+        _bias: FloatTensor<Self>,
+        _out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Use bellows_amp_linear_with_bias for autodiff forward.");
+    }
+
+    fn bellows_amp_linear_xwb_backward(
+        _x: FloatTensor<Self>,
+        _w_f16: FloatTensor<Self>,
+        _grad_y: FloatTensor<Self>,
+        _d_in: usize,
+        _d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Cannot differentiate bellows_amp_linear_xwb_backward.");
+    }
+
+    fn bellows_amp_linear_xw_backward(
+        _x: FloatTensor<Self>,
+        _w_f16: FloatTensor<Self>,
+        _grad_y: FloatTensor<Self>,
+        _d_in: usize,
+        _d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        panic!("Cannot differentiate bellows_amp_linear_xw_backward.");
+    }
+
+    fn bellows_amp_linear_x_backward(
+        _w_f16: FloatTensor<Self>,
+        _grad_y: FloatTensor<Self>,
+        _d_in: usize,
+        _d_out: usize,
+        _dx_f16: bool,
+    ) -> FloatTensor<Self> {
+        panic!("Cannot differentiate bellows_amp_linear_x_backward.");
+    }
+
+    fn bellows_amp_linear_w_backward(
+        _x: FloatTensor<Self>,
+        _grad_y: FloatTensor<Self>,
+        _d_in: usize,
+        _d_out: usize,
+    ) -> FloatTensor<Self> {
+        panic!("Cannot differentiate bellows_amp_linear_w_backward.");
+    }
+
+    fn bellows_amp_linear_b_backward(_grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        panic!("Cannot differentiate bellows_amp_linear_b_backward.");
+    }
+
+    fn bellows_amp_qkv_attn_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct BellowsAmpQkvAttnNoBiasBackward;
+
+        impl<B: BellowsLinearBackend> Backward<B, 4> for BellowsAmpQkvAttnNoBiasBackward {
+            type State = (
+                NodeId,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                usize,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 4>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_wq, node_wk, node_wv] = ops.parents;
+                let grad_o = grads.consume::<B>(&ops.node);
+                let (x_id, wqkv_t, q, k, v, o, lse, n_heads) = ops.state;
+                let x = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(x_id);
+                let (dx, dwq, dwk, dwv) = B::bellows_amp_qkv_attn_bwd_no_bias(
+                    x, wqkv_t, q, k, v, o, lse, grad_o, n_heads,
+                );
+                if let Some(n) = node_x {
+                    grads.register::<B>(n.id, dx);
+                }
+                if let Some(n) = node_wq {
+                    grads.register::<B>(n.id, dwq);
+                }
+                if let Some(n) = node_wk {
+                    grads.register::<B>(n.id, dwk);
+                }
+                if let Some(n) = node_wv {
+                    grads.register::<B>(n.id, dwv);
+                }
+            }
+        }
+
+        match BellowsAmpQkvAttnNoBiasBackward
+            .prepare::<C>([x.node(), wq.node(), wk.node(), wv.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_id = prep.checkpoint(&x);
+                let (o, o_f32, lse, q, k, v, wqkv_t) = B::bellows_amp_qkv_attn_fwd_no_bias(
+                    x.into_primitive(),
+                    wq.into_primitive(),
+                    wk.into_primitive(),
+                    wv.into_primitive(),
+                    n_heads,
+                );
+                prep.finish((x_id, wqkv_t, q, k, v, o_f32, lse, n_heads), o)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (o, _, _, _, _, _, _) = B::bellows_amp_qkv_attn_fwd_no_bias(
+                    x.into_primitive(),
+                    wq.into_primitive(),
+                    wk.into_primitive(),
+                    wv.into_primitive(),
+                    n_heads,
+                );
+                prep.finish(o)
+            }
+        }
+    }
+
+    fn bellows_amp_qkv_attn_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct BellowsAmpQkvAttnWithBiasBackward;
+
+        impl<B: BellowsLinearBackend> Backward<B, 7> for BellowsAmpQkvAttnWithBiasBackward {
+            type State = (
+                NodeId,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                B::FloatTensorPrimitive,
+                usize,
+            );
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 7>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [node_x, node_wq, node_wk, node_wv, node_bq, node_bk, node_bv] = ops.parents;
+                let grad_o = grads.consume::<B>(&ops.node);
+                let (x_id, wqkv_t, q, k, v, o, lse, n_heads) = ops.state;
+                let x = checkpointer.retrieve_node_output::<B::FloatTensorPrimitive>(x_id);
+                let (dx, dwq, dwk, dwv, dbq, dbk, dbv) = B::bellows_amp_qkv_attn_bwd_with_bias(
+                    x, wqkv_t, q, k, v, o, lse, grad_o, n_heads,
+                );
+                if let Some(n) = node_x {
+                    grads.register::<B>(n.id, dx);
+                }
+                if let Some(n) = node_wq {
+                    grads.register::<B>(n.id, dwq);
+                }
+                if let Some(n) = node_wk {
+                    grads.register::<B>(n.id, dwk);
+                }
+                if let Some(n) = node_wv {
+                    grads.register::<B>(n.id, dwv);
+                }
+                if let Some(n) = node_bq {
+                    grads.register::<B>(n.id, dbq);
+                }
+                if let Some(n) = node_bk {
+                    grads.register::<B>(n.id, dbk);
+                }
+                if let Some(n) = node_bv {
+                    grads.register::<B>(n.id, dbv);
+                }
+            }
+        }
+
+        match BellowsAmpQkvAttnWithBiasBackward
+            .prepare::<C>([
+                x.node(),
+                wq.node(),
+                wk.node(),
+                wv.node(),
+                bq.node(),
+                bk.node(),
+                bv.node(),
+            ])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let x_id = prep.checkpoint(&x);
+                let (o, o_f32, lse, q, k, v, wqkv_t) = B::bellows_amp_qkv_attn_fwd_with_bias(
+                    x.into_primitive(),
+                    wq.into_primitive(),
+                    wk.into_primitive(),
+                    wv.into_primitive(),
+                    bq.into_primitive(),
+                    bk.into_primitive(),
+                    bv.into_primitive(),
+                    n_heads,
+                );
+                prep.finish((x_id, wqkv_t, q, k, v, o_f32, lse, n_heads), o)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (o, _, _, _, _, _, _) = B::bellows_amp_qkv_attn_fwd_with_bias(
+                    x.into_primitive(),
+                    wq.into_primitive(),
+                    wk.into_primitive(),
+                    wv.into_primitive(),
+                    bq.into_primitive(),
+                    bk.into_primitive(),
+                    bv.into_primitive(),
+                    n_heads,
+                );
+                prep.finish(o)
+            }
+        }
+    }
+
+    fn bellows_amp_qkv_attn_fwd_no_bias(
+        _x: FloatTensor<Self>,
+        _wq: FloatTensor<Self>,
+        _wk: FloatTensor<Self>,
+        _wv: FloatTensor<Self>,
+        _n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        panic!("Use bellows_amp_qkv_attn_no_bias for autodiff forward.");
+    }
+
+    fn bellows_amp_qkv_attn_fwd_with_bias(
+        _x: FloatTensor<Self>,
+        _wq: FloatTensor<Self>,
+        _wk: FloatTensor<Self>,
+        _wv: FloatTensor<Self>,
+        _bq: FloatTensor<Self>,
+        _bk: FloatTensor<Self>,
+        _bv: FloatTensor<Self>,
+        _n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        panic!("Use bellows_amp_qkv_attn_with_bias for autodiff forward.");
+    }
+
+    fn bellows_amp_qkv_attn_bwd_no_bias(
+        _x: FloatTensor<Self>,
+        _wqkv_t: FloatTensor<Self>,
+        _q: FloatTensor<Self>,
+        _k: FloatTensor<Self>,
+        _v: FloatTensor<Self>,
+        _o: FloatTensor<Self>,
+        _lse: FloatTensor<Self>,
+        _grad_o: FloatTensor<Self>,
+        _n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        panic!("Cannot differentiate bellows_amp_qkv_attn_bwd_no_bias.");
+    }
+
+    fn bellows_amp_qkv_attn_bwd_with_bias(
+        _x: FloatTensor<Self>,
+        _wqkv_t: FloatTensor<Self>,
+        _q: FloatTensor<Self>,
+        _k: FloatTensor<Self>,
+        _v: FloatTensor<Self>,
+        _o: FloatTensor<Self>,
+        _lse: FloatTensor<Self>,
+        _grad_o: FloatTensor<Self>,
+        _n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        panic!("Cannot differentiate bellows_amp_qkv_attn_bwd_with_bias.");
     }
 }
 
@@ -1497,7 +3364,7 @@ impl<B: burn_fusion::FusionBackend + BellowsLinearBackend> BellowsLinearBackend
         let o_id = client.create_empty_handle();
         let lse_id = client.create_empty_handle();
         let o_ir = fusion::TensorIr::uninit(o_id, o_shape, out_dtype);
-        let lse_ir = fusion::TensorIr::uninit(lse_id, lse_shape, out_dtype);
+        let lse_ir = fusion::TensorIr::uninit(lse_id, lse_shape, DType::F32);
         let desc = fusion::CustomOpIr {
             id: format!("bellows_causal_attn_fwd_h{n_heads}"),
             inputs: vec![q_ir.clone(), k_ir.clone(), v_ir.clone()],
@@ -1648,10 +3515,1097 @@ impl<B: burn_fusion::FusionBackend + BellowsLinearBackend> BellowsLinearBackend
             .into_iter();
         outputs.next().expect("bellows_embedding_backward dw")
     }
+
+    fn bellows_layernorm_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <Self as BellowsLinearBackend>::bellows_layernorm_fwd_no_beta(x, gamma, eps, out_f16).0
+    }
+
+    fn bellows_layernorm_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <Self as BellowsLinearBackend>::bellows_layernorm_fwd_with_beta(
+            x, gamma, beta, eps, out_f16,
+        )
+        .0
+    }
+
+    fn bellows_layernorm_fwd_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let d = x_shape[x_shape.num_dims() - 1];
+        let m = x_shape.num_elements() / d;
+        let out_dtype = if out_f16 { DType::F16 } else { DType::F32 };
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let g_ir = gamma.into_ir();
+        let y_id = client.create_empty_handle();
+        let mean_id = client.create_empty_handle();
+        let rstd_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_ln_fwd_nb_{out_f16}"),
+            inputs: vec![x_ir.clone(), g_ir.clone()],
+            outputs: vec![
+                fusion::TensorIr::uninit(y_id, x_shape, out_dtype),
+                fusion::TensorIr::uninit(mean_id, Shape::new([m]), DType::F32),
+                fusion::TensorIr::uninit(rstd_id, Shape::new([m]), DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let (y, mean, rstd) = B::bellows_layernorm_fwd_no_beta(xt, gt, eps, out_f16);
+                handles.register_float_tensor::<B>(&y_id, y);
+                handles.register_float_tensor::<B>(&mean_id, mean);
+                handles.register_float_tensor::<B>(&rstd_id, rstd);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
+
+    fn bellows_layernorm_fwd_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let d = x_shape[x_shape.num_dims() - 1];
+        let m = x_shape.num_elements() / d;
+        let out_dtype = if out_f16 { DType::F16 } else { DType::F32 };
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let g_ir = gamma.into_ir();
+        let b_ir = beta.into_ir();
+        let y_id = client.create_empty_handle();
+        let mean_id = client.create_empty_handle();
+        let rstd_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_ln_fwd_wb_{out_f16}"),
+            inputs: vec![x_ir.clone(), g_ir.clone(), b_ir.clone()],
+            outputs: vec![
+                fusion::TensorIr::uninit(y_id, x_shape, out_dtype),
+                fusion::TensorIr::uninit(mean_id, Shape::new([m]), DType::F32),
+                fusion::TensorIr::uninit(rstd_id, Shape::new([m]), DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let bt = handles.get_float_tensor::<B>(&b_ir);
+                let (y, mean, rstd) = B::bellows_layernorm_fwd_with_beta(xt, gt, bt, eps, out_f16);
+                handles.register_float_tensor::<B>(&y_id, y);
+                handles.register_float_tensor::<B>(&mean_id, mean);
+                handles.register_float_tensor::<B>(&rstd_id, rstd);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
+
+    fn bellows_layernorm_bwd_no_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let g_shape = gamma.shape.clone();
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let dy_ir = grad_y.into_ir();
+        let g_ir = gamma.into_ir();
+        let m_ir = mean.into_ir();
+        let r_ir = rstd.into_ir();
+        let dx_id = client.create_empty_handle();
+        let dg_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_ln_bwd_nb".into(),
+            inputs: vec![
+                x_ir.clone(),
+                dy_ir.clone(),
+                g_ir.clone(),
+                m_ir.clone(),
+                r_ir.clone(),
+            ],
+            outputs: vec![
+                fusion::TensorIr::uninit(dx_id, x_shape, DType::F32),
+                fusion::TensorIr::uninit(dg_id, g_shape, DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let dyt = handles.get_float_tensor::<B>(&dy_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let mt = handles.get_float_tensor::<B>(&m_ir);
+                let rt = handles.get_float_tensor::<B>(&r_ir);
+                let (dx, dg) = B::bellows_layernorm_bwd_no_beta(xt, dyt, gt, mt, rt, eps);
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                handles.register_float_tensor::<B>(&dg_id, dg);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    }
+
+    fn bellows_layernorm_bwd_with_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let g_shape = gamma.shape.clone();
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let dy_ir = grad_y.into_ir();
+        let g_ir = gamma.into_ir();
+        let m_ir = mean.into_ir();
+        let r_ir = rstd.into_ir();
+        let dx_id = client.create_empty_handle();
+        let dg_id = client.create_empty_handle();
+        let db_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_ln_bwd_wb".into(),
+            inputs: vec![
+                x_ir.clone(),
+                dy_ir.clone(),
+                g_ir.clone(),
+                m_ir.clone(),
+                r_ir.clone(),
+            ],
+            outputs: vec![
+                fusion::TensorIr::uninit(dx_id, x_shape, DType::F32),
+                fusion::TensorIr::uninit(dg_id, g_shape.clone(), DType::F32),
+                fusion::TensorIr::uninit(db_id, g_shape, DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let dyt = handles.get_float_tensor::<B>(&dy_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let mt = handles.get_float_tensor::<B>(&m_ir);
+                let rt = handles.get_float_tensor::<B>(&r_ir);
+                let (dx, dg, db) = B::bellows_layernorm_bwd_with_beta(xt, dyt, gt, mt, rt, eps);
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                handles.register_float_tensor::<B>(&dg_id, dg);
+                handles.register_float_tensor::<B>(&db_id, db);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
+
+    fn bellows_gelu(x: FloatTensor<Self>) -> FloatTensor<Self> {
+        use burn_fusion::custom as fusion;
+        let out_shape = x.shape.clone();
+        let out_dtype = x.dtype;
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let y_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_gelu".into(),
+            inputs: vec![x_ir.clone()],
+            outputs: vec![fusion::TensorIr::uninit(y_id, out_shape, out_dtype)],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let y = B::bellows_gelu(xt);
+                handles.register_float_tensor::<B>(&y_id, y);
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .next()
+            .expect("bellows_gelu output")
+    }
+
+    fn bellows_gelu_bwd(x: FloatTensor<Self>, grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        use burn_fusion::custom as fusion;
+        let out_shape = x.shape.clone();
+        let out_dtype = x.dtype;
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let dy_ir = grad_y.into_ir();
+        let dx_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_gelu_bwd".into(),
+            inputs: vec![x_ir.clone(), dy_ir.clone()],
+            outputs: vec![fusion::TensorIr::uninit(dx_id, out_shape, out_dtype)],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let dyt = handles.get_float_tensor::<B>(&dy_ir);
+                let dx = B::bellows_gelu_bwd(xt, dyt);
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .next()
+            .expect("bellows_gelu_bwd output")
+    }
+
+    fn bellows_amp_linear_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <Self as BellowsLinearBackend>::bellows_amp_linear_fwd_no_bias(x, weight, out_f16).0
+    }
+
+    fn bellows_amp_linear_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <Self as BellowsLinearBackend>::bellows_amp_linear_fwd_with_bias(x, weight, bias, out_f16).0
+    }
+
+    fn bellows_amp_linear_fwd_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let out_shape = linear_output_shape(&x.shape, &weight.shape);
+        let d_in = weight.shape[0];
+        let d_out = weight.shape[1];
+        let wf16_shape = if amp_linear_store_w_transposed(d_in, d_out) {
+            Shape::new([d_out, d_in])
+        } else {
+            Shape::new([d_in, d_out])
+        };
+        let out_dtype = if out_f16 { DType::F16 } else { DType::F32 };
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let w_ir = weight.into_ir();
+        let y_id = client.create_empty_handle();
+        let wf16_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_amp_linear_fwd_nb_{out_f16}"),
+            inputs: vec![x_ir.clone(), w_ir.clone()],
+            outputs: vec![
+                fusion::TensorIr::uninit(y_id, out_shape, out_dtype),
+                fusion::TensorIr::uninit(wf16_id, wf16_shape, DType::F16),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wt = handles.get_float_tensor::<B>(&w_ir);
+                let (y, wf16) = B::bellows_amp_linear_fwd_no_bias(xt, wt, out_f16);
+                handles.register_float_tensor::<B>(&y_id, y);
+                handles.register_float_tensor::<B>(&wf16_id, wf16);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    }
+
+    fn bellows_amp_linear_fwd_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let out_shape = linear_output_shape(&x.shape, &weight.shape);
+        let d_in = weight.shape[0];
+        let d_out = weight.shape[1];
+        let wf16_shape = if amp_linear_store_w_transposed(d_in, d_out) {
+            Shape::new([d_out, d_in])
+        } else {
+            Shape::new([d_in, d_out])
+        };
+        let out_dtype = if out_f16 { DType::F16 } else { DType::F32 };
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let w_ir = weight.into_ir();
+        let b_ir = bias.into_ir();
+        let y_id = client.create_empty_handle();
+        let wf16_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_amp_linear_fwd_wb_{out_f16}"),
+            inputs: vec![x_ir.clone(), w_ir.clone(), b_ir.clone()],
+            outputs: vec![
+                fusion::TensorIr::uninit(y_id, out_shape, out_dtype),
+                fusion::TensorIr::uninit(wf16_id, wf16_shape, DType::F16),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wt = handles.get_float_tensor::<B>(&w_ir);
+                let bt = handles.get_float_tensor::<B>(&b_ir);
+                let (y, wf16) = B::bellows_amp_linear_fwd_with_bias(xt, wt, bt, out_f16);
+                handles.register_float_tensor::<B>(&y_id, y);
+                handles.register_float_tensor::<B>(&wf16_id, wf16);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    }
+
+    fn bellows_amp_linear_xwb_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let dx_shape = x.shape.clone();
+        let dx_dtype = x.dtype;
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let w_ir = w_f16.into_ir();
+        let g_ir = grad_y.into_ir();
+        let dx_id = client.create_empty_handle();
+        let dw_id = client.create_empty_handle();
+        let db_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_amp_linear_xwb_bwd".into(),
+            inputs: vec![x_ir.clone(), w_ir.clone(), g_ir.clone()],
+            outputs: vec![
+                fusion::TensorIr::uninit(dx_id, dx_shape, dx_dtype),
+                fusion::TensorIr::uninit(dw_id, Shape::new([d_in, d_out]), DType::F32),
+                fusion::TensorIr::uninit(db_id, Shape::new([d_out]), DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wt = handles.get_float_tensor::<B>(&w_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let (dx, dw, db) = B::bellows_amp_linear_xwb_backward(xt, wt, gt, d_in, d_out);
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                handles.register_float_tensor::<B>(&dw_id, dw);
+                handles.register_float_tensor::<B>(&db_id, db);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
+
+    fn bellows_amp_linear_xw_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        use burn_fusion::custom as fusion;
+        let dx_shape = x.shape.clone();
+        let dx_dtype = x.dtype;
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let w_ir = w_f16.into_ir();
+        let g_ir = grad_y.into_ir();
+        let dx_id = client.create_empty_handle();
+        let dw_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_amp_linear_xw_bwd".into(),
+            inputs: vec![x_ir.clone(), w_ir.clone(), g_ir.clone()],
+            outputs: vec![
+                fusion::TensorIr::uninit(dx_id, dx_shape, dx_dtype),
+                fusion::TensorIr::uninit(dw_id, Shape::new([d_in, d_out]), DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wt = handles.get_float_tensor::<B>(&w_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let (dx, dw) = B::bellows_amp_linear_xw_backward(xt, wt, gt, d_in, d_out);
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                handles.register_float_tensor::<B>(&dw_id, dw);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    }
+
+    fn bellows_amp_linear_x_backward(
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+        dx_f16: bool,
+    ) -> FloatTensor<Self> {
+        use burn_fusion::custom as fusion;
+        let mut dx_shape = grad_y.shape.clone();
+        let rank = dx_shape.num_dims();
+        dx_shape[rank - 1] = d_in;
+        let dx_dtype = if dx_f16 { DType::F16 } else { DType::F32 };
+        let client = grad_y.client.clone();
+        let w_ir = w_f16.into_ir();
+        let g_ir = grad_y.into_ir();
+        let dx_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_amp_linear_x_bwd_{dx_f16}"),
+            inputs: vec![w_ir.clone(), g_ir.clone()],
+            outputs: vec![fusion::TensorIr::uninit(dx_id, dx_shape, dx_dtype)],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let wt = handles.get_float_tensor::<B>(&w_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let dx = B::bellows_amp_linear_x_backward(wt, gt, d_in, d_out, dx_f16);
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn bellows_amp_linear_w_backward(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> FloatTensor<Self> {
+        use burn_fusion::custom as fusion;
+        let client = grad_y.client.clone();
+        let x_ir = x.into_ir();
+        let g_ir = grad_y.into_ir();
+        let dw_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_amp_linear_w_bwd".into(),
+            inputs: vec![x_ir.clone(), g_ir.clone()],
+            outputs: vec![fusion::TensorIr::uninit(
+                dw_id,
+                Shape::new([d_in, d_out]),
+                DType::F32,
+            )],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let dw = B::bellows_amp_linear_w_backward(xt, gt, d_in, d_out);
+                handles.register_float_tensor::<B>(&dw_id, dw);
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn bellows_amp_linear_b_backward(grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        use burn_fusion::custom as fusion;
+        let rank = grad_y.shape.num_dims();
+        let d_out = grad_y.shape[rank - 1];
+        let client = grad_y.client.clone();
+        let g_ir = grad_y.into_ir();
+        let db_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: "bellows_amp_linear_b_bwd".into(),
+            inputs: vec![g_ir.clone()],
+            outputs: vec![fusion::TensorIr::uninit(
+                db_id,
+                Shape::new([d_out]),
+                DType::F32,
+            )],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let gt = handles.get_float_tensor::<B>(&g_ir);
+                let db = B::bellows_amp_linear_b_backward(gt);
+                handles.register_float_tensor::<B>(&db_id, db);
+                Ok(())
+            },
+        );
+        client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    fn bellows_amp_qkv_attn_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        <Self as BellowsLinearBackend>::bellows_amp_qkv_attn_fwd_no_bias(x, wq, wk, wv, n_heads).0
+    }
+
+    fn bellows_amp_qkv_attn_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        <Self as BellowsLinearBackend>::bellows_amp_qkv_attn_fwd_with_bias(
+            x, wq, wk, wv, bq, bk, bv, n_heads,
+        )
+        .0
+    }
+
+    fn bellows_amp_qkv_attn_fwd_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let b = x_shape[0];
+        let t = x_shape[1];
+        let d = x_shape[2];
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let wq_ir = wq.into_ir();
+        let wk_ir = wk.into_ir();
+        let wv_ir = wv.into_ir();
+        let o_id = client.create_empty_handle();
+        let o_f32_id = client.create_empty_handle();
+        let lse_id = client.create_empty_handle();
+        let q_id = client.create_empty_handle();
+        let k_id = client.create_empty_handle();
+        let v_id = client.create_empty_handle();
+        let wqkv_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_amp_qkv_attn_fwd_nb_h{n_heads}"),
+            inputs: vec![x_ir.clone(), wq_ir.clone(), wk_ir.clone(), wv_ir.clone()],
+            outputs: vec![
+                fusion::TensorIr::uninit(o_id, x_shape.clone(), DType::F16),
+                fusion::TensorIr::uninit(o_f32_id, x_shape.clone(), DType::F32),
+                fusion::TensorIr::uninit(lse_id, Shape::new([b, n_heads, t]), DType::F32),
+                fusion::TensorIr::uninit(q_id, x_shape.clone(), DType::F16),
+                fusion::TensorIr::uninit(k_id, x_shape.clone(), DType::F16),
+                fusion::TensorIr::uninit(v_id, x_shape, DType::F16),
+                fusion::TensorIr::uninit(wqkv_id, Shape::new([3 * d, d]), DType::F16),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wqt = handles.get_float_tensor::<B>(&wq_ir);
+                let wkt = handles.get_float_tensor::<B>(&wk_ir);
+                let wvt = handles.get_float_tensor::<B>(&wv_ir);
+                let (o, o_f32, lse, q, k, v, wqkv) =
+                    B::bellows_amp_qkv_attn_fwd_no_bias(xt, wqt, wkt, wvt, n_heads);
+                handles.register_float_tensor::<B>(&o_id, o);
+                handles.register_float_tensor::<B>(&o_f32_id, o_f32);
+                handles.register_float_tensor::<B>(&lse_id, lse);
+                handles.register_float_tensor::<B>(&q_id, q);
+                handles.register_float_tensor::<B>(&k_id, k);
+                handles.register_float_tensor::<B>(&v_id, v);
+                handles.register_float_tensor::<B>(&wqkv_id, wqkv);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
+
+    fn bellows_amp_qkv_attn_fwd_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let b = x_shape[0];
+        let t = x_shape[1];
+        let d = x_shape[2];
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let wq_ir = wq.into_ir();
+        let wk_ir = wk.into_ir();
+        let wv_ir = wv.into_ir();
+        let bq_ir = bq.into_ir();
+        let bk_ir = bk.into_ir();
+        let bv_ir = bv.into_ir();
+        let o_id = client.create_empty_handle();
+        let o_f32_id = client.create_empty_handle();
+        let lse_id = client.create_empty_handle();
+        let q_id = client.create_empty_handle();
+        let k_id = client.create_empty_handle();
+        let v_id = client.create_empty_handle();
+        let wqkv_id = client.create_empty_handle();
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_amp_qkv_attn_fwd_wb_h{n_heads}"),
+            inputs: vec![
+                x_ir.clone(),
+                wq_ir.clone(),
+                wk_ir.clone(),
+                wv_ir.clone(),
+                bq_ir.clone(),
+                bk_ir.clone(),
+                bv_ir.clone(),
+            ],
+            outputs: vec![
+                fusion::TensorIr::uninit(o_id, x_shape.clone(), DType::F16),
+                fusion::TensorIr::uninit(o_f32_id, x_shape.clone(), DType::F32),
+                fusion::TensorIr::uninit(lse_id, Shape::new([b, n_heads, t]), DType::F32),
+                fusion::TensorIr::uninit(q_id, x_shape.clone(), DType::F16),
+                fusion::TensorIr::uninit(k_id, x_shape.clone(), DType::F16),
+                fusion::TensorIr::uninit(v_id, x_shape, DType::F16),
+                fusion::TensorIr::uninit(wqkv_id, Shape::new([3 * d, d]), DType::F16),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wqt = handles.get_float_tensor::<B>(&wq_ir);
+                let wkt = handles.get_float_tensor::<B>(&wk_ir);
+                let wvt = handles.get_float_tensor::<B>(&wv_ir);
+                let bqt = handles.get_float_tensor::<B>(&bq_ir);
+                let bkt = handles.get_float_tensor::<B>(&bk_ir);
+                let bvt = handles.get_float_tensor::<B>(&bv_ir);
+                let (o, o_f32, lse, q, k, v, wqkv) = B::bellows_amp_qkv_attn_fwd_with_bias(
+                    xt, wqt, wkt, wvt, bqt, bkt, bvt, n_heads,
+                );
+                handles.register_float_tensor::<B>(&o_id, o);
+                handles.register_float_tensor::<B>(&o_f32_id, o_f32);
+                handles.register_float_tensor::<B>(&lse_id, lse);
+                handles.register_float_tensor::<B>(&q_id, q);
+                handles.register_float_tensor::<B>(&k_id, k);
+                handles.register_float_tensor::<B>(&v_id, v);
+                handles.register_float_tensor::<B>(&wqkv_id, wqkv);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
+
+    fn bellows_amp_qkv_attn_bwd_no_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let d = x_shape[2];
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let w_ir = wqkv_t.into_ir();
+        let q_ir = q.into_ir();
+        let k_ir = k.into_ir();
+        let v_ir = v.into_ir();
+        let o_ir = o.into_ir();
+        let lse_ir = lse.into_ir();
+        let go_ir = grad_o.into_ir();
+        let dx_id = client.create_empty_handle();
+        let dwq_id = client.create_empty_handle();
+        let dwk_id = client.create_empty_handle();
+        let dwv_id = client.create_empty_handle();
+        let dd = Shape::new([d, d]);
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_amp_qkv_attn_bwd_nb_h{n_heads}"),
+            inputs: vec![
+                x_ir.clone(),
+                w_ir.clone(),
+                q_ir.clone(),
+                k_ir.clone(),
+                v_ir.clone(),
+                o_ir.clone(),
+                lse_ir.clone(),
+                go_ir.clone(),
+            ],
+            outputs: vec![
+                fusion::TensorIr::uninit(dx_id, x_shape, DType::F16),
+                fusion::TensorIr::uninit(dwq_id, dd.clone(), DType::F32),
+                fusion::TensorIr::uninit(dwk_id, dd.clone(), DType::F32),
+                fusion::TensorIr::uninit(dwv_id, dd, DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wt = handles.get_float_tensor::<B>(&w_ir);
+                let qt = handles.get_float_tensor::<B>(&q_ir);
+                let kt = handles.get_float_tensor::<B>(&k_ir);
+                let vt = handles.get_float_tensor::<B>(&v_ir);
+                let ot = handles.get_float_tensor::<B>(&o_ir);
+                let lset = handles.get_float_tensor::<B>(&lse_ir);
+                let got = handles.get_float_tensor::<B>(&go_ir);
+                let (dx, dwq, dwk, dwv) =
+                    B::bellows_amp_qkv_attn_bwd_no_bias(xt, wt, qt, kt, vt, ot, lset, got, n_heads);
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                handles.register_float_tensor::<B>(&dwq_id, dwq);
+                handles.register_float_tensor::<B>(&dwk_id, dwk);
+                handles.register_float_tensor::<B>(&dwv_id, dwv);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
+
+    fn bellows_amp_qkv_attn_bwd_with_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        use burn_fusion::custom as fusion;
+        let x_shape = x.shape.clone();
+        let d = x_shape[2];
+        let client = x.client.clone();
+        let x_ir = x.into_ir();
+        let w_ir = wqkv_t.into_ir();
+        let q_ir = q.into_ir();
+        let k_ir = k.into_ir();
+        let v_ir = v.into_ir();
+        let o_ir = o.into_ir();
+        let lse_ir = lse.into_ir();
+        let go_ir = grad_o.into_ir();
+        let dx_id = client.create_empty_handle();
+        let dwq_id = client.create_empty_handle();
+        let dwk_id = client.create_empty_handle();
+        let dwv_id = client.create_empty_handle();
+        let dbq_id = client.create_empty_handle();
+        let dbk_id = client.create_empty_handle();
+        let dbv_id = client.create_empty_handle();
+        let dd = Shape::new([d, d]);
+        let d1 = Shape::new([d]);
+        let desc = fusion::CustomOpIr {
+            id: format!("bellows_amp_qkv_attn_bwd_wb_h{n_heads}"),
+            inputs: vec![
+                x_ir.clone(),
+                w_ir.clone(),
+                q_ir.clone(),
+                k_ir.clone(),
+                v_ir.clone(),
+                o_ir.clone(),
+                lse_ir.clone(),
+                go_ir.clone(),
+            ],
+            outputs: vec![
+                fusion::TensorIr::uninit(dx_id, x_shape, DType::F16),
+                fusion::TensorIr::uninit(dwq_id, dd.clone(), DType::F32),
+                fusion::TensorIr::uninit(dwk_id, dd.clone(), DType::F32),
+                fusion::TensorIr::uninit(dwv_id, dd, DType::F32),
+                fusion::TensorIr::uninit(dbq_id, d1.clone(), DType::F32),
+                fusion::TensorIr::uninit(dbk_id, d1.clone(), DType::F32),
+                fusion::TensorIr::uninit(dbv_id, d1, DType::F32),
+            ],
+            scalars: Vec::new(),
+        };
+        let op = fusion::OperationFn(
+            move |handles: &mut fusion::HandleContainer<
+                <B::FusionRuntime as burn_fusion::FusionRuntime>::FusionHandle,
+            >| {
+                let xt = handles.get_float_tensor::<B>(&x_ir);
+                let wt = handles.get_float_tensor::<B>(&w_ir);
+                let qt = handles.get_float_tensor::<B>(&q_ir);
+                let kt = handles.get_float_tensor::<B>(&k_ir);
+                let vt = handles.get_float_tensor::<B>(&v_ir);
+                let ot = handles.get_float_tensor::<B>(&o_ir);
+                let lset = handles.get_float_tensor::<B>(&lse_ir);
+                let got = handles.get_float_tensor::<B>(&go_ir);
+                let (dx, dwq, dwk, dwv, dbq, dbk, dbv) = B::bellows_amp_qkv_attn_bwd_with_bias(
+                    xt, wt, qt, kt, vt, ot, lset, got, n_heads,
+                );
+                handles.register_float_tensor::<B>(&dx_id, dx);
+                handles.register_float_tensor::<B>(&dwq_id, dwq);
+                handles.register_float_tensor::<B>(&dwk_id, dwk);
+                handles.register_float_tensor::<B>(&dwv_id, dwv);
+                handles.register_float_tensor::<B>(&dbq_id, dbq);
+                handles.register_float_tensor::<B>(&dbk_id, dbk);
+                handles.register_float_tensor::<B>(&dbv_id, dbv);
+                Ok(())
+            },
+        );
+        let mut outs = client
+            .register(
+                fusion::StreamId::current(),
+                fusion::OperationIr::Custom(desc),
+                op,
+            )
+            .into_iter();
+        (
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+            outs.next().unwrap(),
+        )
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
-fn lookup_wgpu_interop(device: &burn_cubecl::CubeDevice) -> Option<Arc<WgpuMetalInterop>> {
+pub(crate) fn lookup_wgpu_interop(
+    device: &burn_cubecl::CubeDevice,
+) -> Option<Arc<WgpuMetalInterop>> {
     let burn_cubecl::CubeDevice::Wgpu(wgpu_dev) = device else {
         return None;
     };
@@ -1660,7 +4614,7 @@ fn lookup_wgpu_interop(device: &burn_cubecl::CubeDevice) -> Option<Arc<WgpuMetal
 }
 
 #[cfg(all(target_os = "macos", feature = "mps-linear"))]
-fn ensure_contiguous_tracked(tensor: CubeTensor) -> CubeTensor {
+pub(crate) fn ensure_contiguous_tracked(tensor: CubeTensor) -> CubeTensor {
     if !tensor.meta.is_tiled() && tensor.is_contiguous() {
         return tensor;
     }
@@ -3254,7 +6208,7 @@ impl BellowsLinearBackend for CubeBackend {
     ) -> FloatTensor<Self> {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
-            if linear_accel_mode() != LinearAccelMode::Stock {
+            if effective_fp32_linear_mode() != LinearAccelMode::Stock {
                 let x_shape = x.shape();
                 let w_shape = weight.shape();
                 let rank = x_shape.num_dims();
@@ -3295,7 +6249,7 @@ impl BellowsLinearBackend for CubeBackend {
         weight: FloatTensor<Self>,
         bias: FloatTensor<Self>,
     ) -> FloatTensor<Self> {
-        if linear_accel_mode() == LinearAccelMode::Stock || !mps_linear_compiled() {
+        if effective_fp32_linear_mode() == LinearAccelMode::Stock || !mps_linear_compiled() {
             STAT_STOCK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             return <CubeBackend as ModuleOps<CubeBackend>>::linear(x, weight, Some(bias));
         }
@@ -3315,7 +6269,7 @@ impl BellowsLinearBackend for CubeBackend {
     ) -> FloatTensor<Self> {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
-            if linear_accel_mode() != LinearAccelMode::Stock {
+            if effective_fp32_linear_mode() != LinearAccelMode::Stock {
                 let g_shape = output_grad.shape();
                 let w_shape = weight.shape();
                 let rank = g_shape.num_dims();
@@ -3359,7 +6313,7 @@ impl BellowsLinearBackend for CubeBackend {
     ) -> FloatTensor<Self> {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
-            let mode = linear_accel_mode();
+            let mode = effective_fp32_linear_mode();
             if mode != LinearAccelMode::Stock {
                 let x_shape = x.shape();
                 let g_shape = output_grad.shape();
@@ -3411,7 +6365,7 @@ impl BellowsLinearBackend for CubeBackend {
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
-            let mode = linear_accel_mode();
+            let mode = effective_fp32_linear_mode();
             if mode != LinearAccelMode::Stock {
                 let x_shape = x.shape();
                 let w_shape = weight.shape();
@@ -3477,8 +6431,10 @@ impl BellowsLinearBackend for CubeBackend {
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
-            let mode = linear_accel_mode();
-            if mode != LinearAccelMode::Stock && bias_grad_accel_mode() == MetalOpMode::Metal {
+            let mode = effective_fp32_linear_mode();
+            if mode != LinearAccelMode::Stock
+                && effective_fp32_bias_grad_mode() == MetalOpMode::Metal
+            {
                 let x_shape = x.shape();
                 let w_shape = weight.shape();
                 let g_shape = output_grad.shape();
@@ -3541,7 +6497,7 @@ impl BellowsLinearBackend for CubeBackend {
     fn bellows_linear_bias_backward(output_grad: FloatTensor<Self>) -> FloatTensor<Self> {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
-            if bias_grad_accel_mode() == MetalOpMode::Metal {
+            if effective_fp32_bias_grad_mode() == MetalOpMode::Metal {
                 let g_shape = output_grad.shape();
                 let rank = g_shape.num_dims();
                 if rank >= 2 {
@@ -3582,6 +6538,16 @@ impl BellowsLinearBackend for CubeBackend {
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
+            if q.dtype == DType::F16 {
+                match crate::metal_t4::try_wgpu_metal_causal_attn_fwd_f16(q, k, v, n_heads) {
+                    Ok(res) => return res,
+                    Err(boxed) => {
+                        let (q, k, v) = *boxed;
+                        STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                        return causal_attn_fwd_fallback::<CubeBackend>(q, k, v, n_heads);
+                    }
+                }
+            }
             if attn_accel_mode() == MetalOpMode::Metal {
                 match try_wgpu_metal_causal_attn_fwd(q, k, v, n_heads) {
                     Ok(res) => return res,
@@ -3608,6 +6574,20 @@ impl BellowsLinearBackend for CubeBackend {
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         #[cfg(all(target_os = "macos", feature = "mps-linear"))]
         {
+            if q.dtype == DType::F16 {
+                match crate::metal_t4::try_wgpu_metal_causal_attn_bwd_f16(
+                    q, k, v, o, lse, grad_o, n_heads,
+                ) {
+                    Ok(res) => return res,
+                    Err(boxed) => {
+                        let (q, k, v, o, lse, grad_o) = *boxed;
+                        STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                        return causal_attn_bwd_fallback::<CubeBackend>(
+                            q, k, v, o, lse, grad_o, n_heads,
+                        );
+                    }
+                }
+            }
             if attn_accel_mode() == MetalOpMode::Metal {
                 match try_wgpu_metal_causal_attn_bwd(q, k, v, o, lse, grad_o, n_heads) {
                     Ok(res) => return res,
@@ -3657,6 +6637,653 @@ impl BellowsLinearBackend for CubeBackend {
         STAT_T5_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         <CubeBackend as ModuleOps<CubeBackend>>::embedding_backward(weights, output_grad, indices)
     }
+
+    fn bellows_layernorm_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <CubeBackend as BellowsLinearBackend>::bellows_layernorm_fwd_no_beta(x, gamma, eps, out_f16)
+            .0
+    }
+
+    fn bellows_layernorm_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <CubeBackend as BellowsLinearBackend>::bellows_layernorm_fwd_with_beta(
+            x, gamma, beta, eps, out_f16,
+        )
+        .0
+    }
+
+    fn bellows_layernorm_fwd_no_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_layernorm_fwd(x, gamma, None, eps, out_f16) {
+                Ok(res) => res,
+                Err(boxed) => {
+                    let (x, gamma, _) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    layernorm_fwd_fallback::<CubeBackend>(x, gamma, None, eps, out_f16)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            layernorm_fwd_fallback::<CubeBackend>(x, gamma, None, eps, out_f16)
+        }
+    }
+
+    fn bellows_layernorm_fwd_with_beta(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        eps: f32,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_layernorm_fwd(x, gamma, Some(beta), eps, out_f16)
+            {
+                Ok(res) => res,
+                Err(boxed) => {
+                    let (x, gamma, beta) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    layernorm_fwd_fallback::<CubeBackend>(x, gamma, beta, eps, out_f16)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            layernorm_fwd_fallback::<CubeBackend>(x, gamma, Some(beta), eps, out_f16)
+        }
+    }
+
+    fn bellows_layernorm_bwd_no_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_layernorm_bwd(
+                x, grad_y, gamma, mean, rstd, eps, false,
+            ) {
+                Ok((dx, dg, _)) => (dx, dg),
+                Err(boxed) => {
+                    let (x, grad_y, gamma, mean, rstd) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    let (dx, dg, _) =
+                        layernorm_bwd_fallback::<CubeBackend>(x, grad_y, gamma, mean, rstd, false);
+                    (dx, dg)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            let _ = eps;
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let (dx, dg, _) =
+                layernorm_bwd_fallback::<CubeBackend>(x, grad_y, gamma, mean, rstd, false);
+            (dx, dg)
+        }
+    }
+
+    fn bellows_layernorm_bwd_with_beta(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        rstd: FloatTensor<Self>,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_layernorm_bwd(
+                x, grad_y, gamma, mean, rstd, eps, true,
+            ) {
+                Ok((dx, dg, db)) => (dx, dg, db.unwrap()),
+                Err(boxed) => {
+                    let (x, grad_y, gamma, mean, rstd) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    let (dx, dg, db) =
+                        layernorm_bwd_fallback::<CubeBackend>(x, grad_y, gamma, mean, rstd, true);
+                    (dx, dg, db.unwrap())
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            let _ = eps;
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let (dx, dg, db) =
+                layernorm_bwd_fallback::<CubeBackend>(x, grad_y, gamma, mean, rstd, true);
+            (dx, dg, db.unwrap())
+        }
+    }
+
+    fn bellows_gelu(x: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_gelu_fwd(x) {
+                Ok(y) => y,
+                Err(boxed) => {
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    gelu_fwd_fallback::<CubeBackend>(*boxed)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            gelu_fwd_fallback::<CubeBackend>(x)
+        }
+    }
+
+    fn bellows_gelu_bwd(x: FloatTensor<Self>, grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_gelu_bwd(x, grad_y) {
+                Ok(dx) => dx,
+                Err(boxed) => {
+                    let (x, grad_y) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    gelu_bwd_fallback::<CubeBackend>(x, grad_y)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            gelu_bwd_fallback::<CubeBackend>(x, grad_y)
+        }
+    }
+
+    fn bellows_amp_linear_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <CubeBackend as BellowsLinearBackend>::bellows_amp_linear_fwd_no_bias(x, weight, out_f16).0
+    }
+
+    fn bellows_amp_linear_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> FloatTensor<Self> {
+        <CubeBackend as BellowsLinearBackend>::bellows_amp_linear_fwd_with_bias(
+            x, weight, bias, out_f16,
+        )
+        .0
+    }
+
+    fn bellows_amp_linear_fwd_no_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_linear_fwd(x, weight, None, out_f16) {
+                Ok(res) => res,
+                Err(boxed) => {
+                    let (x, weight, _) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    amp_linear_fwd_fallback::<CubeBackend>(x, weight, None, out_f16)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            amp_linear_fwd_fallback::<CubeBackend>(x, weight, None, out_f16)
+        }
+    }
+
+    fn bellows_amp_linear_fwd_with_bias(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        out_f16: bool,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_linear_fwd(x, weight, Some(bias), out_f16) {
+                Ok(res) => res,
+                Err(boxed) => {
+                    let (x, weight, bias) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    amp_linear_fwd_fallback::<CubeBackend>(x, weight, bias, out_f16)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            amp_linear_fwd_fallback::<CubeBackend>(x, weight, Some(bias), out_f16)
+        }
+    }
+
+    fn bellows_amp_linear_xwb_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let dx_f16 = x.dtype == DType::F16;
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_linear_bwd(
+                Some(x),
+                Some(w_f16),
+                grad_y,
+                d_in,
+                d_out,
+                dx_f16,
+                true,
+                true,
+                true,
+            ) {
+                Ok(out) => (out.dx.unwrap(), out.dw.unwrap(), out.db.unwrap()),
+                Err(boxed) => {
+                    let (x_opt, w_opt, grad_y) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    let dx = amp_linear_x_bwd_fallback::<CubeBackend>(
+                        w_opt.unwrap(),
+                        grad_y.clone(),
+                        d_in,
+                        d_out,
+                        dx_f16,
+                    );
+                    let dw =
+                        amp_linear_w_bwd_fallback::<CubeBackend>(x_opt.unwrap(), grad_y.clone());
+                    let db = amp_linear_b_bwd_fallback::<CubeBackend>(grad_y);
+                    (dx, dw, db)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let dx = amp_linear_x_bwd_fallback::<CubeBackend>(
+                w_f16,
+                grad_y.clone(),
+                d_in,
+                d_out,
+                dx_f16,
+            );
+            let dw = amp_linear_w_bwd_fallback::<CubeBackend>(x, grad_y.clone());
+            let db = amp_linear_b_bwd_fallback::<CubeBackend>(grad_y);
+            (dx, dw, db)
+        }
+    }
+
+    fn bellows_amp_linear_xw_backward(
+        x: FloatTensor<Self>,
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let dx_f16 = x.dtype == DType::F16;
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_linear_bwd(
+                Some(x),
+                Some(w_f16),
+                grad_y,
+                d_in,
+                d_out,
+                dx_f16,
+                true,
+                true,
+                false,
+            ) {
+                Ok(out) => (out.dx.unwrap(), out.dw.unwrap()),
+                Err(boxed) => {
+                    let (x_opt, w_opt, grad_y) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    let dx = amp_linear_x_bwd_fallback::<CubeBackend>(
+                        w_opt.unwrap(),
+                        grad_y.clone(),
+                        d_in,
+                        d_out,
+                        dx_f16,
+                    );
+                    let dw = amp_linear_w_bwd_fallback::<CubeBackend>(x_opt.unwrap(), grad_y);
+                    (dx, dw)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let dx = amp_linear_x_bwd_fallback::<CubeBackend>(
+                w_f16,
+                grad_y.clone(),
+                d_in,
+                d_out,
+                dx_f16,
+            );
+            let dw = amp_linear_w_bwd_fallback::<CubeBackend>(x, grad_y);
+            (dx, dw)
+        }
+    }
+
+    fn bellows_amp_linear_x_backward(
+        w_f16: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+        dx_f16: bool,
+    ) -> FloatTensor<Self> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_linear_bwd(
+                None,
+                Some(w_f16),
+                grad_y,
+                d_in,
+                d_out,
+                dx_f16,
+                true,
+                false,
+                false,
+            ) {
+                Ok(out) => out.dx.unwrap(),
+                Err(boxed) => {
+                    let (_, w_opt, grad_y) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    amp_linear_x_bwd_fallback::<CubeBackend>(
+                        w_opt.unwrap(),
+                        grad_y,
+                        d_in,
+                        d_out,
+                        dx_f16,
+                    )
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            amp_linear_x_bwd_fallback::<CubeBackend>(w_f16, grad_y, d_in, d_out, dx_f16)
+        }
+    }
+
+    fn bellows_amp_linear_w_backward(
+        x: FloatTensor<Self>,
+        grad_y: FloatTensor<Self>,
+        d_in: usize,
+        d_out: usize,
+    ) -> FloatTensor<Self> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_linear_bwd(
+                Some(x),
+                None,
+                grad_y,
+                d_in,
+                d_out,
+                false,
+                false,
+                true,
+                false,
+            ) {
+                Ok(out) => out.dw.unwrap(),
+                Err(boxed) => {
+                    let (x_opt, _, grad_y) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    amp_linear_w_bwd_fallback::<CubeBackend>(x_opt.unwrap(), grad_y)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            let _ = (d_in, d_out);
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            amp_linear_w_bwd_fallback::<CubeBackend>(x, grad_y)
+        }
+    }
+
+    fn bellows_amp_linear_b_backward(grad_y: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            let g_shape = grad_y.shape();
+            let rank = g_shape.num_dims();
+            let d_out = g_shape[rank - 1];
+            match crate::metal_t4::try_wgpu_metal_amp_linear_bwd(
+                None, None, grad_y, 2, d_out, false, false, false, true,
+            ) {
+                Ok(out) => out.db.unwrap(),
+                Err(boxed) => {
+                    let (_, _, grad_y) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    amp_linear_b_bwd_fallback::<CubeBackend>(grad_y)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            amp_linear_b_bwd_fallback::<CubeBackend>(grad_y)
+        }
+    }
+
+    fn bellows_amp_qkv_attn_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        <CubeBackend as BellowsLinearBackend>::bellows_amp_qkv_attn_fwd_no_bias(
+            x, wq, wk, wv, n_heads,
+        )
+        .0
+    }
+
+    fn bellows_amp_qkv_attn_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> FloatTensor<Self> {
+        <CubeBackend as BellowsLinearBackend>::bellows_amp_qkv_attn_fwd_with_bias(
+            x, wq, wk, wv, bq, bk, bv, n_heads,
+        )
+        .0
+    }
+
+    fn bellows_amp_qkv_attn_fwd_no_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_qkv_attn_fwd(x, wq, wk, wv, None, n_heads) {
+                Ok(res) => res,
+                Err(boxed) => {
+                    let (x, wq, wk, wv, _) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    amp_qkv_attn_fwd_fallback::<CubeBackend>(x, wq, wk, wv, None, n_heads)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            amp_qkv_attn_fwd_fallback::<CubeBackend>(x, wq, wk, wv, None, n_heads)
+        }
+    }
+
+    fn bellows_amp_qkv_attn_fwd_with_bias(
+        x: FloatTensor<Self>,
+        wq: FloatTensor<Self>,
+        wk: FloatTensor<Self>,
+        wv: FloatTensor<Self>,
+        bq: FloatTensor<Self>,
+        bk: FloatTensor<Self>,
+        bv: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_qkv_attn_fwd(
+                x,
+                wq,
+                wk,
+                wv,
+                Some([bq, bk, bv]),
+                n_heads,
+            ) {
+                Ok(res) => res,
+                Err(boxed) => {
+                    let (x, wq, wk, wv, bs) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    amp_qkv_attn_fwd_fallback::<CubeBackend>(x, wq, wk, wv, bs, n_heads)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            amp_qkv_attn_fwd_fallback::<CubeBackend>(x, wq, wk, wv, Some([bq, bk, bv]), n_heads)
+        }
+    }
+
+    fn bellows_amp_qkv_attn_bwd_no_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_qkv_attn_bwd(
+                x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, false,
+            ) {
+                Ok(out) => (out.dx, out.dwq, out.dwk, out.dwv),
+                Err(boxed) => {
+                    let (x, wqkv_t, q, k, v, o, lse, grad_o) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    let (dx, dwq, dwk, dwv, _) = amp_qkv_attn_bwd_fallback::<CubeBackend>(
+                        x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, false,
+                    );
+                    (dx, dwq, dwk, dwv)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let (dx, dwq, dwk, dwv, _) = amp_qkv_attn_bwd_fallback::<CubeBackend>(
+                x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, false,
+            );
+            (dx, dwq, dwk, dwv)
+        }
+    }
+
+    fn bellows_amp_qkv_attn_bwd_with_bias(
+        x: FloatTensor<Self>,
+        wqkv_t: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        o: FloatTensor<Self>,
+        lse: FloatTensor<Self>,
+        grad_o: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        #[cfg(all(target_os = "macos", feature = "mps-linear"))]
+        {
+            match crate::metal_t4::try_wgpu_metal_amp_qkv_attn_bwd(
+                x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, true,
+            ) {
+                Ok(out) => {
+                    let [dbq, dbk, dbv] = out.db.unwrap();
+                    (out.dx, out.dwq, out.dwk, out.dwv, dbq, dbk, dbv)
+                }
+                Err(boxed) => {
+                    let (x, wqkv_t, q, k, v, o, lse, grad_o) = *boxed;
+                    STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    let (dx, dwq, dwk, dwv, db) = amp_qkv_attn_bwd_fallback::<CubeBackend>(
+                        x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, true,
+                    );
+                    let [dbq, dbk, dbv] = db.unwrap();
+                    (dx, dwq, dwk, dwv, dbq, dbk, dbv)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mps-linear")))]
+        {
+            STAT_T4_OP_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            let (dx, dwq, dwk, dwv, db) = amp_qkv_attn_bwd_fallback::<CubeBackend>(
+                x, wqkv_t, q, k, v, o, lse, grad_o, n_heads, true,
+            );
+            let [dbq, dbk, dbv] = db.unwrap();
+            (dx, dwq, dwk, dwv, dbq, dbk, dbv)
+        }
+    }
 }
 
 /// Public tensor-level entry point invoking our `#[backend_extension]` directly.
@@ -3703,7 +7330,8 @@ pub fn bellows_embedding_tensor(weights: Tensor<2>, indices: Tensor<2, Int>) -> 
 /// When both linear and bias-grad acceleration are `Stock`, delegates directly to Burn's stock
 /// `Linear::forward` with zero extension dispatch overhead.
 pub fn linear_forward<const D: usize>(linear: &Linear, input: Tensor<D>) -> Tensor<D> {
-    if linear_accel_mode() == LinearAccelMode::Stock && bias_grad_accel_mode() == MetalOpMode::Stock
+    if effective_fp32_linear_mode() == LinearAccelMode::Stock
+        && effective_fp32_bias_grad_mode() == MetalOpMode::Stock
     {
         return linear.forward(input);
     }
@@ -3728,4 +7356,156 @@ pub fn embedding_forward(embedding: &Embedding, indices: Tensor<2, Int>) -> Tens
         return embedding.forward(indices);
     }
     bellows_embedding_tensor(embedding.weight.val(), indices)
+}
+
+/// Public tensor-level entry point for fused wave64 LayerNorm (FP32->FP32 or FP32->FP16).
+pub fn bellows_layernorm_tensor<const D: usize>(
+    input: Tensor<D>,
+    gamma: Tensor<1>,
+    beta: Option<Tensor<1>>,
+    eps: f32,
+    out_f16: bool,
+) -> Tensor<D> {
+    let out = match beta {
+        Some(b) => Dispatch::bellows_layernorm_with_beta(
+            input.into_dispatch(),
+            gamma.into_dispatch(),
+            b.into_dispatch(),
+            eps,
+            out_f16,
+        ),
+        None => Dispatch::bellows_layernorm_no_beta(
+            input.into_dispatch(),
+            gamma.into_dispatch(),
+            eps,
+            out_f16,
+        ),
+    };
+    Tensor::from_dispatch(out)
+}
+
+/// Public tensor-level entry point for fused wave64 GELU (FP32 or FP16-IO / strict FP32 erf).
+pub fn bellows_gelu_tensor<const D: usize>(input: Tensor<D>) -> Tensor<D> {
+    Tensor::from_dispatch(Dispatch::bellows_gelu(input.into_dispatch()))
+}
+
+/// Public tensor-level entry point for AMP Linear (`MPS_F16` strict FP32 acc + FP32 master grads).
+pub fn bellows_amp_linear_tensor<const D: usize>(
+    input: Tensor<D>,
+    weight: Tensor<2>,
+    bias: Option<Tensor<1>>,
+    out_f16: bool,
+) -> Tensor<D> {
+    let out = match bias {
+        Some(b) => Dispatch::bellows_amp_linear_with_bias(
+            input.into_dispatch(),
+            weight.into_dispatch(),
+            b.into_dispatch(),
+            out_f16,
+        ),
+        None => Dispatch::bellows_amp_linear_no_bias(
+            input.into_dispatch(),
+            weight.into_dispatch(),
+            out_f16,
+        ),
+    };
+    Tensor::from_dispatch(out)
+}
+
+/// Public tensor-level entry point for fused AMP QKV projection + FP16-IO causal attention.
+#[allow(clippy::too_many_arguments)]
+pub fn bellows_amp_qkv_attn_tensor(
+    input: Tensor<3>,
+    wq: Tensor<2>,
+    wk: Tensor<2>,
+    wv: Tensor<2>,
+    biases: Option<[Tensor<1>; 3]>,
+    n_heads: usize,
+) -> Tensor<3> {
+    let out = match biases {
+        Some([bq, bk, bv]) => Dispatch::bellows_amp_qkv_attn_with_bias(
+            input.into_dispatch(),
+            wq.into_dispatch(),
+            wk.into_dispatch(),
+            wv.into_dispatch(),
+            bq.into_dispatch(),
+            bk.into_dispatch(),
+            bv.into_dispatch(),
+            n_heads,
+        ),
+        None => Dispatch::bellows_amp_qkv_attn_no_bias(
+            input.into_dispatch(),
+            wq.into_dispatch(),
+            wk.into_dispatch(),
+            wv.into_dispatch(),
+            n_heads,
+        ),
+    };
+    Tensor::from_dispatch(out)
+}
+
+/// Reversible LayerNorm forward used by `CausalLm`.
+///
+/// When `out_f16` is false and `ln_accel_mode() == Stock`, delegates directly to Burn's stock
+/// `LayerNorm::forward` with zero overhead.
+pub fn layernorm_forward(ln: &LayerNorm, input: Tensor<3>, eps: f32, out_f16: bool) -> Tensor<3> {
+    if !out_f16 && ln_accel_mode() == MetalOpMode::Stock && precision_mode() == PrecisionMode::Fp32
+    {
+        return ln.forward(input);
+    }
+    bellows_layernorm_tensor(
+        input,
+        ln.gamma.val(),
+        ln.beta.as_ref().map(|b| b.val()),
+        eps,
+        out_f16,
+    )
+}
+
+/// Reversible GELU forward used by `CausalLm`.
+///
+/// When `precision_mode() == Fp32` and `gelu_accel_mode() == Stock`, delegates directly to Burn's
+/// stock `burn::tensor::activation::gelu`.
+pub fn gelu_forward<const D: usize>(input: Tensor<D>) -> Tensor<D> {
+    if precision_mode() == PrecisionMode::Fp32 && gelu_accel_mode() == MetalOpMode::Stock {
+        return burn::tensor::activation::gelu(input);
+    }
+    bellows_gelu_tensor(input)
+}
+
+/// AMP linear forward used by `CausalLm` under `--precision amp-fp16`.
+pub fn amp_linear_forward<const D: usize>(
+    linear: &Linear,
+    input: Tensor<D>,
+    out_f16: bool,
+) -> Tensor<D> {
+    bellows_amp_linear_tensor(
+        input,
+        linear.weight.val(),
+        linear.bias.as_ref().map(|b| b.val()),
+        out_f16,
+    )
+}
+
+/// Fused AMP QKV + FP16-IO causal attention forward used by `CausalSelfAttention` under AMP.
+pub fn amp_qkv_causal_attn_forward(
+    w_q: &Linear,
+    w_k: &Linear,
+    w_v: &Linear,
+    input: Tensor<3>,
+    n_heads: usize,
+) -> Tensor<3> {
+    let biases = match (&w_q.bias, &w_k.bias, &w_v.bias) {
+        (Some(bq), Some(bk), Some(bv)) => Some([bq.val(), bk.val(), bv.val()]),
+        (None, None, None) => None,
+        _ => panic!("inconsistent bias configuration across Q/K/V linear projections"),
+    };
+    bellows_amp_qkv_attn_tensor(
+        input,
+        w_q.weight.val(),
+        w_k.weight.val(),
+        w_v.weight.val(),
+        biases,
+        n_heads,
+    )
 }

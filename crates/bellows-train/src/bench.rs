@@ -14,7 +14,7 @@ use crate::metal_trace::{
     start_metal_trace_capture, stop_metal_trace_capture_and_take, summarize_window,
 };
 use crate::model::{CausalLm, CausalRuntimeCache};
-use crate::optim::GlobalClipAdamW;
+use crate::optim::{GlobalClipAdamW, GradScalerConfig};
 use crate::telemetry::{
     BackgroundGpuSampler, BurnPoolSnapshot, DeviceProbeInfo, MetricSummary, TelemetrySample,
     VegaDieTelemetry, is_gpu_backend, probe_device, query_macos_vega_telemetry, snapshot_burn_pool,
@@ -41,6 +41,8 @@ pub struct BenchConfig {
     pub flush_after_step: bool,
     #[serde(default)]
     pub metal_trace_steps: usize,
+    #[serde(default)]
+    pub grad_scaler: GradScalerConfig,
 }
 
 impl BenchConfig {
@@ -62,6 +64,7 @@ impl BenchConfig {
             consume_grads: false,
             flush_after_step: false,
             metal_trace_steps: 0,
+            grad_scaler: GradScalerConfig::disabled(),
         }
     }
 }
@@ -70,8 +73,10 @@ impl BenchConfig {
 pub struct InitialStepRecord {
     pub step: usize,
     pub loss: f32,
-    pub pre_clip_grad_norm: f32,
+    pub pre_clip_grad_norm: Option<f32>,
     pub clip_scale: f32,
+    #[serde(default)]
+    pub skipped_overflow: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,8 +91,10 @@ pub struct StepPhaseTiming {
     pub adamw_ms: f64,
     pub total_phased_ms: f64,
     pub loss: f32,
-    pub pre_clip_grad_norm: f32,
+    pub pre_clip_grad_norm: Option<f32>,
     pub clip_scale: f32,
+    #[serde(default)]
+    pub skipped_overflow: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,6 +152,10 @@ pub struct BenchReport {
     pub steady_min_loss: f32,
     pub steady_clip_triggered_steps: usize,
     pub steady_all_finite: bool,
+    #[serde(default)]
+    pub steady_overflow_steps: usize,
+    #[serde(default)]
+    pub final_loss_scale: f32,
     #[serde(default)]
     pub steady_linear_accel_stats: LinearAccelStats,
 
@@ -355,7 +366,7 @@ pub fn run_benchmark(
 
     let mut model = CausalLm::init_seeded(&cfg.model, device);
     let cache = CausalRuntimeCache::new(cfg.model.max_seq_len, device);
-    let mut optim = GlobalClipAdamW::new(&cfg.optim);
+    let mut optim = GlobalClipAdamW::new_with_scaler(&cfg.optim, cfg.grad_scaler.clone());
     let mut sampler = TrainSampler::new(cfg.data.sampler_seed);
 
     model.audit_device_placement(device, true);
@@ -390,7 +401,7 @@ pub fn run_benchmark(
         let stats = {
             let (x, y) = batch.to_tensors(device);
             let loss = model.forward_loss_only(x, y, &cache);
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             if cfg.consume_grads {
                 optim.step_with_loss_consuming(
                     &mut model,
@@ -413,8 +424,11 @@ pub fn run_benchmark(
             initial_steps_trace.push(InitialStepRecord {
                 step,
                 loss: stats.loss,
-                pre_clip_grad_norm: stats.pre_clip_grad_norm,
+                pre_clip_grad_norm: (!stats.skipped_overflow
+                    && stats.pre_clip_grad_norm.is_finite())
+                .then_some(stats.pre_clip_grad_norm),
                 clip_scale: stats.clip_scale,
+                skipped_overflow: stats.skipped_overflow,
             });
         }
     }
@@ -462,6 +476,7 @@ pub fn run_benchmark(
     let mut steady_end_loss = 0.0_f32;
     let mut steady_min_loss = f32::INFINITY;
     let mut steady_clip_triggered = 0usize;
+    let mut steady_overflow_steps = 0usize;
     let mut steady_all_finite = true;
 
     for idx in 0..effective_steady_steps {
@@ -469,7 +484,7 @@ pub fn run_benchmark(
         let stats = {
             let (x, y) = batch.to_tensors(device);
             let loss = model.forward_loss_only(x, y, &cache);
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             if cfg.consume_grads {
                 optim.step_with_loss_consuming(
                     &mut model,
@@ -488,7 +503,12 @@ pub fn run_benchmark(
                 st
             }
         };
-        if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
+        if stats.skipped_overflow {
+            steady_overflow_steps += 1;
+            if !stats.loss.is_finite() {
+                steady_all_finite = false;
+            }
+        } else if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
             steady_all_finite = false;
         }
         if idx == 0 {
@@ -543,7 +563,7 @@ pub fn run_benchmark(
         device
             .sync()
             .map_err(|e| format!("phase-warmup post-forward sync failed: {e:?}"))?;
-        let grads = loss.clone().backward();
+        let grads = optim.scale_loss(loss.clone()).backward();
         device
             .sync()
             .map_err(|e| format!("phase-warmup post-backward sync failed: {e:?}"))?;
@@ -583,7 +603,7 @@ pub fn run_benchmark(
             let forward_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
 
             let t_bwd = Instant::now();
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             device
                 .sync()
                 .map_err(|e| format!("post-backward sync failed: {e:?}"))?;
@@ -604,7 +624,11 @@ pub fn run_benchmark(
         };
         clip_fused_into_adamw = opt_timing.clip_fused_into_adamw;
 
-        if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
+        if stats.skipped_overflow {
+            if !stats.loss.is_finite() {
+                phase_all_finite = false;
+            }
+        } else if !stats.loss.is_finite() || !stats.pre_clip_grad_norm.is_finite() {
             phase_all_finite = false;
         }
         if stats.clip_scale < 1.0 {
@@ -626,8 +650,10 @@ pub fn run_benchmark(
             adamw_ms: opt_timing.adamw_ms,
             total_phased_ms,
             loss: stats.loss,
-            pre_clip_grad_norm: stats.pre_clip_grad_norm,
+            pre_clip_grad_norm: (!stats.skipped_overflow && stats.pre_clip_grad_norm.is_finite())
+                .then_some(stats.pre_clip_grad_norm),
             clip_scale: stats.clip_scale,
+            skipped_overflow: stats.skipped_overflow,
         });
     }
 
@@ -656,7 +682,7 @@ pub fn run_benchmark(
             let batch = sampler.next_batch(&dataset.train, cfg.data.batch_size, cfg.data.seq_len);
             let (x, y) = batch.to_tensors(device);
             let loss = model.forward_loss_only(x, y, &cache);
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             let _ = if cfg.consume_grads {
                 optim.step_with_loss_consuming(
                     &mut model,
@@ -720,7 +746,7 @@ pub fn run_benchmark(
 
             set_trace_context(step_id, TracePhase::Backward);
             let t = Instant::now();
-            let grads = loss.clone().backward();
+            let grads = optim.scale_loss(loss.clone()).backward();
             device
                 .sync()
                 .map_err(|e| format!("trace post-bwd sync failed: {e:?}"))?;
@@ -908,6 +934,8 @@ pub fn run_benchmark(
         steady_min_loss,
         steady_clip_triggered_steps: steady_clip_triggered,
         steady_all_finite,
+        steady_overflow_steps,
+        final_loss_scale: optim.current_loss_scale(),
         steady_linear_accel_stats,
         phase_warmup_steps: cfg.phase_warmup_steps,
         phase_steps: cfg.phase_steps,

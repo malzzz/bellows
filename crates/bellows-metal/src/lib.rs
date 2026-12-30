@@ -15,6 +15,8 @@ const GEMM_W64_MSL: &str = concat!(include_str!("kernels/gemm_w64.metal"), "\0")
 const LLAMA_W64_MSL: &str = concat!(include_str!("kernels/bellows_llama_w64.metal"), "\0");
 #[cfg(target_os = "macos")]
 const T5_OPS_W64_MSL: &str = concat!(include_str!("kernels/t5_ops_w64.metal"), "\0");
+#[cfg(target_os = "macos")]
+const T4_OPS_W64_MSL: &str = concat!(include_str!("kernels/t4_ops_w64.metal"), "\0");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
@@ -253,6 +255,15 @@ struct FfiRawGemmOp {
 #[cfg(target_os = "macos")]
 type FfiCompletionFn = unsafe extern "C" fn(*mut c_void);
 
+#[cfg(target_os = "macos")]
+type CompletionPin = Box<dyn FnOnce() + Send>;
+
+#[cfg(target_os = "macos")]
+type PreparedFfiCb = (Option<FfiCompletionFn>, *mut c_void, Option<CompletionPin>);
+
+#[cfg(target_os = "macos")]
+pub type RawMetalBuf = (*mut c_void, u64);
+
 /// Raw pre-commit metadata emitted by `bellows-metal` when trace hooks are installed.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -300,6 +311,7 @@ unsafe extern "C" {
         mtl_queue_ptr: *mut c_void,
         gemm_w64_src: *const c_char,
         t5_ops_w64_src: *const c_char,
+        t4_ops_w64_src: *const c_char,
         out_info: *mut FfiMetalDeviceInfo,
         err_buf: *mut c_char,
         err_cap: usize,
@@ -474,6 +486,281 @@ unsafe extern "C" {
         g_offset: u64,
         buf_dw_ptr: *mut c_void,
         dw_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_layernorm_fwd_raw(
+        ctx_ptr: *mut c_void,
+        m: u32,
+        d: u32,
+        eps: f32,
+        out_f16: i32,
+        has_beta: i32,
+        buf_x_ptr: *mut c_void,
+        x_offset: u64,
+        buf_g_ptr: *mut c_void,
+        g_offset: u64,
+        buf_b_ptr: *mut c_void,
+        b_offset: u64,
+        buf_y_ptr: *mut c_void,
+        y_offset: u64,
+        buf_mean_ptr: *mut c_void,
+        mean_offset: u64,
+        buf_rstd_ptr: *mut c_void,
+        rstd_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_layernorm_bwd_raw(
+        ctx_ptr: *mut c_void,
+        m: u32,
+        d: u32,
+        eps: f32,
+        dy_f16: i32,
+        buf_x_ptr: *mut c_void,
+        x_offset: u64,
+        buf_dy_ptr: *mut c_void,
+        dy_offset: u64,
+        buf_g_ptr: *mut c_void,
+        g_offset: u64,
+        buf_mean_ptr: *mut c_void,
+        mean_offset: u64,
+        buf_rstd_ptr: *mut c_void,
+        rstd_offset: u64,
+        buf_dx_ptr: *mut c_void,
+        dx_offset: u64,
+        buf_dg_ptr: *mut c_void,
+        dg_offset: u64,
+        buf_db_ptr: *mut c_void,
+        db_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_gelu_fwd_raw(
+        ctx_ptr: *mut c_void,
+        count: u32,
+        is_f16: i32,
+        buf_x_ptr: *mut c_void,
+        x_offset: u64,
+        buf_y_ptr: *mut c_void,
+        y_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_gelu_bwd_raw(
+        ctx_ptr: *mut c_void,
+        count: u32,
+        is_f16: i32,
+        buf_x_ptr: *mut c_void,
+        x_offset: u64,
+        buf_dy_ptr: *mut c_void,
+        dy_offset: u64,
+        buf_dx_ptr: *mut c_void,
+        dx_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_causal_attn_fwd_f16_raw(
+        ctx_ptr: *mut c_void,
+        b: u32,
+        t: u32,
+        h: u32,
+        dh: u32,
+        scale: f32,
+        buf_q_ptr: *mut c_void,
+        q_offset: u64,
+        buf_k_ptr: *mut c_void,
+        k_offset: u64,
+        buf_v_ptr: *mut c_void,
+        v_offset: u64,
+        buf_o_ptr: *mut c_void,
+        o_offset: u64,
+        buf_lse_ptr: *mut c_void,
+        lse_offset: u64,
+        buf_o_f32_ptr: *mut c_void,
+        o_f32_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_causal_attn_bwd_f16_raw(
+        ctx_ptr: *mut c_void,
+        b: u32,
+        t: u32,
+        h: u32,
+        dh: u32,
+        scale: f32,
+        o_is_f32: i32,
+        buf_q_ptr: *mut c_void,
+        q_offset: u64,
+        buf_k_ptr: *mut c_void,
+        k_offset: u64,
+        buf_v_ptr: *mut c_void,
+        v_offset: u64,
+        buf_o_ptr: *mut c_void,
+        o_offset: u64,
+        buf_do_ptr: *mut c_void,
+        do_offset: u64,
+        buf_lse_ptr: *mut c_void,
+        lse_offset: u64,
+        buf_dq_ptr: *mut c_void,
+        dq_offset: u64,
+        buf_dk_ptr: *mut c_void,
+        dk_offset: u64,
+        buf_dv_ptr: *mut c_void,
+        dv_offset: u64,
+        buf_dbq_f32_ptr: *mut c_void,
+        dbq_offset: u64,
+        buf_dbk_f32_ptr: *mut c_void,
+        dbk_offset: u64,
+        buf_dbv_f32_ptr: *mut c_void,
+        dbv_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_amp_linear_fwd_raw(
+        ctx_ptr: *mut c_void,
+        m: u32,
+        d_in: u32,
+        d_out: u32,
+        x_is_f16: i32,
+        out_is_f16: i32,
+        has_bias: i32,
+        store_w_transposed: i32,
+        buf_x_ptr: *mut c_void,
+        x_offset: u64,
+        buf_w_f32_ptr: *mut c_void,
+        w_f32_offset: u64,
+        buf_bias_f32_ptr: *mut c_void,
+        bias_offset: u64,
+        buf_w_f16_out_ptr: *mut c_void,
+        w_f16_offset: u64,
+        buf_y_out_ptr: *mut c_void,
+        y_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_amp_linear_bwd_raw(
+        ctx_ptr: *mut c_void,
+        m: u32,
+        d_in: u32,
+        d_out: u32,
+        x_is_f16: i32,
+        g_is_f16: i32,
+        dx_is_f16: i32,
+        w_is_transposed: i32,
+        buf_x_ptr: *mut c_void,
+        x_offset: u64,
+        buf_w_f16_ptr: *mut c_void,
+        w_f16_offset: u64,
+        buf_g_ptr: *mut c_void,
+        g_offset: u64,
+        buf_dx_ptr: *mut c_void,
+        dx_offset: u64,
+        buf_dw_f32_ptr: *mut c_void,
+        dw_offset: u64,
+        buf_db_f32_ptr: *mut c_void,
+        db_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_amp_qkv_fwd_raw(
+        ctx_ptr: *mut c_void,
+        m: u32,
+        d: u32,
+        has_bias: i32,
+        buf_x_f16_ptr: *mut c_void,
+        x_offset: u64,
+        buf_wq_f32_ptr: *mut c_void,
+        wq_offset: u64,
+        buf_wk_f32_ptr: *mut c_void,
+        wk_offset: u64,
+        buf_wv_f32_ptr: *mut c_void,
+        wv_offset: u64,
+        buf_bq_f32_ptr: *mut c_void,
+        bq_offset: u64,
+        buf_bk_f32_ptr: *mut c_void,
+        bk_offset: u64,
+        buf_bv_f32_ptr: *mut c_void,
+        bv_offset: u64,
+        buf_wqkv_t_f16_ptr: *mut c_void,
+        wqkv_offset: u64,
+        buf_q_f16_ptr: *mut c_void,
+        q_offset: u64,
+        buf_k_f16_ptr: *mut c_void,
+        k_offset: u64,
+        buf_v_f16_ptr: *mut c_void,
+        v_offset: u64,
+        wait_until_completed: i32,
+        on_complete: Option<FfiCompletionFn>,
+        on_complete_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn bellows_metal_exec_amp_qkv_bwd_raw(
+        ctx_ptr: *mut c_void,
+        m: u32,
+        d: u32,
+        buf_x_f16_ptr: *mut c_void,
+        x_offset: u64,
+        buf_wqkv_t_f16_ptr: *mut c_void,
+        wqkv_offset: u64,
+        buf_dq_f16_ptr: *mut c_void,
+        dq_offset: u64,
+        buf_dk_f16_ptr: *mut c_void,
+        dk_offset: u64,
+        buf_dv_f16_ptr: *mut c_void,
+        dv_offset: u64,
+        buf_dx_f16_ptr: *mut c_void,
+        dx_offset: u64,
+        buf_dwq_f32_ptr: *mut c_void,
+        dwq_offset: u64,
+        buf_dwk_f32_ptr: *mut c_void,
+        dwk_offset: u64,
+        buf_dwv_f32_ptr: *mut c_void,
+        dwv_offset: u64,
+        buf_dbq_f32_ptr: *mut c_void,
+        dbq_offset: u64,
+        buf_dbk_f32_ptr: *mut c_void,
+        dbk_offset: u64,
+        buf_dbv_f32_ptr: *mut c_void,
+        dbv_offset: u64,
         wait_until_completed: i32,
         on_complete: Option<FfiCompletionFn>,
         on_complete_ctx: *mut c_void,
@@ -890,6 +1177,7 @@ impl MetalExternalContext {
                 mtl_queue_ptr,
                 GEMM_W64_MSL.as_ptr() as *const c_char,
                 T5_OPS_W64_MSL.as_ptr() as *const c_char,
+                T4_OPS_W64_MSL.as_ptr() as *const c_char,
                 &mut raw_info,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
@@ -1158,6 +1446,62 @@ impl MetalExternalContext {
             "embedding_bwd_i64_f4_w64_f32",
             "embedding_bwd_i32_w64_f32",
             "embedding_bwd_i64_w64_f32",
+        ];
+        let mut out = Vec::with_capacity(NAMES.len());
+        for &name in NAMES {
+            let (th_max, th_width) = self.audit_pipeline(name)?;
+            out.push((name.to_string(), th_max, th_width));
+        }
+        Ok(out)
+    }
+
+    /// Audit all 43 T4 compute pipelines for `(name, th_max, th_width)`.
+    #[cfg(target_os = "macos")]
+    pub fn audit_t4_pipelines(&self) -> Result<Vec<(String, u32, u32)>, String> {
+        const NAMES: &[&str] = &[
+            "t4_cast_f32_to_f16_w64",
+            "t4_cast_f16_to_f32_w64",
+            "t4_cast_transpose_f32_to_f16_w64",
+            "t4_transpose_f16_to_f32_w64",
+            "t4_splitk_reduce_f16_to_f32_w64",
+            "t4_splitk_reduce_transpose_f16_to_f32_w64",
+            "t4_add_bias_f16_inplace_w64",
+            "t4_cast_bias_f16_to_f32_w64",
+            "t4_pack_qkv_weights_t_w64",
+            "t4_split_qkv_bias_f16_w64",
+            "t4_concat_dqkv_f16_w64",
+            "t4_bias_grad_partial_f16_f4_w64",
+            "t4_bias_grad_partial_f16_w64",
+            "t4_causal_attn_fwd_d16_w64_f16",
+            "t4_causal_attn_fwd_d32_w64_f16",
+            "t4_causal_attn_fwd_d64_w64_f16",
+            "t4_causal_attn_bwd_prep_d16_w64_f16",
+            "t4_causal_attn_bwd_prep_d32_w64_f16",
+            "t4_causal_attn_bwd_prep_d64_w64_f16",
+            "t4_causal_attn_bwd_dkv_d16_w64_f16",
+            "t4_causal_attn_bwd_dkv_d32_w64_f16",
+            "t4_causal_attn_bwd_dkv_d64_w64_f16",
+            "t4_causal_attn_bwd_dq_d16_w64_f16",
+            "t4_causal_attn_bwd_dq_d32_w64_f16",
+            "t4_causal_attn_bwd_dq_d64_w64_f16",
+            "t4_ln_fwd_f32_f4_w64",
+            "t4_ln_fwd_f32_w64",
+            "t4_ln_fwd_f16_f4_w64",
+            "t4_ln_fwd_f16_w64",
+            "t4_ln_bwd_dx_f32_f4_w64",
+            "t4_ln_bwd_dx_f32_w64",
+            "t4_ln_bwd_dx_f16_f4_w64",
+            "t4_ln_bwd_dx_f16_w64",
+            "t4_ln_bwd_gb_part_f32_f4_w64",
+            "t4_ln_bwd_gb_part_f32_w64",
+            "t4_ln_bwd_gb_part_f16_f4_w64",
+            "t4_ln_bwd_gb_part_f16_w64",
+            "t4_ln_bwd_gb_fin_f4_w64",
+            "t4_ln_bwd_gb_fin_w64",
+            "t4_gelu_fwd_f32_w64",
+            "t4_gelu_fwd_f16_w64",
+            "t4_gelu_bwd_f32_w64",
+            "t4_gelu_bwd_f16_w64",
         ];
         let mut out = Vec::with_capacity(NAMES.len());
         for &name in NAMES {
@@ -1622,6 +1966,717 @@ impl MetalExternalContext {
             cb();
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_ffi_cb(
+        status: i32,
+        ffi_ctx: *mut c_void,
+        sync_cb: Option<Box<dyn FnOnce() + Send>>,
+        err_buf: &[c_char],
+    ) -> Result<(), String> {
+        type CompletionCb = Box<dyn FnOnce() + Send>;
+        if status != 0 {
+            if !ffi_ctx.is_null() {
+                let _reclaimed: Box<CompletionCb> = unsafe { Box::from_raw(ffi_ctx.cast()) };
+            }
+            drop(sync_cb);
+            return Err(c_char_buf_to_string(err_buf));
+        }
+        if let Some(cb) = sync_cb {
+            cb();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_ffi_cb(
+        wait_until_completed: bool,
+        on_complete: Option<CompletionPin>,
+    ) -> PreparedFfiCb {
+        if wait_until_completed {
+            (None, std::ptr::null_mut(), on_complete)
+        } else if let Some(cb) = on_complete {
+            let boxed: Box<CompletionPin> = Box::new(cb);
+            (
+                Some(drop_boxed_pin),
+                Box::into_raw(boxed).cast::<c_void>(),
+                None,
+            )
+        } else {
+            (None, std::ptr::null_mut(), None)
+        }
+    }
+
+    /// Fused wave64 LayerNorm forward (FP32 input/stats/params, FP32 or FP16 output).
+    ///
+    /// # Safety
+    ///
+    /// All non-null raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_layernorm_fwd_raw(
+        &mut self,
+        m: usize,
+        d: usize,
+        eps: f32,
+        out_f16: bool,
+        buf_x: *mut c_void,
+        x_offset: u64,
+        buf_g: *mut c_void,
+        g_offset: u64,
+        buf_b: Option<(*mut c_void, u64)>,
+        buf_y: *mut c_void,
+        y_offset: u64,
+        buf_mean: *mut c_void,
+        mean_offset: u64,
+        buf_rstd: *mut c_void,
+        rstd_offset: u64,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mu = try_u32_dim("m", m)?;
+        let du = try_u32_dim("d", d)?;
+        let (has_beta, b_ptr, b_off) = match buf_b {
+            Some((p, o)) => (1, p, o),
+            None => (0, std::ptr::null_mut(), 0),
+        };
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_layernorm_fwd_raw(
+                self.ptr,
+                mu,
+                du,
+                eps,
+                i32::from(out_f16),
+                has_beta,
+                buf_x,
+                x_offset,
+                buf_g,
+                g_offset,
+                b_ptr,
+                b_off,
+                buf_y,
+                y_offset,
+                buf_mean,
+                mean_offset,
+                buf_rstd,
+                rstd_offset,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Fused wave64 LayerNorm backward (FP32 or FP16 `dY`, strict FP32 `dX`/`dGamma`/`dBeta`).
+    ///
+    /// # Safety
+    ///
+    /// All non-null raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_layernorm_bwd_raw(
+        &mut self,
+        m: usize,
+        d: usize,
+        eps: f32,
+        dy_f16: bool,
+        buf_x: *mut c_void,
+        x_offset: u64,
+        buf_dy: *mut c_void,
+        dy_offset: u64,
+        buf_g: *mut c_void,
+        g_offset: u64,
+        buf_mean: *mut c_void,
+        mean_offset: u64,
+        buf_rstd: *mut c_void,
+        rstd_offset: u64,
+        buf_dx: Option<(*mut c_void, u64)>,
+        buf_dg: Option<(*mut c_void, u64)>,
+        buf_db: Option<(*mut c_void, u64)>,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mu = try_u32_dim("m", m)?;
+        let du = try_u32_dim("d", d)?;
+        let (dx_ptr, dx_off) = buf_dx.unwrap_or((std::ptr::null_mut(), 0));
+        let (dg_ptr, dg_off) = buf_dg.unwrap_or((std::ptr::null_mut(), 0));
+        let (db_ptr, db_off) = buf_db.unwrap_or((std::ptr::null_mut(), 0));
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_layernorm_bwd_raw(
+                self.ptr,
+                mu,
+                du,
+                eps,
+                i32::from(dy_f16),
+                buf_x,
+                x_offset,
+                buf_dy,
+                dy_offset,
+                buf_g,
+                g_offset,
+                buf_mean,
+                mean_offset,
+                buf_rstd,
+                rstd_offset,
+                dx_ptr,
+                dx_off,
+                dg_ptr,
+                dg_off,
+                db_ptr,
+                db_off,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Fused wave64 GELU forward (FP32 or FP16 I/O with strict FP32 exact `erf`).
+    ///
+    /// # Safety
+    ///
+    /// `buf_x` and `buf_y` must be valid `id<MTLBuffer>` handles on the same Metal device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_gelu_fwd_raw(
+        &mut self,
+        count: usize,
+        is_f16: bool,
+        buf_x: *mut c_void,
+        x_offset: u64,
+        buf_y: *mut c_void,
+        y_offset: u64,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let cnt = try_u32_dim("count", count)?;
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_gelu_fwd_raw(
+                self.ptr,
+                cnt,
+                i32::from(is_f16),
+                buf_x,
+                x_offset,
+                buf_y,
+                y_offset,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Fused wave64 GELU backward (FP32 or FP16 I/O with strict FP32 exact `erf` + Gaussian PDF).
+    ///
+    /// # Safety
+    ///
+    /// `buf_x`, `buf_dy`, and `buf_dx` must be valid `id<MTLBuffer>` handles on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_gelu_bwd_raw(
+        &mut self,
+        count: usize,
+        is_f16: bool,
+        buf_x: *mut c_void,
+        x_offset: u64,
+        buf_dy: *mut c_void,
+        dy_offset: u64,
+        buf_dx: *mut c_void,
+        dx_offset: u64,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let cnt = try_u32_dim("count", count)?;
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_gelu_bwd_raw(
+                self.ptr,
+                cnt,
+                i32::from(is_f16),
+                buf_x,
+                x_offset,
+                buf_dy,
+                dy_offset,
+                buf_dx,
+                dx_offset,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Fused wave64 causal self-attention forward with FP16 Q/K/V/O and strict FP32 softmax/LSE.
+    ///
+    /// # Safety
+    ///
+    /// All raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_causal_attn_fwd_f16_raw(
+        &mut self,
+        b: usize,
+        t: usize,
+        h: usize,
+        dh: usize,
+        scale: f32,
+        buf_q: *mut c_void,
+        q_offset: u64,
+        buf_k: *mut c_void,
+        k_offset: u64,
+        buf_v: *mut c_void,
+        v_offset: u64,
+        buf_o: *mut c_void,
+        o_offset: u64,
+        buf_lse: *mut c_void,
+        lse_offset: u64,
+        buf_o_f32: Option<RawMetalBuf>,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let bu = try_u32_dim("b", b)?;
+        let tu = try_u32_dim("t", t)?;
+        let hu = try_u32_dim("h", h)?;
+        let dhu = try_u32_dim("dh", dh)?;
+        let (of32_p, of32_o) = buf_o_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_causal_attn_fwd_f16_raw(
+                self.ptr,
+                bu,
+                tu,
+                hu,
+                dhu,
+                scale,
+                buf_q,
+                q_offset,
+                buf_k,
+                k_offset,
+                buf_v,
+                v_offset,
+                buf_o,
+                o_offset,
+                buf_lse,
+                lse_offset,
+                of32_p,
+                of32_o,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Fused wave64 causal self-attention backward with FP16 I/O and strict FP32 internal math.
+    ///
+    /// # Safety
+    ///
+    /// All raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_causal_attn_bwd_f16_raw(
+        &mut self,
+        b: usize,
+        t: usize,
+        h: usize,
+        dh: usize,
+        scale: f32,
+        o_is_f32: bool,
+        buf_q: *mut c_void,
+        q_offset: u64,
+        buf_k: *mut c_void,
+        k_offset: u64,
+        buf_v: *mut c_void,
+        v_offset: u64,
+        buf_o: *mut c_void,
+        o_offset: u64,
+        buf_do: *mut c_void,
+        do_offset: u64,
+        buf_lse: *mut c_void,
+        lse_offset: u64,
+        buf_dq: *mut c_void,
+        dq_offset: u64,
+        buf_dk: *mut c_void,
+        dk_offset: u64,
+        buf_dv: *mut c_void,
+        dv_offset: u64,
+        buf_dbq_f32: Option<RawMetalBuf>,
+        buf_dbk_f32: Option<RawMetalBuf>,
+        buf_dbv_f32: Option<RawMetalBuf>,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let bu = try_u32_dim("b", b)?;
+        let tu = try_u32_dim("t", t)?;
+        let hu = try_u32_dim("h", h)?;
+        let dhu = try_u32_dim("dh", dh)?;
+        let (dbq_p, dbq_o) = buf_dbq_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (dbk_p, dbk_o) = buf_dbk_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (dbv_p, dbv_o) = buf_dbv_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_causal_attn_bwd_f16_raw(
+                self.ptr,
+                bu,
+                tu,
+                hu,
+                dhu,
+                scale,
+                i32::from(o_is_f32),
+                buf_q,
+                q_offset,
+                buf_k,
+                k_offset,
+                buf_v,
+                v_offset,
+                buf_o,
+                o_offset,
+                buf_do,
+                do_offset,
+                buf_lse,
+                lse_offset,
+                buf_dq,
+                dq_offset,
+                buf_dk,
+                dk_offset,
+                buf_dv,
+                dv_offset,
+                dbq_p,
+                dbq_o,
+                dbk_p,
+                dbk_o,
+                dbv_p,
+                dbv_o,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// AMP linear forward (`MPS_F16` with strict FP32 accumulation + optional fused FP32 bias).
+    ///
+    /// # Safety
+    ///
+    /// All non-null raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_amp_linear_fwd_raw(
+        &mut self,
+        m: usize,
+        d_in: usize,
+        d_out: usize,
+        x_is_f16: bool,
+        out_is_f16: bool,
+        store_w_transposed: bool,
+        buf_x: *mut c_void,
+        x_offset: u64,
+        buf_w_f32: *mut c_void,
+        w_f32_offset: u64,
+        buf_bias_f32: Option<(*mut c_void, u64)>,
+        buf_w_f16_out: Option<(*mut c_void, u64)>,
+        buf_y_out: *mut c_void,
+        y_offset: u64,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mu = try_u32_dim("m", m)?;
+        let di = try_u32_dim("d_in", d_in)?;
+        let do_ = try_u32_dim("d_out", d_out)?;
+        let (has_bias, b_ptr, b_off) = match buf_bias_f32 {
+            Some((p, o)) => (1, p, o),
+            None => (0, std::ptr::null_mut(), 0),
+        };
+        let (wf16_ptr, wf16_off) = buf_w_f16_out.unwrap_or((std::ptr::null_mut(), 0));
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_amp_linear_fwd_raw(
+                self.ptr,
+                mu,
+                di,
+                do_,
+                i32::from(x_is_f16),
+                i32::from(out_is_f16),
+                has_bias,
+                i32::from(store_w_transposed),
+                buf_x,
+                x_offset,
+                buf_w_f32,
+                w_f32_offset,
+                b_ptr,
+                b_off,
+                wf16_ptr,
+                wf16_off,
+                buf_y_out,
+                y_offset,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// AMP linear backward (`dX` + Batched Split-K `MPS_F16` `dW -> FP32` + `dB -> FP32` in one CB).
+    ///
+    /// # Safety
+    ///
+    /// All non-null raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_amp_linear_bwd_raw(
+        &mut self,
+        m: usize,
+        d_in: usize,
+        d_out: usize,
+        x_is_f16: bool,
+        g_is_f16: bool,
+        dx_is_f16: bool,
+        w_is_transposed: bool,
+        buf_x: Option<(*mut c_void, u64)>,
+        buf_w_f16: Option<(*mut c_void, u64)>,
+        buf_g: *mut c_void,
+        g_offset: u64,
+        buf_dx: Option<(*mut c_void, u64)>,
+        buf_dw_f32: Option<(*mut c_void, u64)>,
+        buf_db_f32: Option<(*mut c_void, u64)>,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mu = try_u32_dim("m", m)?;
+        let di = try_u32_dim("d_in", d_in)?;
+        let do_ = try_u32_dim("d_out", d_out)?;
+        let (x_ptr, x_off) = buf_x.unwrap_or((std::ptr::null_mut(), 0));
+        let (w_ptr, w_off) = buf_w_f16.unwrap_or((std::ptr::null_mut(), 0));
+        let (dx_ptr, dx_off) = buf_dx.unwrap_or((std::ptr::null_mut(), 0));
+        let (dw_ptr, dw_off) = buf_dw_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (db_ptr, db_off) = buf_db_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_amp_linear_bwd_raw(
+                self.ptr,
+                mu,
+                di,
+                do_,
+                i32::from(x_is_f16),
+                i32::from(g_is_f16),
+                i32::from(dx_is_f16),
+                i32::from(w_is_transposed),
+                x_ptr,
+                x_off,
+                w_ptr,
+                w_off,
+                buf_g,
+                g_offset,
+                dx_ptr,
+                dx_off,
+                dw_ptr,
+                dw_off,
+                db_ptr,
+                db_off,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Fused AMP QKV projection forward (packs `Wq/Wk/Wv -> W_qkv_T [3D, D]`, single `NT` GEMM, splits `Q/K/V`).
+    ///
+    /// # Safety
+    ///
+    /// All non-null raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_amp_qkv_fwd_raw(
+        &mut self,
+        m: usize,
+        d: usize,
+        buf_x_f16: *mut c_void,
+        x_offset: u64,
+        buf_wq_f32: *mut c_void,
+        wq_offset: u64,
+        buf_wk_f32: *mut c_void,
+        wk_offset: u64,
+        buf_wv_f32: *mut c_void,
+        wv_offset: u64,
+        buf_biases_f32: Option<[RawMetalBuf; 3]>,
+        buf_wqkv_t_f16: Option<RawMetalBuf>,
+        buf_q_f16: *mut c_void,
+        q_offset: u64,
+        buf_k_f16: *mut c_void,
+        k_offset: u64,
+        buf_v_f16: *mut c_void,
+        v_offset: u64,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mu = try_u32_dim("m", m)?;
+        let du = try_u32_dim("d", d)?;
+        let (has_bias, (bq_p, bq_o), (bk_p, bk_o), (bv_p, bv_o)) = match buf_biases_f32 {
+            Some([q, k, v]) => (1, q, k, v),
+            None => (
+                0,
+                (std::ptr::null_mut(), 0),
+                (std::ptr::null_mut(), 0),
+                (std::ptr::null_mut(), 0),
+            ),
+        };
+        let (wqkv_p, wqkv_o) = buf_wqkv_t_f16.unwrap_or((std::ptr::null_mut(), 0));
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_amp_qkv_fwd_raw(
+                self.ptr,
+                mu,
+                du,
+                has_bias,
+                buf_x_f16,
+                x_offset,
+                buf_wq_f32,
+                wq_offset,
+                buf_wk_f32,
+                wk_offset,
+                buf_wv_f32,
+                wv_offset,
+                bq_p,
+                bq_o,
+                bk_p,
+                bk_o,
+                bv_p,
+                bv_o,
+                wqkv_p,
+                wqkv_o,
+                buf_q_f16,
+                q_offset,
+                buf_k_f16,
+                k_offset,
+                buf_v_f16,
+                v_offset,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
+    }
+
+    /// Fused AMP QKV projection backward (single `dX` `NN` GEMM + 3 Batched Split-K `dW -> FP32` + 3 `dB -> FP32`).
+    ///
+    /// # Safety
+    ///
+    /// All non-null raw `id<MTLBuffer>` pointers must be valid Metal buffers on the same device.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_amp_qkv_bwd_raw(
+        &mut self,
+        m: usize,
+        d: usize,
+        buf_x_f16: Option<(*mut c_void, u64)>,
+        buf_wqkv_t_f16: Option<(*mut c_void, u64)>,
+        buf_dq_f16: *mut c_void,
+        dq_offset: u64,
+        buf_dk_f16: *mut c_void,
+        dk_offset: u64,
+        buf_dv_f16: *mut c_void,
+        dv_offset: u64,
+        buf_dx_f16: Option<(*mut c_void, u64)>,
+        buf_dwq_f32: Option<(*mut c_void, u64)>,
+        buf_dwk_f32: Option<(*mut c_void, u64)>,
+        buf_dwv_f32: Option<(*mut c_void, u64)>,
+        buf_dbq_f32: Option<(*mut c_void, u64)>,
+        buf_dbk_f32: Option<(*mut c_void, u64)>,
+        buf_dbv_f32: Option<(*mut c_void, u64)>,
+        wait_until_completed: bool,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mu = try_u32_dim("m", m)?;
+        let du = try_u32_dim("d", d)?;
+        let (x_p, x_o) = buf_x_f16.unwrap_or((std::ptr::null_mut(), 0));
+        let (wqkv_p, wqkv_o) = buf_wqkv_t_f16.unwrap_or((std::ptr::null_mut(), 0));
+        let (dx_p, dx_o) = buf_dx_f16.unwrap_or((std::ptr::null_mut(), 0));
+        let (dwq_p, dwq_o) = buf_dwq_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (dwk_p, dwk_o) = buf_dwk_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (dwv_p, dwv_o) = buf_dwv_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (dbq_p, dbq_o) = buf_dbq_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (dbk_p, dbk_o) = buf_dbk_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (dbv_p, dbv_o) = buf_dbv_f32.unwrap_or((std::ptr::null_mut(), 0));
+        let (ffi_cb, ffi_ctx, sync_cb) = Self::prepare_ffi_cb(wait_until_completed, on_complete);
+        let status = unsafe {
+            bellows_metal_exec_amp_qkv_bwd_raw(
+                self.ptr,
+                mu,
+                du,
+                x_p,
+                x_o,
+                wqkv_p,
+                wqkv_o,
+                buf_dq_f16,
+                dq_offset,
+                buf_dk_f16,
+                dk_offset,
+                buf_dv_f16,
+                dv_offset,
+                dx_p,
+                dx_o,
+                dwq_p,
+                dwq_o,
+                dwk_p,
+                dwk_o,
+                dwv_p,
+                dwv_o,
+                dbq_p,
+                dbq_o,
+                dbk_p,
+                dbk_o,
+                dbv_p,
+                dbv_o,
+                i32::from(wait_until_completed),
+                ffi_cb,
+                ffi_ctx,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        Self::finish_ffi_cb(status, ffi_ctx, sync_cb, &err_buf)
     }
 
     #[cfg(target_os = "macos")]

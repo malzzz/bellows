@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::optim::GradScalerConfig;
+
 pub const EXPECTED_TINY_SHAKESPEARE_BYTES: usize = 1_115_394;
 pub const EXPECTED_TINY_SHAKESPEARE_SHA256: &str =
     "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed";
@@ -157,6 +159,8 @@ pub struct TrainConfig {
     pub sample_prompt: String,
     pub sample_new_bytes: usize,
     pub gpu_index: usize,
+    #[serde(default)]
+    pub grad_scaler: GradScalerConfig,
 }
 
 impl TrainConfig {
@@ -172,6 +176,7 @@ impl TrainConfig {
             sample_prompt: DEFAULT_SAMPLE_PROMPT.to_string(),
             sample_new_bytes: 160,
             gpu_index,
+            grad_scaler: GradScalerConfig::disabled(),
         }
     }
 }

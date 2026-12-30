@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ModelConfig, OptimConfig, TrainConfig};
 use crate::data::{DatasetFingerprint, SamplerState, sha256_hex};
 use crate::model::{CausalLm, HostTensor};
-use crate::optim::{GlobalClipAdamW, HostAdamState};
+use crate::optim::{GlobalClipAdamW, GradScalerConfig, GradScalerState, HostAdamState};
 
 const MAGIC: &[u8; 8] = b"BWT0CKPT";
 
@@ -44,6 +44,10 @@ pub struct CheckpointMeta {
     pub dataset_fingerprint: Option<DatasetFingerprint>,
     pub best_val_nats: Option<f64>,
     pub best_val_step: Option<usize>,
+    #[serde(default)]
+    pub grad_scaler_config: Option<GradScalerConfig>,
+    #[serde(default)]
+    pub grad_scaler_state: Option<GradScalerState>,
     pub tensor_blob_sha256: String,
     pub tensors: Vec<TensorManifestEntry>,
 }
@@ -122,36 +126,39 @@ pub fn save_checkpoint(
         });
     }
 
-    let (has_optimizer_state, optimizer_step, optim_config) = if let Some(opt) = optimizer {
-        let states = opt.export_host_states();
-        for (name, st) in &states {
-            let (m1_off, m1_len) = push_f32_le(&mut blob, &st.moment_1.data);
-            entries.push(TensorManifestEntry {
-                name: name.clone(),
-                kind: TensorKind::AdamM1,
-                shape: st.moment_1.shape.clone(),
-                offset_bytes: m1_off,
-                len_bytes: m1_len,
-                adam_time: Some(st.time),
-            });
-            let (m2_off, m2_len) = push_f32_le(&mut blob, &st.moment_2.data);
-            entries.push(TensorManifestEntry {
-                name: name.clone(),
-                kind: TensorKind::AdamM2,
-                shape: st.moment_2.shape.clone(),
-                offset_bytes: m2_off,
-                len_bytes: m2_len,
-                adam_time: Some(st.time),
-            });
-        }
-        (
-            !states.is_empty() || opt.step == 0,
-            opt.step,
-            Some(opt.config.clone()),
-        )
-    } else {
-        (false, 0, None)
-    };
+    let (has_optimizer_state, optimizer_step, optim_config, grad_scaler_config, grad_scaler_state) =
+        if let Some(opt) = optimizer {
+            let states = opt.export_host_states();
+            for (name, st) in &states {
+                let (m1_off, m1_len) = push_f32_le(&mut blob, &st.moment_1.data);
+                entries.push(TensorManifestEntry {
+                    name: name.clone(),
+                    kind: TensorKind::AdamM1,
+                    shape: st.moment_1.shape.clone(),
+                    offset_bytes: m1_off,
+                    len_bytes: m1_len,
+                    adam_time: Some(st.time),
+                });
+                let (m2_off, m2_len) = push_f32_le(&mut blob, &st.moment_2.data);
+                entries.push(TensorManifestEntry {
+                    name: name.clone(),
+                    kind: TensorKind::AdamM2,
+                    shape: st.moment_2.shape.clone(),
+                    offset_bytes: m2_off,
+                    len_bytes: m2_len,
+                    adam_time: Some(st.time),
+                });
+            }
+            (
+                !states.is_empty() || opt.step == 0,
+                opt.step,
+                Some(opt.config.clone()),
+                Some(opt.scaler_config.clone()),
+                Some(opt.scaler_state.clone()),
+            )
+        } else {
+            (false, 0, None, None, None)
+        };
 
     let meta = CheckpointMeta {
         format_version: 1,
@@ -166,6 +173,8 @@ pub fn save_checkpoint(
         dataset_fingerprint: dataset_fingerprint.cloned(),
         best_val_nats,
         best_val_step,
+        grad_scaler_config,
+        grad_scaler_state,
         tensor_blob_sha256: sha256_hex(&blob),
         tensors: entries,
     };
