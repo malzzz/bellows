@@ -4862,17 +4862,47 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 }
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+    const char * el_en  = getenv("TOSH_C15C_ELASTIC");
+    const char * el_dis = getenv("TOSH_C15C_ELASTIC_DISABLE");
+    const bool eager_reclaim = (el_en != NULL && el_en[0] != '\0' && atoi(el_en) != 0) &&
+                               !(el_dis != NULL && el_dis[0] != '\0' && atoi(el_dis) != 0) &&
+                               !buf->is_shared && buf->owned && buf->all_size >= (64ull << 20);
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+
+        if (eager_reclaim) {
+            // Release residency set BEFORE marking private buffers empty so AMDRadeonX5000
+            // returns freed VRAM pages to vramFreeBytes instead of parking them in the orphan queue.
+            ggml_metal_buffer_rset_free(buf);
+            buf->rset = nil;
+        }
 
         for (int i = 0; i < buf->n_buffers; i++) {
             if (!buf->is_shared && buf->owned && buf->buffers[i].metal != nil) {
                 atomic_fetch_sub(&g_metal_private_bytes, (size_t) [buf->buffers[i].metal length]);
+                if (eager_reclaim) {
+                    [buf->buffers[i].metal setPurgeableState:MTLPurgeableStateEmpty];
+                }
             }
             [buf->buffers[i].metal release];
         }
 
-        ggml_metal_buffer_rset_free(buf);
+        if (!eager_reclaim) {
+            ggml_metal_buffer_rset_free(buf);
+        } else if (buf->dev->mtl_queue != nil) {
+            // Synchronous tiny blit flush (issue #25937) ensures macOS 15+ residency-set teardown completes
+            id<MTLBuffer> tmp = [buf->dev->mtl_device newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+            if (tmp != nil) {
+                id<MTLCommandBuffer> cb = [buf->dev->mtl_queue commandBuffer];
+                id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+                [enc fillBuffer:tmp range:NSMakeRange(0, 64) value:0];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                [tmp setPurgeableState:MTLPurgeableStateEmpty];
+                [tmp release];
+            }
+        }
     }
 
     if (buf->is_shared && buf->owned) {

@@ -6976,3 +6976,389 @@ void llama_moe_trace_record_commit(
         ctx->moe_trace_record_commit(req_id, session_id, stage, n_draft, n_accepted, n_committed);
     }
 }
+
+llama_c15c_snapshot llama_context::c15c_get_snapshot(
+        const llama_context             * ctx_dft,
+        const std::vector<llama_seq_id> & active_seqs,
+        bool                              reset_step_deltas) {
+    llama_c15c_snapshot out;
+    out.host_avail_bytes = llama_moe_cache::host_mem_available();
+
+    const llama_memory_i::kv_usage_stats kv_tgt = memory ? memory->get_usage_stats(active_seqs) : llama_memory_i::kv_usage_stats{};
+    const llama_memory_i::kv_usage_stats kv_dft = (ctx_dft && ctx_dft->memory) ? ctx_dft->memory->get_usage_stats(active_seqs) : llama_memory_i::kv_usage_stats{};
+    out.kv_cells_total  = kv_tgt.cells_total;
+    out.kv_cells_used   = kv_tgt.cells_used;
+    out.kv_cells_active = kv_tgt.cells_active;
+    out.kv_cells_idle   = kv_tgt.cells_idle;
+    out.kv_cells_shared = kv_tgt.cells_shared;
+    out.kv_cells_free   = kv_tgt.cells_free;
+
+    const auto mb_tgt = memory_breakdown();
+    const auto mb_dft = ctx_dft ? ctx_dft->memory_breakdown() : llama_memory_breakdown{};
+    const auto moe_st = moe_cache ? moe_cache->get_die_stats(reset_step_deltas) : std::vector<llama_moe_cache_die_stats>{};
+
+    int32_t gpu_idx = 0;
+    for (size_t i = 0; i < backends.size(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[i].get());
+        if (dev == nullptr) {
+            continue;
+        }
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        llama_c15c_die_snapshot d;
+        d.dev_id   = gpu_idx++;
+        d.dev_name = ggml_backend_dev_name(dev);
+        size_t free_b = 0;
+        size_t tot_b  = 0;
+        ggml_backend_dev_memory(dev, &free_b, &tot_b);
+        d.vram_free_bytes  = (uint64_t) free_b;
+        d.vram_total_bytes = (uint64_t) tot_b;
+
+        for (const auto & [buft, data] : mb_tgt) {
+            if (ggml_backend_buft_get_device(buft) == dev && !ggml_backend_buft_is_host(buft)) {
+                d.model_bytes   += data.model;
+                d.compute_bytes += data.compute;
+            }
+        }
+        for (const auto & [buft, data] : mb_dft) {
+            if (ggml_backend_buft_get_device(buft) == dev && !ggml_backend_buft_is_host(buft)) {
+                d.model_bytes   += data.model;
+                d.compute_bytes += data.compute;
+            }
+        }
+        auto add_kv = [&](const llama_memory_i::kv_usage_stats & kvs) {
+            for (const auto & [buft, u] : kvs.by_buft) {
+                if (ggml_backend_buft_get_device(buft) == dev && !ggml_backend_buft_is_host(buft)) {
+                    d.kv_reserved_bytes     += u.reserved_bytes;
+                    d.kv_scalable_bytes     += u.scalable_bytes;
+                    d.kv_live_bytes         += u.live_bytes;
+                    d.kv_pinned_bytes       += u.pinned_bytes;
+                    d.kv_idle_reclaim_bytes += u.idle_reclaimable_bytes;
+                    d.kv_free_reclaim_bytes += u.free_reclaimable_bytes;
+                }
+            }
+        };
+        add_kv(kv_tgt);
+        add_kv(kv_dft);
+
+        for (const auto & ms : moe_st) {
+            if (ms.buft != nullptr && ggml_backend_buft_get_device(ms.buft) == dev) {
+                d.moe_reserved_bytes        += ms.reserved_bytes;
+                d.moe_live_bytes            += ms.filled_bytes;
+                d.moe_pinned_bytes          += ms.pinned_bytes;
+                d.moe_cold_reclaim_bytes    += ms.cold_reloadable_bytes;
+                d.moe_warm_reclaim_bytes    += ms.warm_reloadable_bytes;
+                d.moe_unfilled_bytes        += ms.unfilled_bytes;
+                d.moe_host_bytes            += ms.host_bytes;
+                d.moe_slots_total           += ms.n_slots_total;
+                d.moe_slots_filled          += ms.n_slots_filled;
+                d.moe_step_hits             += ms.step_hits;
+                d.moe_step_misses           += ms.step_misses;
+                d.moe_step_cpu_misses       += ms.step_cpu_misses;
+                d.moe_step_miss_bytes       += ms.step_miss_bytes;
+                d.moe_step_large_copy_bytes += ms.step_large_copy_bytes;
+                d.moe_step_large_dio_bytes  += ms.step_large_dio_bytes;
+                d.moe_inflight_bytes        += ms.step_miss_bytes + ms.step_large_dio_bytes;
+                d.moe_step_reload_us        += ms.step_reload_us;
+                d.moe_step_sync_us          += ms.step_sync_us;
+            }
+        }
+        out.dies.push_back(std::move(d));
+    }
+    return out;
+}
+
+llama_c15c_snapshot llama_c15c_get_snapshot(
+        struct llama_context             * ctx,
+        struct llama_context             * ctx_dft,
+        const std::vector<llama_seq_id>  & active_seqs,
+        bool                               reset_step_deltas) {
+    if (ctx == nullptr) {
+        return {};
+    }
+    return ctx->c15c_get_snapshot(ctx_dft, active_seqs, reset_step_deltas);
+}
+
+llama_c15c_resize_metrics llama_context::c15c_resize_partition(
+        llama_context             * ctx_dft,
+        uint32_t                    new_kv_size,
+        const std::vector<size_t> & per_die_moe_bytes,
+        bool                        preserve_live_kv,
+        bool                        preserve_hot_moe,
+        uint64_t                    min_free_vram_bytes) {
+    llama_c15c_resize_metrics m;
+    m.lease_gen = c15c_lease_gen;
+
+    const int64_t t_total0 = ggml_time_us();
+
+    if (const char * dis = getenv("TOSH_C15C_ELASTIC_DISABLE"); dis != nullptr && dis[0] != '\0' && atoi(dis) != 0) {
+        m.status = LLAMA_C15C_RESIZE_DISABLED;
+        return m;
+    }
+
+    if (!memory) {
+        m.status = LLAMA_C15C_RESIZE_UNSUPPORTED;
+        return m;
+    }
+
+    const uint32_t old_kv = memory->get_capacity_cells();
+    if (old_kv == 0) {
+        m.status = LLAMA_C15C_RESIZE_UNSUPPORTED;
+        return m;
+    }
+
+    // Pad new_kv_size to 256 (matching llama_context constructor invariant)
+    const uint32_t target_kv = GGML_PAD(std::max<uint32_t>(256, new_kv_size), 256);
+    const uint32_t live_tgt  = memory->get_live_max_cell_p1();
+    const uint32_t live_dft  = (ctx_dft && ctx_dft->memory) ? ctx_dft->memory->get_live_max_cell_p1() : 0;
+    const uint32_t live_max  = std::max(live_tgt, live_dft);
+
+    m.old_kv_cells  = old_kv;
+    m.new_kv_cells  = target_kv;
+    m.live_kv_cells = live_max;
+
+    if (preserve_live_kv && live_max > target_kv) {
+        m.status = LLAMA_C15C_RESIZE_LIVE_KV_EXCEEDS;
+        return m;
+    }
+
+    const bool want_moe = !per_die_moe_bytes.empty() && moe_cache != nullptr;
+    if (want_moe && !moe_cache->elastic_enabled()) {
+        m.status = LLAMA_C15C_RESIZE_DISABLED;
+        return m;
+    }
+    if (want_moe && per_die_moe_bytes.size() != moe_cache->n_devices()) {
+        m.status = LLAMA_C15C_RESIZE_UNSUPPORTED;
+        return m;
+    }
+
+    // Collect GPU backends & buft -> backend map for HBM2 D2D blits
+    std::map<ggml_backend_buffer_type_t, ggml_backend_t> buft_to_backend;
+    std::vector<ggml_backend_dev_t> gpu_devs;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (i < backend_buft.size() && backend_buft[i] != nullptr && backend_ptrs[i] != nullptr) {
+            buft_to_backend[backend_buft[i]] = backend_ptrs[i];
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+        if (dev != nullptr) {
+            const auto dtype = ggml_backend_dev_type(dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                gpu_devs.push_back(dev);
+            }
+        }
+    }
+    std::map<ggml_backend_buffer_type_t, ggml_backend_t> dft_buft_to_backend;
+    if (ctx_dft != nullptr) {
+        for (size_t i = 0; i < ctx_dft->backend_ptrs.size(); ++i) {
+            if (i < ctx_dft->backend_buft.size() && ctx_dft->backend_buft[i] != nullptr && ctx_dft->backend_ptrs[i] != nullptr) {
+                dft_buft_to_backend[ctx_dft->backend_buft[i]] = ctx_dft->backend_ptrs[i];
+            }
+        }
+    }
+
+    // Snapshot pre-resize MoE per-die reserved budgets for rollback on downstream failure
+    std::vector<size_t> old_moe_per_die;
+    if (want_moe) {
+        const auto mst0 = moe_cache->get_die_stats(false);
+        old_moe_per_die.reserve(mst0.size());
+        for (const auto & ms : mst0) {
+            old_moe_per_die.push_back((size_t) ms.reserved_bytes);
+        }
+    }
+
+    // Asymmetric per-die headroom preflight (checks projected post-resize VRAM on every GPU die,
+    // including the lower-headroom display die MTL1, BEFORE mutating any buffer).
+    if (min_free_vram_bytes > 0 && !gpu_devs.empty()) {
+        const auto snap = c15c_get_snapshot(ctx_dft, {}, false);
+        const double kv_ratio = old_kv > 0 ? (double) target_kv / (double) old_kv : 1.0;
+        const int64_t est_comp_delta = ((int64_t) target_kv - (int64_t) old_kv) * 4096ll;
+        for (size_t di = 0; di < snap.dies.size(); ++di) {
+            const auto & ds = snap.dies[di];
+            const int64_t kv_fixed    = (int64_t) (ds.kv_reserved_bytes > ds.kv_scalable_bytes ? ds.kv_reserved_bytes - ds.kv_scalable_bytes : 0);
+            const int64_t est_kv_new  = kv_fixed + (int64_t) std::llround((double) ds.kv_scalable_bytes * kv_ratio);
+            const int64_t est_moe_new = (want_moe && di < per_die_moe_bytes.size()) ? (int64_t) per_die_moe_bytes[di] : (int64_t) ds.moe_reserved_bytes;
+            const int64_t delta_bytes = (est_kv_new - (int64_t) ds.kv_reserved_bytes) + (est_moe_new - (int64_t) ds.moe_reserved_bytes) + est_comp_delta;
+            const int64_t proj_free   = (int64_t) ds.vram_free_bytes - delta_bytes;
+            if (proj_free < (int64_t) min_free_vram_bytes) {
+                LLAMA_LOG_WARN("%s: headroom preflight refused resize on %s (free=%.1f MiB, delta=%+.1f MiB, proj_free=%.1f MiB < floor=%.1f MiB)\n",
+                    __func__, ds.dev_name.c_str(),
+                    ds.vram_free_bytes / (1024.0 * 1024.0),
+                    delta_bytes / (1024.0 * 1024.0),
+                    proj_free / (1024.0 * 1024.0),
+                    min_free_vram_bytes / (1024.0 * 1024.0));
+                m.status = LLAMA_C15C_RESIZE_INSUFFICIENT_HEADROOM;
+                return m;
+            }
+        }
+    }
+
+    // Phase 1: Drain all active GPU users across both target and draft contexts before ownership change
+    const int64_t t_drain0 = ggml_time_us();
+    synchronize();
+    shape_cache_disable();
+    gf_res_prev_active = nullptr;
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    if (ctx_dft != nullptr) {
+        ctx_dft->synchronize();
+        ctx_dft->shape_cache_disable();
+        ctx_dft->gf_res_prev_active = nullptr;
+        for (auto & res : ctx_dft->gf_res_prev) {
+            if (res) {
+                res->reset();
+            }
+        }
+    }
+    m.drain_sync_ms = (ggml_time_us() - t_drain0) / 1000.0;
+
+    auto do_moe = [&]() -> bool {
+        if (!want_moe) {
+            return true;
+        }
+        const int64_t t0 = ggml_time_us();
+        llama_moe_cache::resize_stats mst;
+        const bool ok = moe_cache->resize_budgets(per_die_moe_bytes, preserve_hot_moe, &mst, min_free_vram_bytes);
+        m.moe_resize_ms     += (ggml_time_us() - t0) / 1000.0;
+        m.old_moe_bytes      = mst.old_bytes;
+        m.new_moe_bytes      = mst.new_bytes;
+        m.moe_evicted_slots  = mst.evicted_slots;
+        m.moe_kept_slots     = mst.kept_slots;
+        m.moe_d2d_bytes      = mst.d2d_bytes;
+        m.moe_pcie_bytes     = mst.pcie_bytes;
+        m.moe_groups_d2d     = mst.groups_d2d;
+        m.moe_groups_pcie    = mst.groups_pcie;
+        return ok;
+    };
+
+    auto do_kv = [&]() -> bool {
+        const int64_t t0 = ggml_time_us();
+        if (!memory->resize_capacity(target_kv, preserve_live_kv, buft_to_backend)) {
+            m.kv_resize_ms += (ggml_time_us() - t0) / 1000.0;
+            return false;
+        }
+        if (ctx_dft != nullptr && ctx_dft->memory) {
+            if (!ctx_dft->memory->resize_capacity(target_kv, preserve_live_kv, dft_buft_to_backend)) {
+                // Roll back target KV to old_kv to keep target & draft consistent
+                memory->resize_capacity(old_kv, preserve_live_kv, buft_to_backend);
+                m.kv_resize_ms += (ggml_time_us() - t0) / 1000.0;
+                return false;
+            }
+        }
+        m.kv_resize_ms += (ggml_time_us() - t0) / 1000.0;
+        return true;
+    };
+
+    auto do_sched = [&](uint32_t kv_sz) {
+        const int64_t t0 = ggml_time_us();
+        cparams.n_ctx = kv_sz;
+        cparams.n_ctx_seq = cparams.kv_unified ? kv_sz : std::max<uint32_t>(256, GGML_PAD(kv_sz / std::max<uint32_t>(1, cparams.n_seq_max), 256));
+        sched.reset();
+        sched_owner = nullptr;
+        sched_need_reserve = true;
+        sched_reserve();
+        if (ctx_dft != nullptr) {
+            ctx_dft->cparams.n_ctx = kv_sz;
+            ctx_dft->cparams.n_ctx_seq = ctx_dft->cparams.kv_unified ? kv_sz : std::max<uint32_t>(256, GGML_PAD(kv_sz / std::max<uint32_t>(1, ctx_dft->cparams.n_seq_max), 256));
+            ctx_dft->sched.reset();
+            ctx_dft->sched_owner = nullptr;
+            ctx_dft->sched_need_reserve = true;
+            ctx_dft->sched_reserve();
+        }
+        m.sched_reserve_ms += (ggml_time_us() - t0) / 1000.0;
+    };
+
+    // Strict peak-VRAM-safe ordering with atomic rollback on downstream failure:
+    // - Growing KV (reclaiming from MoE): shrink MoE FIRST -> grow KV SECOND -> rebuild sched.
+    // - Shrinking KV (lending idle KV to MoE): shrink KV FIRST -> shrink sched compute buffers -> grow MoE SECOND -> ensure sched pointers updated!
+    const bool growing_kv = target_kv > old_kv;
+    if (growing_kv) {
+        if (!do_moe()) {
+            m.status = LLAMA_C15C_RESIZE_ALLOC_FAILED;
+            do_sched(old_kv);
+            return m;
+        }
+        if (!do_kv()) {
+            // Roll back MoE cache to prior budgets so failed KV grow does not permanently lose expert cache
+            if (want_moe && old_moe_per_die.size() == moe_cache->n_devices()) {
+                moe_cache->resize_budgets(old_moe_per_die, preserve_hot_moe, nullptr, 0);
+            }
+            m.status = LLAMA_C15C_RESIZE_ALLOC_FAILED;
+            do_sched(old_kv);
+            return m;
+        }
+        do_sched(target_kv);
+    } else {
+        if (!do_kv()) {
+            m.status = LLAMA_C15C_RESIZE_ALLOC_FAILED;
+            do_sched(old_kv);
+            return m;
+        }
+        // Release oversized compute buffers BEFORE growing MoE cache so freed compute VRAM is available
+        do_sched(target_kv);
+        if (!do_moe()) {
+            // Roll back KV capacity to old_kv and rebind scheduler to live KV + MoE buffers
+            if (target_kv != old_kv) {
+                memory->resize_capacity(old_kv, preserve_live_kv, buft_to_backend);
+                if (ctx_dft != nullptr && ctx_dft->memory) {
+                    ctx_dft->memory->resize_capacity(old_kv, preserve_live_kv, dft_buft_to_backend);
+                }
+            }
+            m.status = LLAMA_C15C_RESIZE_ALLOC_FAILED;
+            do_sched(memory->get_capacity_cells());
+            return m;
+        }
+        // Rebuild scheduler graph once more to bind fresh MoE bank tensor pointers
+        do_sched(target_kv);
+    }
+
+    synchronize();
+    if (ctx_dft != nullptr) {
+        ctx_dft->synchronize();
+    }
+
+    // Publish new monotonic lease generation ONLY after all affected dies are ready and synced
+    c15c_lease_gen++;
+    if (ctx_dft != nullptr) {
+        ctx_dft->c15c_lease_gen = c15c_lease_gen;
+    }
+
+    m.lease_gen = c15c_lease_gen;
+    m.status    = LLAMA_C15C_RESIZE_OK;
+    m.total_ms  = (ggml_time_us() - t_total0) / 1000.0;
+
+    m.vram_free_after.reserve(gpu_devs.size());
+    for (ggml_backend_dev_t dev : gpu_devs) {
+        size_t fb = 0, tb = 0;
+        ggml_backend_dev_memory(dev, &fb, &tb);
+        m.vram_free_after.push_back((uint64_t) fb);
+    }
+
+    LLAMA_LOG_INFO("%s: lease_gen=%llu kv %u->%u (live=%u) moe %.2f->%.2f GiB | drain=%.1fms moe=%.1fms kv=%.1fms sched=%.1fms total=%.1fms\n",
+        __func__, (unsigned long long) m.lease_gen, m.old_kv_cells, m.new_kv_cells, m.live_kv_cells,
+        m.old_moe_bytes/(1024.0*1024.0*1024.0), m.new_moe_bytes/(1024.0*1024.0*1024.0),
+        m.drain_sync_ms, m.moe_resize_ms, m.kv_resize_ms, m.sched_reserve_ms, m.total_ms);
+    return m;
+}
+
+llama_c15c_resize_metrics llama_c15c_resize_partition(
+        struct llama_context       * ctx,
+        struct llama_context       * ctx_dft,
+        uint32_t                     new_kv_size,
+        const std::vector<size_t>  & per_die_moe_bytes,
+        bool                         preserve_live_kv,
+        bool                         preserve_hot_moe,
+        uint64_t                     min_free_vram_bytes) {
+    if (ctx == nullptr) {
+        return {};
+    }
+    return ctx->c15c_resize_partition(ctx_dft, new_kv_size, per_die_moe_bytes, preserve_live_kv, preserve_hot_moe, min_free_vram_bytes);
+}
+
+uint64_t llama_c15c_get_lease_gen(const struct llama_context * ctx) {
+    return ctx != nullptr ? ctx->c15c_get_lease_gen() : 0;
+}

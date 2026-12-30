@@ -1543,6 +1543,257 @@ static double check_state_roundtrip(
     return max_nmse;
 }
 
+// verify C15-C.3/C.4 elastic KV + per-group MoE cache resize (hot-preserving D2D + cold-drop + safety guards)
+static double check_c15c_elastic_resize(
+        llama_model * model_dev,
+        const std::vector<llama_token> & tokens,
+        const std::vector<float> & logits_ref,
+        const size_t moe_cache_size,
+        const float moe_cache_cpu_share) {
+    struct env_guard {
+        std::string name;
+        bool had = false;
+        std::string old_val;
+        env_guard(const char * n, const char * v) : name(n) {
+            if (const char * p = getenv(n); p != nullptr) {
+                had = true;
+                old_val = p;
+            }
+            if (v != nullptr) {
+                setenv(n, v, 1);
+            } else {
+                unsetenv(n);
+            }
+        }
+        ~env_guard() {
+            if (had) {
+                setenv(name.c_str(), old_val.c_str(), 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+        }
+    };
+
+    env_guard g_en("TOSH_C15C_ELASTIC", "1");
+    env_guard g_dis("TOSH_C15C_ELASTIC_DISABLE", nullptr);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx               = 256;
+    cp.n_ubatch            = 2;
+    cp.n_threads           = 4;
+    cp.n_threads_batch     = 4;
+    cp.moe_cache_size      = moe_cache_size;
+    cp.moe_cache_cpu_share = moe_cache_cpu_share;
+
+    llama_context_ptr lctx(llama_init_from_model(model_dev, cp));
+    if (!lctx) {
+        throw std::runtime_error("failed to create C15-C elastic test context");
+    }
+
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model_dev));
+    const uint32_t n_tokens = (uint32_t) tokens.size();
+    const uint32_t split    = std::max<uint32_t>(1, n_tokens / 2);
+
+    auto decode_range = [&](uint32_t b0, uint32_t b1) {
+        common_batch batch(lctx.get());
+        for (uint32_t pos = b0; pos < b1; ++pos) {
+            batch.add(tokens[pos], pos, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("C15-C elastic decode failed");
+        }
+        std::vector<float> out;
+        out.reserve((size_t) (b1 - b0) * n_vocab);
+        for (uint32_t i = 0; i < b1 - b0; ++i) {
+            const float * lg = llama_get_logits_ith(lctx.get(), i);
+            out.insert(out.end(), lg, lg + n_vocab);
+        }
+        return out;
+    };
+
+    // Snapshot initial per-die MoE cache budgets
+    const auto snap0 = llama_c15c_get_snapshot(lctx.get(), nullptr, { 0 }, false);
+    std::vector<size_t> moe_full;
+    std::vector<size_t> moe_shrunk;
+    for (const auto & d : snap0.dies) {
+        moe_full.push_back(d.moe_reserved_bytes);
+        moe_shrunk.push_back((size_t) (d.moe_reserved_bytes * 0.65));
+    }
+    GGML_ASSERT(!moe_full.empty());
+    GGML_ASSERT(llama_c15c_get_lease_gen(lctx.get()) == 0);
+
+    // 1. Decode first half [0, split) so both live KV and hot MoE slots are populated
+    std::vector<float> got_grow = decode_range(0, split);
+
+    // 2. Verify TOSH_C15C_ELASTIC_DISABLE=1 refuses resize with zero mutation
+    {
+        env_guard g_dis_on("TOSH_C15C_ELASTIC_DISABLE", "1");
+        const auto m_dis = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, true, true, 0);
+        GGML_ASSERT(m_dis.status == LLAMA_C15C_RESIZE_DISABLED);
+        GGML_ASSERT(llama_c15c_get_lease_gen(lctx.get()) == 0);
+        GGML_ASSERT(llama_n_ctx(lctx.get()) == 256);
+    }
+
+    // 3. Verify headroom preflight refuses impossible floor with zero mutation
+    {
+        const auto m_hr = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, true, true, UINT64_MAX / 2);
+        GGML_ASSERT(m_hr.status == LLAMA_C15C_RESIZE_INSUFFICIENT_HEADROOM);
+        GGML_ASSERT(llama_c15c_get_lease_gen(lctx.get()) == 0);
+        GGML_ASSERT(llama_n_ctx(lctx.get()) == 256);
+    }
+
+    // 4. Grow KV 256 -> 512 & shrink MoE cache while preserving BOTH live KV and hot experts (D2D)
+    const auto m1 = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, true, true, 0);
+    GGML_ASSERT(m1.status == LLAMA_C15C_RESIZE_OK);
+    GGML_ASSERT(m1.lease_gen == 1 && llama_c15c_get_lease_gen(lctx.get()) == 1);
+    GGML_ASSERT(llama_n_ctx(lctx.get()) == 512);
+    GGML_ASSERT(m1.live_kv_cells == split);
+    GGML_ASSERT(m1.moe_kept_slots > 0);
+
+    // Decode continuation [split, n_tokens) over resized live KV + compacted MoE cache
+    const auto part2 = decode_range(split, n_tokens);
+    got_grow.insert(got_grow.end(), part2.begin(), part2.end());
+    double max_nmse = nmse(logits_ref, got_grow);
+
+    // 5. Shrink KV 512 -> 256 (session boundary, preserve_live_kv=false) & grow MoE back preserving hot experts
+    llama_memory_clear(llama_get_memory(lctx.get()), true);
+    const auto m2 = llama_c15c_resize_partition(lctx.get(), nullptr, 256, moe_full, false, true, 0);
+    GGML_ASSERT(m2.status == LLAMA_C15C_RESIZE_OK);
+    GGML_ASSERT(m2.lease_gen == 2 && llama_c15c_get_lease_gen(lctx.get()) == 2);
+    GGML_ASSERT(llama_n_ctx(lctx.get()) == 256);
+    GGML_ASSERT(m2.moe_kept_slots > 0);
+
+    const auto got_shrink = decode_range(0, n_tokens);
+    max_nmse = std::max(max_nmse, nmse(logits_ref, got_shrink));
+
+    // 6. Cold-drop MoE resize (preserve_hot_moe=false) with live KV cleared
+    llama_memory_clear(llama_get_memory(lctx.get()), true);
+    const auto m3 = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, false, false, 0);
+    GGML_ASSERT(m3.status == LLAMA_C15C_RESIZE_OK);
+    GGML_ASSERT(m3.lease_gen == 3 && llama_c15c_get_lease_gen(lctx.get()) == 3);
+    GGML_ASSERT(m3.moe_kept_slots == 0);
+
+    const auto got_cold = decode_range(0, n_tokens);
+    max_nmse = std::max(max_nmse, nmse(logits_ref, got_cold));
+
+    // 7. Zero-overlap KV host-staging fallback on live Metal GPU (both live shrink and live grow)
+    {
+        env_guard g_hs("TOSH_C15C_FORCE_KV_HOST_STAGE", "1");
+        llama_memory_clear(llama_get_memory(lctx.get()), true);
+        std::vector<float> got_hs = decode_range(0, split);
+        const auto m4 = llama_c15c_resize_partition(lctx.get(), nullptr, 256, moe_full, true, true, 0);
+        GGML_ASSERT(m4.status == LLAMA_C15C_RESIZE_OK);
+        GGML_ASSERT(m4.lease_gen == 4 && llama_n_ctx(lctx.get()) == 256);
+        const auto m5 = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, true, true, 0);
+        GGML_ASSERT(m5.status == LLAMA_C15C_RESIZE_OK);
+        GGML_ASSERT(m5.lease_gen == 5 && llama_n_ctx(lctx.get()) == 512);
+        const auto part_hs = decode_range(split, n_tokens);
+        got_hs.insert(got_hs.end(), part_hs.begin(), part_hs.end());
+        max_nmse = std::max(max_nmse, nmse(logits_ref, got_hs));
+    }
+
+    // 8. Post-clear KV alloc failure during grow must roll back BOTH KV and MoE without UAF/corruption
+    {
+        llama_memory_clear(llama_get_memory(lctx.get()), true);
+        const auto m_reset = llama_c15c_resize_partition(lctx.get(), nullptr, 256, moe_full, false, true, 0);
+        GGML_ASSERT(m_reset.status == LLAMA_C15C_RESIZE_OK && m_reset.lease_gen == 6);
+        const auto snap_pre = llama_c15c_get_snapshot(lctx.get(), nullptr, { 0 }, false);
+        std::vector<float> got_rb = decode_range(0, split);
+
+        env_guard g_hs("TOSH_C15C_FORCE_KV_HOST_STAGE", "1");
+        env_guard g_fail("TOSH_C15C_INJECT_FAIL", "kv_alloc_post_clear");
+        const auto m_fail = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, true, true, 0);
+        GGML_ASSERT(m_fail.status == LLAMA_C15C_RESIZE_ALLOC_FAILED);
+        GGML_ASSERT(llama_c15c_get_lease_gen(lctx.get()) == 6);
+        GGML_ASSERT(llama_n_ctx(lctx.get()) == 256);
+        const auto snap_post = llama_c15c_get_snapshot(lctx.get(), nullptr, { 0 }, false);
+        GGML_ASSERT(snap_post.dies.size() == snap_pre.dies.size());
+        for (size_t di = 0; di < snap_pre.dies.size(); ++di) {
+            GGML_ASSERT(snap_post.dies[di].moe_slots_total == snap_pre.dies[di].moe_slots_total);
+        }
+        const auto part_rb = decode_range(split, n_tokens);
+        got_rb.insert(got_rb.end(), part_rb.begin(), part_rb.end());
+        max_nmse = std::max(max_nmse, nmse(logits_ref, got_rb));
+    }
+
+    // 9. Mid-resize MoE alloc failure during KV shrink must recover dropped groups + roll back KV cleanly
+    {
+        llama_memory_clear(llama_get_memory(lctx.get()), true);
+        const auto m_grow = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, false, true, 0);
+        GGML_ASSERT(m_grow.status == LLAMA_C15C_RESIZE_OK && m_grow.lease_gen == 7);
+        std::vector<float> got_mrb = decode_range(0, split);
+
+        env_guard g_mfail("TOSH_C15C_INJECT_FAIL", "moe_alloc_mid");
+        const auto m_fail = llama_c15c_resize_partition(lctx.get(), nullptr, 256, moe_full, true, false, 0);
+        GGML_ASSERT(m_fail.status == LLAMA_C15C_RESIZE_ALLOC_FAILED);
+        GGML_ASSERT(llama_c15c_get_lease_gen(lctx.get()) == 7);
+        GGML_ASSERT(llama_n_ctx(lctx.get()) == 512);
+        const auto part_mrb = decode_range(split, n_tokens);
+        got_mrb.insert(got_mrb.end(), part_mrb.begin(), part_mrb.end());
+        max_nmse = std::max(max_nmse, nmse(logits_ref, got_mrb));
+    }
+
+    // 10. Combine C15-C elastic resize with C15-A stage_prot: verify protected slots rescale on shrink/grow
+    {
+        const auto prot_path = std::filesystem::temp_directory_path() / "bellows_c15c_stage_prot_test.prot";
+        {
+            FILE * fp = fopen(prot_path.string().c_str(), "wb");
+            GGML_ASSERT(fp != nullptr);
+            fprintf(fp, "MOECACHE_STAGE_PROT_V1\nSTAGE plan 0.60\n");
+            for (int il = 0; il < 16; ++il) {
+                for (int e = 0; e < 64; ++e) {
+                    fprintf(fp, "%d %d %.3f\n", il, e, 1000.0 - (double) (il * 64 + e));
+                }
+            }
+            fclose(fp);
+        }
+        struct file_cleanup {
+            std::filesystem::path p;
+            ~file_cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+        } fc { prot_path };
+
+        env_guard g_sp("TOSH_MOE_CACHE_STAGE_PROT_PATH", prot_path.string().c_str());
+        env_guard g_sp_dis("TOSH_MOE_CACHE_STAGE_PROT_DISABLE", nullptr);
+        llama_context_ptr lctx_sp(llama_init_from_model(model_dev, cp));
+        GGML_ASSERT(lctx_sp != nullptr);
+        llama_moe_trace_set_context(lctx_sp.get(), 1, 1, "plan", 1);
+
+        auto decode_sp = [&](uint32_t b0, uint32_t b1) {
+            common_batch batch(lctx_sp.get());
+            for (uint32_t pos = b0; pos < b1; ++pos) {
+                batch.add(tokens[pos], pos, 0, true);
+            }
+            if (llama_process(lctx_sp.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("C15-C elastic + stage_prot decode failed");
+            }
+            std::vector<float> out;
+            out.reserve((size_t) (b1 - b0) * n_vocab);
+            for (uint32_t i = 0; i < b1 - b0; ++i) {
+                const float * lg = llama_get_logits_ith(lctx_sp.get(), i);
+                out.insert(out.end(), lg, lg + n_vocab);
+            }
+            return out;
+        };
+
+        std::vector<float> got_sp = decode_sp(0, split);
+        const auto m_sp1 = llama_c15c_resize_partition(lctx_sp.get(), nullptr, 512, moe_shrunk, true, true, 0);
+        GGML_ASSERT(m_sp1.status == LLAMA_C15C_RESIZE_OK);
+        const auto part_sp = decode_sp(split, n_tokens);
+        got_sp.insert(got_sp.end(), part_sp.begin(), part_sp.end());
+        max_nmse = std::max(max_nmse, nmse(logits_ref, got_sp));
+
+        // Ensure protected slots stay strictly below total slots after shrink (no 100% over-pinning)
+        const auto snap_sp = llama_c15c_get_snapshot(lctx_sp.get(), nullptr, { 0 }, false);
+        for (const auto & d : snap_sp.dies) {
+            if (d.moe_slots_total >= 2) {
+                GGML_ASSERT(d.moe_pinned_bytes < d.moe_reserved_bytes);
+            }
+        }
+    }
+
+    return max_nmse;
+}
+
 // verify NemoChonk -sm tensor with non-power-of-two head ratios (S_v=128 not divisible by H_v/H_dev) and uneven tensor_split
 static double check_nemochonk_uneven_tensor_split(
         const size_t seed, const float stdev,
@@ -2085,6 +2336,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_qsa <= 1e-10)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (qsa-bound)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+                        if (arch == LLM_ARCH_GLM_LOOP && dc.host_experts && dc.moe_cache_size > 0 && dc.split_mode == LLAMA_SPLIT_MODE_LAYER) {
+                            const double nmse_c15c = check_c15c_elastic_resize(
+                                    model_and_ctx_dev.first.get(), tokens, logits_dev, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                            if (!(nmse_c15c <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (c15c-elastic)";
                                 }
                                 test_ok = false;
                             }

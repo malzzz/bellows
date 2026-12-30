@@ -326,6 +326,18 @@ public:
     // (no-op unless TOSH_MOE_TRACE_V2 or TOSH_MOE_CACHE_STAGE_PROT_PATH is set)
     void moe_trace_set_context(int64_t req_id, int64_t session_id, const char * stage, int32_t phase);
     void moe_trace_record_commit(int64_t req_id, int64_t session_id, const char * stage, int32_t n_draft, int32_t n_accepted, int32_t n_committed);
+    llama_c15c_snapshot c15c_get_snapshot(const llama_context * ctx_dft, const std::vector<llama_seq_id> & active_seqs, bool reset_step_deltas);
+
+    // opt-in C15-C.3/C.4 generation-tagged elastic KV/MoE partition resizing
+    llama_c15c_resize_metrics c15c_resize_partition(
+            llama_context             * ctx_dft,
+            uint32_t                    new_kv_size,
+            const std::vector<size_t> & per_die_moe_bytes,
+            bool                        preserve_live_kv,
+            bool                        preserve_hot_moe,
+            uint64_t                    min_free_vram_bytes);
+
+    uint64_t c15c_get_lease_gen() const { return c15c_lease_gen; }
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -653,4 +665,7 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // C15-C monotonic generation tag published after each completed partition resize
+    uint64_t c15c_lease_gen = 0;
 };

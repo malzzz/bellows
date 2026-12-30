@@ -150,6 +150,46 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // opt-in C15-C per-device KV residency snapshot (read-only)
+    struct kv_die_usage {
+        size_t reserved_bytes         = 0;
+        size_t scalable_bytes         = 0; // subset of reserved_bytes that scales linearly with kv_size (excludes fixed SWA/rot)
+        size_t live_bytes             = 0;
+        size_t pinned_bytes           = 0; // active-seq + prefix-shared + SWA/fixed cells
+        size_t idle_reclaimable_bytes = 0; // occupied only by inactive/idle slots
+        size_t free_reclaimable_bytes = 0; // unoccupied logical cells
+    };
+    struct kv_usage_stats {
+        uint32_t cells_total  = 0;
+        uint32_t cells_used   = 0;
+        uint32_t cells_active = 0;
+        uint32_t cells_idle   = 0;
+        uint32_t cells_shared = 0;
+        uint32_t cells_free   = 0;
+        std::map<ggml_backend_buffer_type_t, kv_die_usage> by_buft;
+    };
+    virtual kv_usage_stats get_usage_stats(const std::vector<llama_seq_id> & active_seqs) const {
+        (void) active_seqs;
+        return {};
+    }
+
+    // opt-in C15-C elastic KV capacity resizing (default unsupported)
+    virtual uint32_t get_capacity_cells() const {
+        return 0;
+    }
+    virtual uint32_t get_live_max_cell_p1() const {
+        return 0;
+    }
+    virtual bool resize_capacity(
+            uint32_t new_kv_size,
+            bool preserve_live,
+            const std::map<ggml_backend_buffer_type_t, ggml_backend_t> & backends_by_buft) {
+        (void) new_kv_size;
+        (void) preserve_live;
+        (void) backends_by_buft;
+        return false;
+    }
+
     //
     // state write/read
     //

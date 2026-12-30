@@ -343,6 +343,16 @@ struct server_slot {
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
+    // opt-in C15-C per-request timing/stall counters (populated only when c15c trace is active)
+    int64_t  c15c_t_arrive_us       = 0;
+    int64_t  c15c_t_admit_us        = 0;
+    int64_t  c15c_t_first_tok_us    = 0;
+    int64_t  c15c_kv_retry_wait_us  = 0;
+    uint32_t c15c_kv_retries        = 0;
+    uint32_t c15c_kv_idle_purges    = 0;
+    uint32_t c15c_n_cached_prefix   = 0;
+    uint32_t c15c_refused_rung      = 0;
+
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -756,7 +766,9 @@ struct server_slot {
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        //       in elastic mode, cap by physical llama_n_ctx(ctx_tgt) so refused decode_grow never overflows KV
+        const int32_t eff_ctx = ctx_tgt != nullptr ? std::min<int32_t>(n_ctx, (int32_t) llama_n_ctx(ctx_tgt)) : n_ctx;
+        int n_draft_max = eff_ctx - prompt.n_tokens() - 2;
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -832,6 +844,7 @@ struct server_slot {
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
+            c15c_refused_rung = 0;
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
@@ -1318,7 +1331,364 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // opt-in C15-C elastic KV/MoE telemetry JSONL writer (TOSH_C15C_TRACE, zero-cost when unset)
+    FILE *   c15c_fp              = nullptr;
+    uint64_t c15c_step_idx        = 0;
+    uint64_t c15c_kv_retries_tot  = 0;
+    uint64_t c15c_idle_purges_tot = 0;
+    uint64_t c15c_preemptions_tot = 0;
+
+    // opt-in C15-C.3/C.4 Direction 1 (Idle KV -> Experts) elastic residency controller
+    bool                  c15c_elastic_enabled      = false;
+    uint32_t              c15c_elastic_min_ctx      = 0;
+    uint32_t              c15c_elastic_max_ctx      = 0;
+    bool                  c15c_elastic_preserve_hot = true;
+    uint64_t              c15c_elastic_min_free_b   = 2048ull * 1024 * 1024;
+    std::vector<double>   c15c_elastic_moe_min_mib;
+    std::vector<double>   c15c_elastic_moe_max_mib;
+    std::vector<uint32_t> c15c_bench_rungs;
+    bool                  c15c_bench_done           = false;
+
+    static std::vector<double> c15c_parse_csv_doubles(const char * s) {
+        std::vector<double> out;
+        if (s == nullptr || s[0] == '\0') {
+            return out;
+        }
+        std::istringstream iss(s);
+        std::string tok;
+        while (std::getline(iss, tok, ',')) {
+            char * endp = nullptr;
+            const double v = std::strtod(tok.c_str(), &endp);
+            if (endp == tok.c_str() || !std::isfinite(v) || v < 0.0) {
+                return {};
+            }
+            out.push_back(v);
+        }
+        return out;
+    }
+
+    void c15c_init_elastic() {
+        const char * en  = getenv("TOSH_C15C_ELASTIC");
+        const char * dis = getenv("TOSH_C15C_ELASTIC_DISABLE");
+        if (en == nullptr || en[0] == '\0' || atoi(en) == 0 ||
+            (dis != nullptr && dis[0] != '\0' && atoi(dis) != 0)) {
+            return;
+        }
+        if (params_base.n_parallel != 1) {
+            SRV_WRN("TOSH_C15C_ELASTIC=1 only supports -np 1 (Direction 1); disabling for n_parallel=%d\n",
+                    params_base.n_parallel);
+            return;
+        }
+        const uint32_t cur_ctx = llama_n_ctx(ctx_tgt);
+        const uint32_t max_train = (uint32_t) std::max<int32_t>(256, llama_model_n_ctx_train(model_tgt));
+        uint32_t min_ctx = cur_ctx;
+        uint32_t max_ctx = std::min<uint32_t>(max_train, std::max<uint32_t>(cur_ctx, 131072u));
+        if (const char * s = getenv("TOSH_C15C_ELASTIC_MIN_CTX"); s != nullptr && s[0] != '\0') {
+            const int v = atoi(s);
+            if (v >= 256) {
+                min_ctx = GGML_PAD((uint32_t) v, 256);
+            }
+        }
+        if (const char * s = getenv("TOSH_C15C_ELASTIC_MAX_CTX"); s != nullptr && s[0] != '\0') {
+            const int v = atoi(s);
+            if (v >= (int) min_ctx) {
+                max_ctx = std::min<uint32_t>(max_train, GGML_PAD((uint32_t) v, 256));
+            }
+        }
+        if (const char * s = getenv("TOSH_C15C_ELASTIC_PRESERVE_HOT"); s != nullptr && s[0] != '\0') {
+            c15c_elastic_preserve_hot = atoi(s) != 0;
+        }
+        if (const char * s = getenv("TOSH_C15C_ELASTIC_MIN_FREE_MIB"); s != nullptr && s[0] != '\0') {
+            const double mib = std::strtod(s, nullptr);
+            if (std::isfinite(mib) && mib >= 0.0) {
+                c15c_elastic_min_free_b = (uint64_t) std::llround(mib * 1024.0 * 1024.0);
+            }
+        }
+        c15c_elastic_moe_min_mib = c15c_parse_csv_doubles(getenv("TOSH_C15C_ELASTIC_MOE_MIN"));
+        c15c_elastic_moe_max_mib = c15c_parse_csv_doubles(getenv("TOSH_C15C_ELASTIC_MOE_MAX"));
+        if (c15c_elastic_moe_min_mib.size() != c15c_elastic_moe_max_mib.size()) {
+            SRV_WRN("TOSH_C15C_ELASTIC_MOE_MIN/MAX die count mismatch (%zu vs %zu); ignoring MoE budget curve\n",
+                    c15c_elastic_moe_min_mib.size(), c15c_elastic_moe_max_mib.size());
+            c15c_elastic_moe_min_mib.clear();
+            c15c_elastic_moe_max_mib.clear();
+        }
+        for (double v : c15c_parse_csv_doubles(getenv("TOSH_C15C_BENCH_RUNGS"))) {
+            if (v >= 256.0) {
+                c15c_bench_rungs.push_back(std::min<uint32_t>(max_ctx, GGML_PAD((uint32_t) std::llround(v), 256)));
+            }
+        }
+        c15c_elastic_min_ctx = min_ctx;
+        c15c_elastic_max_ctx = max_ctx;
+        c15c_elastic_enabled = true;
+        SRV_INF("C15-C elastic Direction 1 enabled: physical_ctx=%u, min_ctx=%u, advertised_max_ctx=%u, preserve_hot=%d, min_free=%.0f MiB, moe_dies=%zu, bench_rungs=%zu\n",
+                cur_ctx, c15c_elastic_min_ctx, c15c_elastic_max_ctx, (int) c15c_elastic_preserve_hot,
+                c15c_elastic_min_free_b / (1024.0 * 1024.0), c15c_elastic_moe_min_mib.size(), c15c_bench_rungs.size());
+    }
+
+    uint32_t c15c_rung_for_cells(int32_t need) const {
+        uint32_t rung = std::max<uint32_t>(256u, c15c_elastic_min_ctx);
+        while (rung < c15c_elastic_max_ctx && (int32_t) rung < need) {
+            rung = std::min<uint32_t>(c15c_elastic_max_ctx, rung * 2u);
+        }
+        return std::min<uint32_t>(c15c_elastic_max_ctx, std::max<uint32_t>(c15c_elastic_min_ctx, rung));
+    }
+
+    std::vector<size_t> c15c_moe_bytes_for_kv(uint32_t target_kv) const {
+        std::vector<size_t> out;
+        if (c15c_elastic_moe_min_mib.empty()) {
+            return out;
+        }
+        const double alpha = c15c_elastic_max_ctx > c15c_elastic_min_ctx
+            ? std::clamp((double) ((int64_t) target_kv - (int64_t) c15c_elastic_min_ctx) /
+                         (double) (c15c_elastic_max_ctx - c15c_elastic_min_ctx), 0.0, 1.0)
+            : 0.0;
+        out.reserve(c15c_elastic_moe_min_mib.size());
+        for (size_t i = 0; i < c15c_elastic_moe_min_mib.size(); ++i) {
+            const double mib = (1.0 - alpha) * c15c_elastic_moe_min_mib[i] + alpha * c15c_elastic_moe_max_mib[i];
+            out.push_back((size_t) std::llround(std::max(0.0, mib) * 1024.0 * 1024.0));
+        }
+        return out;
+    }
+
+    llama_c15c_resize_metrics c15c_try_resize(uint32_t target_kv, bool preserve_live_kv, const char * reason) {
+        const auto per_die = c15c_moe_bytes_for_kv(target_kv);
+        const auto m = llama_c15c_resize_partition(
+                ctx_tgt, ctx_dft, target_kv, per_die, preserve_live_kv,
+                c15c_elastic_preserve_hot, c15c_elastic_min_free_b);
+        if (m.status == LLAMA_C15C_RESIZE_OK) {
+            n_ctx = llama_n_ctx(ctx_tgt);
+            for (auto & s : slots) {
+                s.c15c_refused_rung = 0;
+            }
+        }
+        if (c15c_fp != nullptr) {
+            json vf = json::array();
+            for (uint64_t b : m.vram_free_after) {
+                vf.push_back(b);
+            }
+            c15c_emit({
+                { "type",              "elastic_resize" },
+                { "t_us",              ggml_time_us() },
+                { "reason",            reason != nullptr ? reason : "" },
+                { "status",            (int) m.status },
+                { "lease_gen",         m.lease_gen },
+                { "preserve_live_kv",  preserve_live_kv },
+                { "preserve_hot_moe",  c15c_elastic_preserve_hot },
+                { "old_kv_cells",      m.old_kv_cells },
+                { "new_kv_cells",      m.new_kv_cells },
+                { "live_kv_cells",     m.live_kv_cells },
+                { "old_moe_bytes",     m.old_moe_bytes },
+                { "new_moe_bytes",     m.new_moe_bytes },
+                { "moe_kept_slots",    m.moe_kept_slots },
+                { "moe_evicted_slots", m.moe_evicted_slots },
+                { "moe_d2d_bytes",     m.moe_d2d_bytes },
+                { "moe_pcie_bytes",    m.moe_pcie_bytes },
+                { "moe_groups_d2d",    m.moe_groups_d2d },
+                { "moe_groups_pcie",   m.moe_groups_pcie },
+                { "drain_sync_ms",     m.drain_sync_ms },
+                { "moe_resize_ms",     m.moe_resize_ms },
+                { "kv_resize_ms",      m.kv_resize_ms },
+                { "sched_reserve_ms",  m.sched_reserve_ms },
+                { "total_ms",          m.total_ms },
+                { "vram_free_after",   vf },
+            });
+        }
+        return m;
+    }
+
+    void c15c_run_bench_rungs() {
+        if (!c15c_elastic_enabled || c15c_bench_done || c15c_bench_rungs.empty()) {
+            return;
+        }
+        c15c_bench_done = true;
+        SRV_INF("C15-C.3 running %zu live elastic resize benchmark rungs...\n", c15c_bench_rungs.size());
+        for (uint32_t rung : c15c_bench_rungs) {
+            const auto m = c15c_try_resize(rung, /*preserve_live_kv=*/ true, "bench_rung");
+            SRV_INF("C15-C.3 bench_rung -> %u: status=%d gen=%llu total=%.1fms (drain=%.1f moe=%.1f kv=%.1f sched=%.1f)\n",
+                    rung, (int) m.status, (unsigned long long) m.lease_gen,
+                    m.total_ms, m.drain_sync_ms, m.moe_resize_ms, m.kv_resize_ms, m.sched_reserve_ms);
+            if (m.status != LLAMA_C15C_RESIZE_OK) {
+                break;
+            }
+        }
+    }
+
+    void c15c_emit(const json & rec) {
+        if (c15c_fp == nullptr) {
+            return;
+        }
+        const std::string line = rec.dump();
+        fwrite(line.data(), 1, line.size(), c15c_fp);
+        fputc('\n', c15c_fp);
+        fflush(c15c_fp);
+    }
+
+    void c15c_open_and_header() {
+        const char * path = getenv("TOSH_C15C_TRACE");
+        const char * dis  = getenv("TOSH_C15C_TRACE_DISABLE");
+        if (path == nullptr || path[0] == '\0' || (dis != nullptr && dis[0] != '\0' && atoi(dis) != 0)) {
+            return;
+        }
+        c15c_fp = fopen(path, "wb");
+        if (c15c_fp == nullptr) {
+            SRV_WRN("failed to open TOSH_C15C_TRACE='%s'\n", path);
+            return;
+        }
+        std::vector<llama_seq_id> active;
+        const auto snap = llama_c15c_get_snapshot(ctx_tgt, ctx_dft, active, true);
+        json dies = json::array();
+        for (const auto & d : snap.dies) {
+            dies.push_back({
+                { "dev_id",           d.dev_id },
+                { "dev_name",         d.dev_name },
+                { "vram_total_bytes", d.vram_total_bytes },
+                { "vram_free_bytes",  d.vram_free_bytes },
+                { "model_bytes",      d.model_bytes },
+                { "compute_bytes",    d.compute_bytes },
+                { "kv_reserved",      d.kv_reserved_bytes },
+                { "moe_reserved",     d.moe_reserved_bytes },
+                { "moe_host_bytes",   d.moe_host_bytes },
+                { "moe_slots_total",  d.moe_slots_total },
+            });
+        }
+        c15c_emit({
+            { "type",             "header" },
+            { "t_us",             ggml_time_us() },
+            { "n_ctx",            n_ctx },
+            { "n_ctx_slot",       n_ctx_slot() },
+            { "n_parallel",       params_base.n_parallel },
+            { "kv_unified",       params_base.kv_unified },
+            { "n_ubatch",         (int) llama_n_ubatch(ctx_tgt) },
+            { "n_batch",          (int) llama_n_batch(ctx_tgt) },
+            { "moe_cache_bytes",  (uint64_t) params_base.moe_cache_size },
+            { "host_avail_bytes", snap.host_avail_bytes },
+            { "kv_cells_total",   snap.kv_cells_total },
+            { "dies",             dies },
+        });
+        SRV_INF("C15-C telemetry trace enabled -> %s\n", path);
+    }
+
+    void c15c_emit_step(int64_t step_wall_us, int32_t n_tokens, int32_t phase, int32_t ret, int64_t req_id, int64_t sess_id, const char * stage) {
+        if (c15c_fp == nullptr) {
+            return;
+        }
+        std::vector<llama_seq_id> active;
+        int32_t n_active_slots = 0;
+        for (const auto & s : slots) {
+            if (s.is_processing()) {
+                active.push_back(s.id);
+                n_active_slots++;
+            }
+        }
+        const auto snap = llama_c15c_get_snapshot(ctx_tgt, ctx_dft, active, true);
+        json dies = json::array();
+        for (const auto & d : snap.dies) {
+            dies.push_back({
+                { "dev_id",           d.dev_id },
+                { "dev_name",         d.dev_name },
+                { "vram_free",        d.vram_free_bytes },
+                { "model",            d.model_bytes },
+                { "compute",          d.compute_bytes },
+                { "kv_reserved",      d.kv_reserved_bytes },
+                { "kv_live",          d.kv_live_bytes },
+                { "kv_pinned",        d.kv_pinned_bytes },
+                { "kv_idle_reclaim",  d.kv_idle_reclaim_bytes },
+                { "kv_free_reclaim",  d.kv_free_reclaim_bytes },
+                { "moe_reserved",     d.moe_reserved_bytes },
+                { "moe_live",         d.moe_live_bytes },
+                { "moe_pinned",       d.moe_pinned_bytes },
+                { "moe_cold_reclaim", d.moe_cold_reclaim_bytes },
+                { "moe_warm_reclaim", d.moe_warm_reclaim_bytes },
+                { "moe_unfilled",     d.moe_unfilled_bytes },
+                { "moe_inflight",     d.moe_inflight_bytes },
+                { "moe_slots_total",  d.moe_slots_total },
+                { "moe_slots_filled", d.moe_slots_filled },
+                { "moe_hits",         d.moe_step_hits },
+                { "moe_misses",       d.moe_step_misses },
+                { "moe_cpu_misses",   d.moe_step_cpu_misses },
+                { "moe_miss_bytes",   d.moe_step_miss_bytes },
+                { "moe_lcopy_bytes",  d.moe_step_large_copy_bytes },
+                { "moe_ldio_bytes",   d.moe_step_large_dio_bytes },
+                { "moe_reload_us",    d.moe_step_reload_us },
+                { "moe_sync_us",      d.moe_step_sync_us },
+            });
+        }
+        c15c_emit({
+            { "type",             "step" },
+            { "step_idx",         c15c_step_idx++ },
+            { "t_us",             ggml_time_us() },
+            { "step_wall_us",     step_wall_us },
+            { "n_tokens",         n_tokens },
+            { "phase",            phase },
+            { "ret",              ret },
+            { "req_id",           req_id },
+            { "session_id",       sess_id },
+            { "stage",            stage != nullptr ? stage : "" },
+            { "active_slots",     n_active_slots },
+            { "deferred_tasks",   (int64_t) queue_tasks.queue_tasks_deferred_size() },
+            { "host_avail_bytes", snap.host_avail_bytes },
+            { "kv_cells", {
+                { "total",  snap.kv_cells_total },
+                { "used",   snap.kv_cells_used },
+                { "active", snap.kv_cells_active },
+                { "idle",   snap.kv_cells_idle },
+                { "shared", snap.kv_cells_shared },
+                { "free",   snap.kv_cells_free },
+            } },
+            { "stalls", {
+                { "kv_retries",   c15c_kv_retries_tot },
+                { "idle_purges",  c15c_idle_purges_tot },
+                { "preemptions",  c15c_preemptions_tot },
+            } },
+            { "dies", dies },
+        });
+    }
+
+    void c15c_emit_req_done(const server_slot & slot, const char * status_str, bool cancelled) {
+        if (c15c_fp == nullptr || !slot.task) {
+            return;
+        }
+        const int64_t t_now = ggml_time_us();
+        const int64_t t_arr = slot.c15c_t_arrive_us > 0 ? slot.c15c_t_arrive_us : slot.c15c_t_admit_us;
+        const int64_t t_adm = slot.c15c_t_admit_us > 0 ? slot.c15c_t_admit_us : t_now;
+        const double queue_sched_ms = (double) std::max<int64_t>(0, t_adm - t_arr) / 1000.0;
+        const double kv_retry_ms    = (double) slot.c15c_kv_retry_wait_us / 1000.0;
+        const double ttft_ms        = slot.c15c_t_first_tok_us > 0 ? (double) std::max<int64_t>(0, slot.c15c_t_first_tok_us - t_arr) / 1000.0 : -1.0;
+        const double prefill_ms     = slot.c15c_t_first_tok_us > 0 ? (double) std::max<int64_t>(0, slot.c15c_t_first_tok_us - t_adm - slot.c15c_kv_retry_wait_us) / 1000.0 : (double) std::max<int64_t>(0, t_now - t_adm) / 1000.0;
+        const double decode_ms      = slot.c15c_t_first_tok_us > 0 ? (double) std::max<int64_t>(0, t_now - slot.c15c_t_first_tok_us) / 1000.0 : 0.0;
+        const int64_t req_id        = slot.task->params.trace_request >= 0 ? slot.task->params.trace_request : (int64_t) slot.task->id;
+        c15c_emit({
+            { "type",            "request" },
+            { "event",           "done" },
+            { "t_us",            t_now },
+            { "task_id",         slot.task->id },
+            { "req_id",          req_id },
+            { "session_id",      slot.task->params.trace_session },
+            { "stage",           slot.task->params.trace_stage },
+            { "slot_id",         slot.id },
+            { "status",          status_str },
+            { "cancelled",       cancelled },
+            { "n_prompt",        (int64_t) slot.task->n_tokens() },
+            { "n_cached_prefix", (int64_t) slot.c15c_n_cached_prefix },
+            { "n_decoded",       (int64_t) slot.stats.n_gen },
+            { "n_draft",         (int64_t) slot.stats.n_draft_tokens },
+            { "n_accepted",      (int64_t) slot.stats.n_draft_accepted },
+            { "queue_sched_ms",  queue_sched_ms },
+            { "kv_admit_ms",     kv_retry_ms },
+            { "prefill_ms",      prefill_ms },
+            { "decode_ms",       decode_ms },
+            { "ttft_ms",         ttft_ms },
+            { "wall_ms",         (double) std::max<int64_t>(0, t_now - t_arr) / 1000.0 },
+            { "kv_retries",      slot.c15c_kv_retries },
+            { "kv_idle_purges",  slot.c15c_kv_idle_purges },
+        });
+    }
+
     void destroy() {
+        if (c15c_fp != nullptr) {
+            fclose(c15c_fp);
+            c15c_fp = nullptr;
+        }
         spec.reset();
         spec_init.reset();
 
@@ -1622,6 +1992,7 @@ private:
         }
 
         n_ctx = llama_n_ctx(ctx_tgt);
+        c15c_init_elastic();
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -2060,7 +2431,9 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(
+                    params_base.cache_ram_mib,
+                    c15c_elastic_enabled ? c15c_elastic_max_ctx : n_ctx);
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -2111,6 +2484,7 @@ private:
         });
 
         metrics.init();
+        c15c_open_and_header();
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
@@ -2291,6 +2665,19 @@ private:
 
         save_busy_prefix(slot, task, lora);
 
+        if (c15c_elastic_enabled) {
+            int lcp_probe = 0;
+            auto it_best = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp_probe);
+            if (it_best != prompt_cache->states.end()) {
+                const int32_t need_restore = std::max<int32_t>((int32_t) it_best->prompt.n_tokens(), (int32_t) task.n_tokens()) + 256;
+                const uint32_t cur_cap = llama_n_ctx(ctx_tgt);
+                const uint32_t want_rung = c15c_rung_for_cells(need_restore);
+                if (want_rung > cur_cap) {
+                    c15c_try_resize(want_rung, /*preserve_live_kv=*/ false, "prompt_cache_grow");
+                }
+            }
+        }
+
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
@@ -2388,6 +2775,21 @@ private:
 
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+                if (c15c_fp != nullptr) {
+                    c15c_idle_purges_tot++;
+                    for (auto & s_act : slots) {
+                        if (s_act.is_processing()) {
+                            s_act.c15c_kv_idle_purges++;
+                        }
+                    }
+                    c15c_emit({
+                        { "type",     "kv_event" },
+                        { "event",    "idle_purge" },
+                        { "t_us",     ggml_time_us() },
+                        { "slot_id",  slot.id },
+                        { "n_tokens", (int64_t) slot.prompt.tokens.size() },
+                    });
+                }
 
                 slot.prompt_clear();
 
@@ -2607,7 +3009,32 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.c15c_refused_rung = 0;
         server_lab::emit("admit", slot.task->id, slot.id, slot.task->n_tokens(), slot.n_ctx);
+        if (c15c_fp != nullptr) {
+            const int64_t t_now = ggml_time_us();
+            slot.c15c_t_arrive_us     = slot.task->t_arrive_us > 0 ? slot.task->t_arrive_us : t_now;
+            slot.c15c_t_admit_us      = t_now;
+            slot.c15c_t_first_tok_us  = 0;
+            slot.c15c_kv_retry_wait_us = 0;
+            slot.c15c_kv_retries      = 0;
+            slot.c15c_kv_idle_purges  = 0;
+            slot.c15c_n_cached_prefix = (uint32_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+            const int64_t req_id = slot.task->params.trace_request >= 0 ? slot.task->params.trace_request : (int64_t) slot.task->id;
+            c15c_emit({
+                { "type",            "request" },
+                { "event",           "admit" },
+                { "t_us",            t_now },
+                { "task_id",         slot.task->id },
+                { "req_id",          req_id },
+                { "session_id",      slot.task->params.trace_session },
+                { "stage",           slot.task->params.trace_stage },
+                { "slot_id",         slot.id },
+                { "n_prompt",        (int64_t) slot.task->n_tokens() },
+                { "n_cached_prefix", (int64_t) slot.c15c_n_cached_prefix },
+                { "queue_sched_ms",  (double) std::max<int64_t>(0, t_now - slot.c15c_t_arrive_us) / 1000.0 },
+            });
+        }
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -3585,6 +4012,22 @@ private:
                     }
 
                     const int id_task = task.id;
+                    if (task.t_arrive_us == 0) {
+                        task.t_arrive_us = ggml_time_us();
+                        if (c15c_fp != nullptr) {
+                            const int64_t req_id = task.params.trace_request >= 0 ? task.params.trace_request : (int64_t) task.id;
+                            c15c_emit({
+                                { "type",       "request" },
+                                { "event",      "arrive" },
+                                { "t_us",       task.t_arrive_us },
+                                { "task_id",    task.id },
+                                { "req_id",     req_id },
+                                { "session_id", task.params.trace_session },
+                                { "stage",      task.params.trace_stage },
+                                { "n_prompt",   (int64_t) task.n_tokens() },
+                            });
+                        }
+                    }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
                     server_lab::emit("select", task.id, plan.id_slot);
@@ -3643,6 +4086,16 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            c15c_emit_req_done(slot, "cancelled", true);
+                            if (c15c_fp != nullptr) {
+                                c15c_emit({
+                                    { "type",    "kv_event" },
+                                    { "event",   "cancel" },
+                                    { "t_us",    ggml_time_us() },
+                                    { "slot_id", slot.id },
+                                    { "task_id", task.id_target },
+                                });
+                            }
                             slot.release();
                             break;
                         }
@@ -4673,6 +5126,26 @@ private:
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
             }
+            if (slot.state == SLOT_STATE_GENERATING && c15c_elastic_enabled) {
+                uint32_t cur_cap = llama_n_ctx(ctx_tgt);
+                const int32_t need_dec = slot.prompt.n_tokens() + 64;
+                if (need_dec >= (int32_t) cur_cap && cur_cap < c15c_elastic_max_ctx) {
+                    const uint32_t want_rung = c15c_rung_for_cells(need_dec + 512);
+                    if (slot.c15c_refused_rung == 0 || want_rung < slot.c15c_refused_rung) {
+                        const auto rm = c15c_try_resize(want_rung, /*preserve_live_kv=*/ true, "decode_grow");
+                        if (rm.status != LLAMA_C15C_RESIZE_OK) {
+                            slot.c15c_refused_rung = want_rung;
+                        }
+                        cur_cap = llama_n_ctx(ctx_tgt);
+                    }
+                    if (slot.prompt.n_tokens() + 1 >= (int32_t) cur_cap) {
+                        c15c_emit_req_done(slot, "elastic_resize_refused", false);
+                        send_error(slot, "elastic KV growth refused (insufficient per-die VRAM headroom)", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                        slot.release();
+                        return;
+                    }
+                }
+            }
             if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
                 if (!params_base.ctx_shift) {
                     // this check is redundant (for good)
@@ -5424,6 +5897,44 @@ private:
 
                     slot.mem.seq_rm(slot.id, p0, -1);
 
+                    // opt-in C15-C.4 Direction 1 elastic KV/MoE resize at prompt admission / session boundary
+                    if (c15c_elastic_enabled && batch.size() == 0) {
+                        const uint32_t cur_cap = llama_n_ctx(ctx_tgt);
+                        const int32_t pred_rsv = std::clamp<int32_t>(
+                                slot.task->params.n_predict > 0 ? slot.task->params.n_predict + 64 : 512,
+                                256, 2048);
+                        const int32_t need_cells = slot.task->n_tokens() + pred_rsv;
+                        const uint32_t want_rung = c15c_rung_for_cells(need_cells);
+                        if (want_rung > cur_cap) {
+                            if (slot.c15c_refused_rung == 0 || want_rung < slot.c15c_refused_rung) {
+                                const bool keep_live = slot.prompt.n_tokens() > 0;
+                                const auto rm = c15c_try_resize(want_rung, keep_live, "prompt_grow");
+                                if (rm.status != LLAMA_C15C_RESIZE_OK) {
+                                    slot.c15c_refused_rung = want_rung;
+                                    if (slot.task->n_tokens() >= (int32_t) cur_cap) {
+                                        c15c_emit_req_done(slot, "elastic_resize_refused", false);
+                                        send_error(slot,
+                                                   string_format("elastic KV growth %u->%u refused (status=%d)",
+                                                                 cur_cap, want_rung, (int) rm.status),
+                                                   ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                        slot.release();
+                                        return;
+                                    }
+                                }
+                            } else if (slot.task->n_tokens() >= (int32_t) cur_cap) {
+                                c15c_emit_req_done(slot, "elastic_resize_refused", false);
+                                send_error(slot,
+                                           string_format("elastic KV growth %u->%u refused (cached headroom refusal)",
+                                                         cur_cap, want_rung),
+                                           ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                slot.release();
+                                return;
+                            }
+                        } else if (slot.prompt.n_tokens() == 0 && want_rung < cur_cap) {
+                            c15c_try_resize(want_rung, /*preserve_live_kv=*/ false, "session_shrink");
+                        }
+                    }
+
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
                     if (slot.task->n_tokens_shared > 0) {
@@ -5843,6 +6354,10 @@ private:
             }
         }
 
+        int64_t c15c_req_id  = -1;
+        int64_t c15c_sess_id = -1;
+        std::string c15c_stage;
+        int32_t c15c_phase   = 3;
         if (batch.view.size() > 0) {
             int32_t n_prompt = 0;
             int32_t n_non_prompt = 0;
@@ -5886,6 +6401,10 @@ private:
             } else if (n_prompt == 0 && n_non_prompt > 0) {
                 phase = (same_slot && n_non_prompt > 1) ? 2 : 1;
             }
+            c15c_req_id  = req_id;
+            c15c_sess_id = sess_id;
+            c15c_stage   = stage;
+            c15c_phase   = phase;
             llama_moe_trace_set_context(ctx_tgt, req_id, sess_id, stage, phase);
         }
 
@@ -5893,6 +6412,7 @@ private:
         int ret = 0;
         const bool lab_time = lab_ctrl.enabled();
         const long long t_lab_start = lab_time ? server_lab::now() : 0;
+        const int64_t t_c15c_start = c15c_fp != nullptr ? ggml_time_us() : 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
@@ -5900,6 +6420,30 @@ private:
             }
         });
         server_lab::emit("end", -1, -1, ret);
+        if (c15c_fp != nullptr) {
+            const int64_t step_us = std::max<int64_t>(0, ggml_time_us() - t_c15c_start);
+            if (ret != 0) {
+                c15c_kv_retries_tot++;
+                for (auto & s_act : slots) {
+                    if (s_act.is_processing()) {
+                        s_act.c15c_kv_retries++;
+                        s_act.c15c_kv_retry_wait_us += step_us;
+                    }
+                }
+                c15c_emit({
+                    { "type",    "kv_event" },
+                    { "event",   (n_batch == 1 && ret == 1) ? "kv_oom_preempt" : "kv_retry" },
+                    { "t_us",    ggml_time_us() },
+                    { "ret",     ret },
+                    { "n_batch", n_batch },
+                    { "off",     off },
+                });
+                if (n_batch == 1 && ret == 1) {
+                    c15c_preemptions_tot++;
+                }
+            }
+            c15c_emit_step(step_us, (int32_t) batch.view.size(), c15c_phase, ret, c15c_req_id, c15c_sess_id, c15c_stage.c_str());
+        }
 
         if (lab_time) {
             if (ret == 0) {
@@ -5940,6 +6484,7 @@ private:
 
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
+                            c15c_emit_req_done(slot, err.c_str(), false);
                             send_error(slot, err);
                             slot.release();
 
@@ -6116,6 +6661,9 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                if (c15c_fp != nullptr && slot.c15c_t_first_tok_us == 0) {
+                    slot.c15c_t_first_tok_us = t_now;
+                }
             }
 
             slot.stats.update_gen_last();
@@ -6132,6 +6680,8 @@ private:
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
                 slot.print_timings();
+                c15c_emit_req_done(slot, "ok", false);
+                c15c_run_bench_rungs();
                 send_final_response(slot);
                 slot.release();
 
@@ -6286,6 +6836,8 @@ private:
                 if (!process_token(result, slot)) {
                     llama_moe_trace_record_commit(slot.ctx_tgt, trace_req_id, trace_sess_id, trace_stage.c_str(), (int32_t) n_draft, (int32_t) n_accepted, trace_committed);
                     slot.print_timings();
+                    c15c_emit_req_done(slot, "ok", false);
+                    c15c_run_bench_rungs();
                     send_final_response(slot);
                     slot.release();
 
@@ -6302,7 +6854,7 @@ private:
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
     int n_ctx_slot() const {
-        int res = llama_n_ctx_seq(ctx_tgt);
+        int res = c15c_elastic_enabled ? (int) c15c_elastic_max_ctx : (int) llama_n_ctx_seq(ctx_tgt);
 
         if (params_base.kv_unified_per_slot > 0) {
             res = std::min(res, params_base.kv_unified_per_slot);

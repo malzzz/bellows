@@ -783,6 +783,143 @@ int main() {
         }
     }
 
+    // C15-C.3 elastic KV resize_capacity: preserve_live grow/shrink, live-exceeds rejection,
+    // kv_alloc fault-injection zero-mutation rollback, and cold shrink
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 2);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv.get_capacity_cells() == 32);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 0);
+
+        auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
+            std::vector<llama_token>    token(n, 7);
+            std::vector<llama_pos>      pos(n);
+            std::vector<int32_t>        n_seq_id(n, 1);
+            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+            std::iota(pos.begin(), pos.end(), p0);
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = token.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ubatch);
+        };
+
+        // Populate 12 live cells [0..11] and stamp deterministic byte patterns into K storage
+        add(0, 0, 12);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 12);
+        std::vector<std::vector<uint8_t>> expect_k(2);
+        for (int il = 0; il < 2; ++il) {
+            ggml_tensor * k_st = kv.get_k_storage(il);
+            GGML_ASSERT(k_st != nullptr);
+            const size_t row_b = (size_t) k_st->nb[1];
+            expect_k[il].resize(12 * row_b);
+            for (size_t i = 0; i < expect_k[il].size(); ++i) {
+                expect_k[il][i] = (uint8_t) ((il * 97 + i * 13 + 5) & 0xff);
+            }
+            ggml_backend_tensor_set(k_st, expect_k[il].data(), 0, expect_k[il].size());
+        }
+
+        // 1. Live-KV-exceeds rejection (cannot shrink to 8 cells while 12 are live) -> zero mutation
+        GGML_ASSERT(!kv.resize_capacity(8, true, {}));
+        GGML_ASSERT(kv.get_capacity_cells() == 32);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 12);
+        GGML_ASSERT(kv.seq_pos_max(0) == 11);
+
+        // 2. Fault-injection rollback (TOSH_C15C_INJECT_FAIL=kv_alloc) -> zero mutation
+        setenv("TOSH_C15C_INJECT_FAIL", "kv_alloc", 1);
+        GGML_ASSERT(!kv.resize_capacity(64, true, {}));
+        unsetenv("TOSH_C15C_INJECT_FAIL");
+        GGML_ASSERT(kv.get_capacity_cells() == 32);
+        for (int il = 0; il < 2; ++il) {
+            std::vector<uint8_t> got(expect_k[il].size());
+            ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+            GGML_ASSERT(got == expect_k[il]);
+        }
+
+        // 3. Grow 32 -> 64 preserving live cells -> exact byte preservation and new capacity usable
+        GGML_ASSERT(kv.resize_capacity(64, true, {}));
+        GGML_ASSERT(kv.get_capacity_cells() == 64);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 12);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 11);
+        for (int il = 0; il < 2; ++il) {
+            std::vector<uint8_t> got(expect_k[il].size());
+            ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+            GGML_ASSERT(got == expect_k[il]);
+        }
+
+        // 4. Shrink 64 -> 16 preserving live cells (12 <= 16) -> exact byte preservation
+        GGML_ASSERT(kv.resize_capacity(16, true, {}));
+        GGML_ASSERT(kv.get_capacity_cells() == 16);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 12);
+        for (int il = 0; il < 2; ++il) {
+            std::vector<uint8_t> got(expect_k[il].size());
+            ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+            GGML_ASSERT(got == expect_k[il]);
+        }
+
+        // 5. Forced zero-overlap host-staging path (TOSH_C15C_FORCE_KV_HOST_STAGE=1) on both grow & shrink
+        setenv("TOSH_C15C_FORCE_KV_HOST_STAGE", "1", 1);
+        GGML_ASSERT(kv.resize_capacity(48, true, {}));
+        GGML_ASSERT(kv.get_capacity_cells() == 48);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 12);
+        for (int il = 0; il < 2; ++il) {
+            std::vector<uint8_t> got(expect_k[il].size());
+            ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+            GGML_ASSERT(got == expect_k[il]);
+        }
+        GGML_ASSERT(kv.resize_capacity(16, true, {}));
+        GGML_ASSERT(kv.get_capacity_cells() == 16);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 12);
+        for (int il = 0; il < 2; ++il) {
+            std::vector<uint8_t> got(expect_k[il].size());
+            ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+            GGML_ASSERT(got == expect_k[il]);
+        }
+
+        // 6. Post-clear allocation failure rollback (TOSH_C15C_INJECT_FAIL=kv_alloc_post_clear):
+        //    must rebuild old_kv_size buffers and restore staged live cells with zero UAF / corruption
+        setenv("TOSH_C15C_INJECT_FAIL", "kv_alloc_post_clear", 1);
+        GGML_ASSERT(!kv.resize_capacity(64, true, {}));
+        unsetenv("TOSH_C15C_INJECT_FAIL");
+        unsetenv("TOSH_C15C_FORCE_KV_HOST_STAGE");
+        GGML_ASSERT(kv.get_capacity_cells() == 16);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 12);
+        for (int il = 0; il < 2; ++il) {
+            std::vector<uint8_t> got(expect_k[il].size());
+            ggml_backend_tensor_get(kv.get_k_storage(il), got.data(), 0, got.size());
+            GGML_ASSERT(got == expect_k[il]);
+        }
+
+        // 7. Post-clear allocation failure rollback on cold resize (preserve_live=false) leaves valid buffers
+        setenv("TOSH_C15C_INJECT_FAIL", "kv_alloc_post_clear", 1);
+        GGML_ASSERT(!kv.resize_capacity(8, false, {}));
+        unsetenv("TOSH_C15C_INJECT_FAIL");
+        GGML_ASSERT(kv.get_capacity_cells() == 16);
+        GGML_ASSERT(kv.get_k_storage(0) != nullptr && kv.get_k_storage(0)->buffer != nullptr);
+
+        // Can append 4 more tokens into [12..15]
+        add(0, 12, 4);
+        GGML_ASSERT(kv.seq_pos_max(0) == 15);
+
+        // 8. Cold shrink 16 -> 8 (preserve_live=false) -> clears cells cleanly
+        GGML_ASSERT(kv.resize_capacity(8, false, {}));
+        GGML_ASSERT(kv.get_capacity_cells() == 8);
+        GGML_ASSERT(kv.get_live_max_cell_p1() == 0);
+        GGML_ASSERT(kv.seq_pos_max(0) == -1);
+    }
+
     llama_backend_free();
     return 0;
 }

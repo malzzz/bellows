@@ -2370,11 +2370,37 @@ struct common_suffix_drafter {
         return nullptr;
     }
 
+    void rehash(size_t new_cap) {
+        size_t cap = 1;
+        while (cap < new_cap) {
+            cap <<= 1;
+        }
+        table.assign(cap, slot{});
+        mask = cap - 1;
+        for (size_t end = 2; end < hist.size(); ++end) {
+            slot * sl = find(key_at(end), true);
+            if (sl == nullptr) {
+                continue;
+            }
+            for (int w = ways - 1; w > 0; --w) {
+                sl->pos[w] = sl->pos[w - 1];
+            }
+            sl->pos[0] = (uint32_t) end;
+            if (sl->n < ways) {
+                sl->n++;
+            }
+        }
+    }
+
     void append(llama_token t) {
         if (table.empty()) {
             return;
         }
         hist.push_back(t);
+        if (hist.size() * 2 > table.size()) {
+            rehash(table.size() * 2);
+            return;
+        }
         const size_t end = hist.size() - 1;
         if (end < 2) {
             return;
@@ -2822,8 +2848,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         if (use_lookup) {
             auto & sd = sfx[seq_id];
-            if (sd.table.empty()) {
-                sd.init((size_t) llama_n_ctx(this->params.ctx_tgt) + 4096);
+            const size_t want_cap = (size_t) llama_n_ctx(this->params.ctx_tgt) + 4096;
+            if (sd.table.empty() || sd.table.size() < want_cap * 2) {
+                sd.init(want_cap);
             }
             sd.reset();
             for (llama_token t : prompt) {

@@ -126,6 +126,47 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa_iswa::memory_bre
     return mb;
 }
 
+llama_memory_i::kv_usage_stats llama_kv_cache_dsa_iswa::get_usage_stats(const std::vector<llama_seq_id> & active_seqs) const {
+    kv_usage_stats out = kv_dsa->get_usage_stats(active_seqs);
+    const kv_usage_stats swa = kv_swa->get_usage_stats(active_seqs);
+    for (const auto & [buft, u] : swa.by_buft) {
+        auto & d = out.by_buft[buft];
+        d.reserved_bytes         += u.reserved_bytes;
+        d.scalable_bytes         += u.scalable_bytes;
+        d.live_bytes             += u.live_bytes;
+        d.pinned_bytes           += u.pinned_bytes;
+        d.idle_reclaimable_bytes += u.idle_reclaimable_bytes;
+        d.free_reclaimable_bytes += u.free_reclaimable_bytes;
+    }
+    return out;
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_capacity_cells() const {
+    return kv_dsa ? kv_dsa->get_capacity_cells() : 0;
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_live_max_cell_p1() const {
+    return kv_dsa ? kv_dsa->get_live_max_cell_p1() : 0;
+}
+
+bool llama_kv_cache_dsa_iswa::resize_capacity(
+        uint32_t new_kv_size,
+        bool preserve_live,
+        const std::map<ggml_backend_buffer_type_t, ggml_backend_t> & backends_by_buft) {
+    if (!kv_dsa) {
+        return false;
+    }
+    // SWA cache stays at its fixed sliding-window capacity (e.g. 768 cells = 23.62 MiB).
+    // When !preserve_live (full session reset), also clear SWA so state is consistent.
+    if (!kv_dsa->resize_capacity(new_kv_size, preserve_live, backends_by_buft)) {
+        return false;
+    }
+    if (!preserve_live && kv_swa) {
+        kv_swa->clear(true);
+    }
+    return true;
+}
+
 llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     GGML_UNUSED(embd_all);
 

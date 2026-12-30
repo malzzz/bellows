@@ -60,6 +60,15 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    kv_usage_stats get_usage_stats(const std::vector<llama_seq_id> & active_seqs) const override;
+
+    uint32_t get_capacity_cells() const override;
+    uint32_t get_live_max_cell_p1() const override;
+    bool resize_capacity(
+            uint32_t new_kv_size,
+            bool preserve_live,
+            const std::map<ggml_backend_buffer_type_t, ggml_backend_t> & backends_by_buft) override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

@@ -120,6 +120,26 @@ public:
         reset();
     }
 
+    // Resize capacity to new_n while preserving all live cells [0, used_max_p1()).
+    // Fails cleanly without mutating state if new_n < used_max_p1() or shifts are pending.
+    bool resize_preserve(uint32_t new_n) {
+        const uint32_t n_live = used_max_p1();
+        if (new_n < n_live || has_shift) {
+            return false;
+        }
+        if (new_n == size()) {
+            return true;
+        }
+        if (n_live == 0) {
+            resize(new_n);
+            return true;
+        }
+        llama_kv_cells saved = cp(0, n_live);
+        resize(new_n);
+        set(0, saved);
+        return true;
+    }
+
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);

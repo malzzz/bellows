@@ -117,6 +117,53 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdow
     return mb;
 }
 
+llama_memory_i::kv_usage_stats llama_kv_cache_dsa::get_usage_stats(const std::vector<llama_seq_id> & active_seqs) const {
+    kv_usage_stats out = kv_mla->get_usage_stats(active_seqs);
+    const kv_usage_stats lid = kv_lid->get_usage_stats(active_seqs);
+    for (const auto & [buft, u] : lid.by_buft) {
+        auto & d = out.by_buft[buft];
+        d.reserved_bytes         += u.reserved_bytes;
+        d.scalable_bytes         += u.scalable_bytes;
+        d.live_bytes             += u.live_bytes;
+        d.pinned_bytes           += u.pinned_bytes;
+        d.idle_reclaimable_bytes += u.idle_reclaimable_bytes;
+        d.free_reclaimable_bytes += u.free_reclaimable_bytes;
+    }
+    return out;
+}
+
+uint32_t llama_kv_cache_dsa::get_capacity_cells() const {
+    return kv_mla ? kv_mla->get_capacity_cells() : 0;
+}
+
+uint32_t llama_kv_cache_dsa::get_live_max_cell_p1() const {
+    const uint32_t a = kv_mla ? kv_mla->get_live_max_cell_p1() : 0;
+    const uint32_t b = kv_lid ? kv_lid->get_live_max_cell_p1() : 0;
+    return std::max(a, b);
+}
+
+bool llama_kv_cache_dsa::resize_capacity(
+        uint32_t new_kv_size,
+        bool preserve_live,
+        const std::map<ggml_backend_buffer_type_t, ggml_backend_t> & backends_by_buft) {
+    if (!kv_mla || !kv_lid) {
+        return false;
+    }
+    if (preserve_live && get_live_max_cell_p1() > new_kv_size) {
+        return false;
+    }
+    const uint32_t old_size = kv_mla->get_capacity_cells();
+    if (!kv_mla->resize_capacity(new_kv_size, preserve_live, backends_by_buft)) {
+        return false;
+    }
+    if (!kv_lid->resize_capacity(new_kv_size, preserve_live, backends_by_buft)) {
+        // Attempt rollback of kv_mla so DSA stays consistent
+        kv_mla->resize_capacity(old_size, preserve_live, backends_by_buft);
+        return false;
+    }
+    return true;
+}
+
 llama_memory_context_ptr llama_kv_cache_dsa::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,

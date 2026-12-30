@@ -207,3 +207,102 @@ LLAMA_API void llama_moe_trace_record_commit(
         int32_t                n_draft,
         int32_t                n_accepted,
         int32_t                n_committed);
+
+// opt-in C15-C per-die elastic KV/MoE residency and reload telemetry snapshot
+struct llama_c15c_die_snapshot {
+    std::string dev_name;
+    int32_t  dev_id                 = -1;
+    uint64_t vram_total_bytes       = 0;
+    uint64_t vram_free_bytes        = 0;
+    uint64_t model_bytes            = 0;
+    uint64_t compute_bytes          = 0;
+    uint64_t kv_reserved_bytes      = 0;
+    uint64_t kv_scalable_bytes      = 0;
+    uint64_t kv_live_bytes          = 0;
+    uint64_t kv_pinned_bytes        = 0;
+    uint64_t kv_idle_reclaim_bytes  = 0;
+    uint64_t kv_free_reclaim_bytes  = 0;
+    uint64_t moe_reserved_bytes     = 0;
+    uint64_t moe_live_bytes         = 0;
+    uint64_t moe_pinned_bytes       = 0;
+    uint64_t moe_cold_reclaim_bytes = 0;
+    uint64_t moe_warm_reclaim_bytes = 0;
+    uint64_t moe_unfilled_bytes     = 0;
+    uint64_t moe_host_bytes         = 0;
+    int32_t  moe_slots_total        = 0;
+    int32_t  moe_slots_filled       = 0;
+    uint64_t moe_inflight_bytes     = 0;
+    uint64_t moe_step_hits          = 0;
+    uint64_t moe_step_misses        = 0;
+    uint64_t moe_step_cpu_misses    = 0;
+    uint64_t moe_step_miss_bytes    = 0;
+    uint64_t moe_step_large_copy_bytes = 0;
+    uint64_t moe_step_large_dio_bytes  = 0;
+    uint64_t moe_step_reload_us     = 0;
+    uint64_t moe_step_sync_us       = 0;
+};
+
+struct llama_c15c_snapshot {
+    uint64_t host_avail_bytes = 0;
+    uint32_t kv_cells_total   = 0;
+    uint32_t kv_cells_used    = 0;
+    uint32_t kv_cells_active  = 0;
+    uint32_t kv_cells_idle    = 0;
+    uint32_t kv_cells_shared  = 0;
+    uint32_t kv_cells_free    = 0;
+    std::vector<llama_c15c_die_snapshot> dies;
+};
+
+LLAMA_API llama_c15c_snapshot llama_c15c_get_snapshot(
+        struct llama_context             * ctx,
+        struct llama_context             * ctx_dft,
+        const std::vector<llama_seq_id>  & active_seqs,
+        bool                               reset_step_deltas);
+
+// opt-in C15-C.3/C.4 elastic KV/MoE partition resizing (generation-tagged leases)
+enum llama_c15c_resize_status {
+    LLAMA_C15C_RESIZE_OK                    = 0,
+    LLAMA_C15C_RESIZE_DISABLED              = 1,
+    LLAMA_C15C_RESIZE_INSUFFICIENT_HEADROOM = 2,
+    LLAMA_C15C_RESIZE_LIVE_KV_EXCEEDS       = 3,
+    LLAMA_C15C_RESIZE_ALLOC_FAILED          = 4,
+    LLAMA_C15C_RESIZE_UNSUPPORTED           = 5,
+};
+
+struct llama_c15c_resize_metrics {
+    enum llama_c15c_resize_status status = LLAMA_C15C_RESIZE_UNSUPPORTED;
+    uint64_t lease_gen        = 0;
+    uint32_t old_kv_cells     = 0;
+    uint32_t new_kv_cells     = 0;
+    uint32_t live_kv_cells    = 0;
+    uint64_t old_moe_bytes    = 0;
+    uint64_t new_moe_bytes    = 0;
+    uint64_t moe_evicted_slots = 0;
+    uint64_t moe_kept_slots   = 0;
+    uint64_t moe_d2d_bytes    = 0;
+    uint64_t moe_pcie_bytes   = 0;
+    int32_t  moe_groups_d2d   = 0;
+    int32_t  moe_groups_pcie  = 0;
+    double   drain_sync_ms    = 0.0;
+    double   moe_resize_ms    = 0.0;
+    double   kv_resize_ms     = 0.0;
+    double   sched_reserve_ms = 0.0;
+    double   total_ms         = 0.0;
+    std::vector<uint64_t> vram_free_after;
+};
+
+// Resize physical KV capacity (and optionally paired MTP draft context KV) together with
+// per-die MoE cache budgets under a generation-tagged lease.
+// Requires TOSH_C15C_ELASTIC=1 (and TOSH_C15C_ELASTIC_DISABLE unset/0) for MoE cache resize.
+// Safe fallback: if any die fails min_free_vram_bytes headroom preflight or live_kv > new_kv_size,
+// returns non-OK status with zero mutation and unchanged lease_gen.
+LLAMA_API llama_c15c_resize_metrics llama_c15c_resize_partition(
+        struct llama_context       * ctx,
+        struct llama_context       * ctx_dft,
+        uint32_t                     new_kv_size,
+        const std::vector<size_t>  & per_die_moe_bytes,
+        bool                         preserve_live_kv,
+        bool                         preserve_hot_moe,
+        uint64_t                     min_free_vram_bytes);
+
+LLAMA_API uint64_t llama_c15c_get_lease_gen(const struct llama_context * ctx);

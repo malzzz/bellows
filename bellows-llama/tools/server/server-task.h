@@ -176,6 +176,9 @@ struct task_result_state {
 struct server_task {
     int id = -1; // to be filled by server_queue
 
+    // monotonic arrival timestamp (microseconds) for C15-C admission/scheduling latency breakdown
+    int64_t t_arrive_us = 0;
+
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
 

@@ -50,6 +50,29 @@ struct llama_moe_cache_layer_info {
     uint64_t weight_bytes = 0;
 };
 
+struct llama_moe_cache_die_stats {
+    ggml_backend_buffer_type_t buft = nullptr;
+    int32_t  dev_id                = -1;
+    uint64_t reserved_bytes        = 0;
+    uint64_t filled_bytes          = 0;
+    uint64_t pinned_bytes          = 0; // protected slots + zero slots + padding/scales
+    uint64_t cold_reloadable_bytes = 0; // resident unprotected slots in CRF class <= 1
+    uint64_t warm_reloadable_bytes = 0; // resident unprotected slots in CRF class >= 2
+    uint64_t unfilled_bytes        = 0;
+    uint64_t host_bytes            = 0;
+    int32_t  n_slots_total         = 0;
+    int32_t  n_slots_filled        = 0;
+    // per-step deltas (reset when reset_deltas = true)
+    uint64_t step_hits             = 0;
+    uint64_t step_misses           = 0;
+    uint64_t step_cpu_misses       = 0;
+    uint64_t step_miss_bytes       = 0;
+    uint64_t step_large_copy_bytes = 0;
+    uint64_t step_large_dio_bytes  = 0;
+    uint64_t step_reload_us        = 0;
+    uint64_t step_sync_us          = 0;
+};
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
@@ -104,6 +127,26 @@ public:
     // disabled via TOSH_MOE_CACHE_STAGE_PROT_DISABLE=1). Zero-cost no-op when inactive.
     void set_stage(const char * stage);
     bool stage_prot_enabled() const;
+
+    // opt-in C15-C per-die residency and reload telemetry (zero-cost when TOSH_C15C_TRACE unset)
+    std::vector<llama_moe_cache_die_stats> get_die_stats(bool reset_deltas);
+    static uint64_t host_mem_available();
+
+    // opt-in C15-C.3/C.4 elastic per-group buffer resizing (active only when TOSH_C15C_ELASTIC=1
+    // and TOSH_C15C_ELASTIC_DISABLE is unset/0)
+    struct resize_stats {
+        uint64_t old_bytes     = 0;
+        uint64_t new_bytes     = 0;
+        uint64_t evicted_slots = 0;
+        uint64_t kept_slots    = 0;
+        uint64_t d2d_bytes     = 0;
+        uint64_t pcie_bytes    = 0; // D2H + H2D host-bounced bytes (1 direction count; round-trip = 2x)
+        int32_t  groups_d2d    = 0;
+        int32_t  groups_pcie   = 0;
+    };
+    bool     elastic_enabled() const;
+    uint32_t n_devices() const;
+    bool     resize_budgets(const std::vector<size_t> & per_die_bytes, bool preserve_hot, resize_stats * out = nullptr, uint64_t min_free_vram_bytes = 0);
 
 private:
     struct impl;
