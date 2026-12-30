@@ -189,3 +189,21 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// opt-in C15 MoE routing trace v2 and lazy stage-protected MoE cache hooks
+// (no-op unless TOSH_MOE_TRACE_V2 or TOSH_MOE_CACHE_STAGE_PROT_PATH is set)
+LLAMA_API void llama_moe_trace_set_context(
+        struct llama_context * ctx,
+        int64_t                req_id,
+        int64_t                session_id,
+        const char           * stage,
+        int32_t                phase);
+
+LLAMA_API void llama_moe_trace_record_commit(
+        struct llama_context * ctx,
+        int64_t                req_id,
+        int64_t                session_id,
+        const char           * stage,
+        int32_t                n_draft,
+        int32_t                n_accepted,
+        int32_t                n_committed);

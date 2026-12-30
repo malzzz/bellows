@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -48,7 +49,9 @@ namespace {
 // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
 // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
 struct moe_cache_lru {
-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+    static constexpr int   n_class    = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+    static constexpr int   prot_class = n_class; // optional eviction-shielded list (lazy stage protection, O(1) skip in victim())
+    static constexpr int   n_lists    = n_class + 1;
     static constexpr float crf_half_life = 128.0f; // tokens
 
     int32_t n_expert = 0;
@@ -61,17 +64,24 @@ struct moe_cache_lru {
     std::vector<int32_t>   layer_passes; // [n_layer] loop passes per token for each physical layer
     std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
 
-    // one LRU list per class, the head is the least recently used end
+    // one LRU list per class (0..n_class-1) plus prot_class for eviction-shielded slots; head is LRU end
     std::vector<int32_t> prev;    // [n_slots] -1 at the ends
     std::vector<int32_t> next;    // [n_slots]
-    int32_t head[n_class];
-    int32_t tail[n_class];
+    int32_t head[n_lists];
+    int32_t tail[n_lists];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
+
+    // lazy eviction shielding (allocated only when set_protected_keys is called)
+    std::vector<uint32_t> prot_gen; // [n_layer*n_expert]
+    uint32_t cur_prot_gen = 0;
+    std::vector<int32_t> active_prot_keys;
+    uint64_t prot_hits  = 0;
+    uint64_t prot_fills = 0;
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
@@ -93,16 +103,23 @@ struct moe_cache_lru {
             prev[s] = s - 1;
             next[s] = s + 1 < n_slots ? s + 1 : -1;
         }
-        for (int c = 0; c < n_class; ++c) {
+        for (int c = 0; c < n_lists; ++c) {
             head[c] = -1;
             tail[c] = -1;
         }
-        head[0] = 0;
-        tail[0] = n_slots - 1;
+        if (n_slots > 0) {
+            head[0] = 0;
+            tail[0] = n_slots - 1;
+        }
         list_of.assign(n_slots, 0);
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
+        prot_gen.clear();
+        cur_prot_gen = 0;
+        active_prot_keys.clear();
+        prot_hits  = 0;
+        prot_fills = 0;
         seen.assign(n_expert, 0);
     }
 
@@ -141,7 +158,148 @@ struct moe_cache_lru {
 
     // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
     int class_of(int32_t key) const {
+        if (crf[key] <= 1.0f) {
+            return 0;
+        }
         return std::min(n_class - 1, (int) std::log2(crf[key]));
+    }
+
+    bool is_protected(int32_t key) const {
+        return cur_prot_gen != 0 && key >= 0 && (size_t) key < prot_gen.size() && prot_gen[key] == cur_prot_gen;
+    }
+
+    int target_list(int32_t key) const {
+        return is_protected(key) ? prot_class : class_of(key);
+    }
+
+    // unlink slot s from its current class list without re-inserting it
+    void unlink(int32_t s) {
+        const int from = list_of[s];
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            head[from] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
+        prev[s] = -1;
+        next[s] = -1;
+    }
+
+    // normalized token age matching victim() across mixed-pass layer groups
+    double norm_age_of(int32_t key) const {
+        const int32_t il = key_layer(key);
+        return (double) (clock[il] - last_use[key]) / (double) layer_passes[il];
+    }
+
+    // update lazy eviction-shielded key set without speculative prefetch (0 transfer bytes)
+    void set_protected_keys(const std::vector<int32_t> & new_keys) {
+        if (n_slots <= 0 || crf.empty()) {
+            return;
+        }
+        if (prot_gen.empty()) {
+            prot_gen.assign(crf.size(), 0);
+        }
+        if (++cur_prot_gen == 0) {
+            std::fill(prot_gen.begin(), prot_gen.end(), 0);
+            cur_prot_gen = 1;
+        }
+        std::vector<int32_t> dedup_new;
+        dedup_new.reserve(new_keys.size());
+        for (int32_t k : new_keys) {
+            if (k >= 0 && (size_t) k < prot_gen.size() && prot_gen[k] != cur_prot_gen) {
+                prot_gen[k] = cur_prot_gen;
+                dedup_new.push_back(k);
+            }
+        }
+
+        // demote resident slots leaving protection via age-ordered linear merge into each class list
+        // so ClassLRU's head-is-oldest-age invariant holds across existing and demoted slots
+        struct age_slot_item {
+            double  age;
+            int32_t key;
+            int32_t slot;
+        };
+        std::array<std::vector<age_slot_item>, n_class> by_class;
+        for (int32_t k : active_prot_keys) {
+            if (k >= 0 && (size_t) k < prot_gen.size() && prot_gen[k] != cur_prot_gen) {
+                const int32_t il = key_layer(k);
+                const int32_t e  = key_expert(k);
+                if (il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr) {
+                    const int32_t s = slot_map[il][e];
+                    if (s >= 0 && s < n_slots) {
+                        const int c = class_of(k);
+                        by_class[c].push_back({ norm_age_of(k), k, s });
+                    }
+                }
+            }
+        }
+        auto oldest_first = [](const age_slot_item & a, const age_slot_item & b) {
+            if (a.age != b.age) {
+                return a.age > b.age;
+            }
+            return a.key < b.key;
+        };
+        for (int c = 0; c < n_class; ++c) {
+            auto & dlist = by_class[c];
+            if (dlist.empty()) {
+                continue;
+            }
+            std::sort(dlist.begin(), dlist.end(), oldest_first);
+            for (const age_slot_item & item : dlist) {
+                unlink(item.slot);
+                list_of[item.slot] = (int8_t) c;
+            }
+            int32_t cur = head[c];
+            for (const age_slot_item & item : dlist) {
+                while (cur >= 0 && (key_of[cur] < 0 || norm_age_of(key_of[cur]) >= item.age)) {
+                    cur = next[cur];
+                }
+                const int32_t s = item.slot;
+                if (cur < 0) {
+                    prev[s] = tail[c];
+                    next[s] = -1;
+                    if (tail[c] >= 0) {
+                        next[tail[c]] = s;
+                    } else {
+                        head[c] = s;
+                    }
+                    tail[c] = s;
+                } else {
+                    const int32_t p = prev[cur];
+                    prev[s]   = p;
+                    next[s]   = cur;
+                    prev[cur] = s;
+                    if (p >= 0) {
+                        next[p] = s;
+                    } else {
+                        head[c] = s;
+                    }
+                }
+            }
+        }
+
+        // promote already-resident slots entering protection in oldest-first order for LRU-consistent fallback
+        std::vector<age_slot_item> promote;
+        promote.reserve(dedup_new.size());
+        for (int32_t k : dedup_new) {
+            const int32_t il = key_layer(k);
+            const int32_t e  = key_expert(k);
+            if (il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr) {
+                const int32_t s = slot_map[il][e];
+                if (s >= 0 && s < n_slots && list_of[s] != prot_class) {
+                    promote.push_back({ norm_age_of(k), k, s });
+                }
+            }
+        }
+        std::sort(promote.begin(), promote.end(), oldest_first);
+        for (const age_slot_item & item : promote) {
+            move(item.slot, prot_class);
+        }
+        active_prot_keys = std::move(dedup_new);
     }
 
     // the CRF of a key, decayed by the token age since its last use
@@ -199,6 +357,10 @@ struct moe_cache_lru {
             }
         }
         if (res < 0) {
+            // fallback: evict LRU slot from prot_class not selected by this plan()
+            res = candidate(prot_class, il);
+        }
+        if (res < 0) {
             GGML_ABORT("no MoE cache victim");
         }
         return res;
@@ -244,7 +406,11 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             use(il, key);
             if (slots[e] < n_slots) {
-                move(slots[e], class_of(key));
+                const bool prot = is_protected(key);
+                move(slots[e], prot ? prot_class : class_of(key));
+                if (prot) {
+                    prot_hits++;
+                }
                 n_hit++;
             } else {
                 misses.push_back(e);
@@ -308,7 +474,11 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
-            move(s, class_of(key));
+            const bool prot = is_protected(key);
+            move(s, prot ? prot_class : class_of(key));
+            if (prot) {
+                prot_fills++;
+            }
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
@@ -953,6 +1123,8 @@ struct llama_moe_cache::impl {
         int32_t n_zero = 0;
         int32_t max_bank_slots = -1; // -1 = unset, 0 = unsupported with n_zero_cpu
         moe_cache_lru lru;
+        std::unordered_map<std::string, std::vector<int32_t>> stage_prot_keys;
+        const std::vector<int32_t> * cur_prot_ptr = nullptr;
     };
 
     struct layer {
@@ -1022,6 +1194,14 @@ struct llama_moe_cache::impl {
 
     // views used by copy_experts
     ggml_context_ptr ctx_views;
+
+    // opt-in lazy stage-protected eviction shielding (TOSH_MOE_CACHE_STAGE_PROT_PATH)
+    bool stage_prot_enabled = false;
+    bool stage_initialized  = false;
+    std::string cur_stage;
+    uint64_t stage_switches          = 0;
+    uint64_t stage_fallback_switches = 0;
+    std::vector<int32_t> empty_prot_keys;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
@@ -1746,6 +1926,220 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+
+            load_stage_prot_from_env();
+        }
+    }
+
+    void load_stage_prot_from_env() {
+        const char * env_path    = getenv("TOSH_MOE_CACHE_STAGE_PROT_PATH");
+        const char * env_disable = getenv("TOSH_MOE_CACHE_STAGE_PROT_DISABLE");
+        const bool disabled = env_disable != nullptr && *env_disable != '\0' && atoi(env_disable) != 0;
+        if (disabled) {
+            if (env_path != nullptr && *env_path != '\0') {
+                LLAMA_LOG_INFO("llama_moe_cache: stage_prot disabled via TOSH_MOE_CACHE_STAGE_PROT_DISABLE=1\n");
+            }
+            return;
+        }
+        if (env_path == nullptr || *env_path == '\0') {
+            return;
+        }
+        std::ifstream f(env_path);
+        if (!f.is_open()) {
+            LLAMA_LOG_WARN("llama_moe_cache: failed to open TOSH_MOE_CACHE_STAGE_PROT_PATH='%s', stage_prot inactive\n", env_path);
+            return;
+        }
+
+        struct raw_entry {
+            int32_t phys_il;
+            int32_t expert;
+            double  score;
+        };
+        struct raw_stage {
+            double rho = 0.0;
+            std::vector<raw_entry> entries;
+        };
+        auto parse_i32 = [](const std::string & s, int32_t & out) -> bool {
+            if (s.empty()) {
+                return false;
+            }
+            errno = 0;
+            char * endp = nullptr;
+            const long v = std::strtol(s.c_str(), &endp, 10);
+            if (errno != 0 || endp == s.c_str() || *endp != '\0' || v < 0 || v > std::numeric_limits<int32_t>::max()) {
+                return false;
+            }
+            out = (int32_t) v;
+            return true;
+        };
+        auto parse_finite_double = [](const std::string & s, double & out) -> bool {
+            if (s.empty()) {
+                return false;
+            }
+            errno = 0;
+            char * endp = nullptr;
+            const double v = std::strtod(s.c_str(), &endp);
+            if (errno == ERANGE || endp == s.c_str() || *endp != '\0' || !std::isfinite(v)) {
+                return false;
+            }
+            out = v;
+            return true;
+        };
+
+        std::unordered_map<std::string, raw_stage> parsed;
+        std::string cur_name;
+        std::string line;
+        int64_t implicit_rank = 1000000000LL;
+        while (std::getline(f, line)) {
+            const size_t hash = line.find('#');
+            if (hash != std::string::npos) {
+                line.resize(hash);
+            }
+            std::istringstream iss(line);
+            std::string tok;
+            if (!(iss >> tok)) {
+                continue;
+            }
+            if (tok == "MOECACHE_STAGE_PROT_V1") {
+                continue;
+            }
+            if (tok == "STAGE") {
+                std::string sname;
+                std::string rho_tok;
+                std::string extra;
+                double rho = 0.0;
+                if (!(iss >> sname >> rho_tok) || (iss >> extra) || !parse_finite_double(rho_tok, rho)) {
+                    cur_name.clear();
+                    continue;
+                }
+                cur_name = std::move(sname);
+                parsed[cur_name].rho = std::clamp(rho, 0.0, 1.0);
+                implicit_rank = 1000000000LL;
+                continue;
+            }
+            if (cur_name.empty()) {
+                continue;
+            }
+            int32_t pil_i = -1;
+            if (!parse_i32(tok, pil_i)) {
+                continue;
+            }
+            std::string exp_tok;
+            int32_t exp_id = -1;
+            if (!(iss >> exp_tok) || !parse_i32(exp_tok, exp_id)) {
+                continue;
+            }
+            double score = (double) (implicit_rank--);
+            std::string score_tok;
+            if (iss >> score_tok) {
+                std::string extra;
+                double s_in = 0.0;
+                if ((iss >> extra) || !parse_finite_double(score_tok, s_in)) {
+                    continue;
+                }
+                score = s_in;
+            }
+            parsed[cur_name].entries.push_back({ pil_i, exp_id, score });
+        }
+        if (parsed.empty()) {
+            LLAMA_LOG_WARN("llama_moe_cache: no stages parsed from '%s', stage_prot inactive\n", env_path);
+            return;
+        }
+
+        std::map<std::string, size_t> stage_total_slots;
+        for (group & g : groups) {
+            if (g.n_slots <= 0) {
+                continue;
+            }
+            std::unordered_set<int32_t> glayers(g.layers.begin(), g.layers.end());
+            for (const auto & [sname, spec] : parsed) {
+                const int32_t k_target = std::clamp((int32_t) std::llround(spec.rho * (double) g.n_slots), 0, g.n_slots);
+                std::vector<raw_entry> filt;
+                filt.reserve(spec.entries.size());
+                for (const raw_entry & e : spec.entries) {
+                    if (glayers.count(e.phys_il) && e.expert >= 0 && e.expert < g.lru.n_expert) {
+                        filt.push_back(e);
+                    }
+                }
+                std::sort(filt.begin(), filt.end(), [](const raw_entry & a, const raw_entry & b) {
+                    if (a.score != b.score) {
+                        return a.score > b.score;
+                    }
+                    if (a.phys_il != b.phys_il) {
+                        return a.phys_il < b.phys_il;
+                    }
+                    return a.expert < b.expert;
+                });
+                std::vector<int32_t> keys;
+                keys.reserve(k_target);
+                std::unordered_set<int32_t> seen_keys;
+                for (const raw_entry & e : filt) {
+                    if ((int32_t) keys.size() >= k_target) {
+                        break;
+                    }
+                    const int32_t k = g.lru.make_key(e.phys_il, e.expert);
+                    if (seen_keys.insert(k).second) {
+                        keys.push_back(k);
+                    }
+                }
+                stage_total_slots[sname] += keys.size();
+                g.stage_prot_keys[sname] = std::move(keys);
+            }
+        }
+
+        stage_prot_enabled = true;
+        std::ostringstream summary;
+        bool first = true;
+        for (const auto & [sname, cnt] : stage_total_slots) {
+            if (!first) {
+                summary << ", ";
+            }
+            first = false;
+            summary << sname << "=" << cnt;
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: stage_prot enabled from '%s' (%zu stages across %zu groups; protected slots: %s)\n",
+            env_path, parsed.size(), groups.size(), summary.str().c_str());
+        set_stage("");
+    }
+
+    void set_stage(const char * stage) {
+        if (!stage_prot_enabled) {
+            return;
+        }
+        const std::string st = stage != nullptr ? stage : "";
+        if (stage_initialized && st == cur_stage) {
+            return;
+        }
+        cur_stage = st;
+        stage_initialized = true;
+        bool any_changed = false;
+        bool used_fallback = false;
+        for (group & g : groups) {
+            if (g.n_slots <= 0) {
+                continue;
+            }
+            const std::vector<int32_t> * target = &empty_prot_keys;
+            auto it = !st.empty() ? g.stage_prot_keys.find(st) : g.stage_prot_keys.end();
+            if (it != g.stage_prot_keys.end()) {
+                target = &it->second;
+            } else {
+                used_fallback = true;
+                auto it_def = g.stage_prot_keys.find("__default__");
+                if (it_def != g.stage_prot_keys.end()) {
+                    target = &it_def->second;
+                }
+            }
+            if (target != g.cur_prot_ptr) {
+                g.lru.set_protected_keys(*target);
+                g.cur_prot_ptr = target;
+                any_changed = true;
+            }
+        }
+        if (any_changed) {
+            stage_switches++;
+            if (used_fallback) {
+                stage_fallback_switches++;
+            }
         }
     }
 
@@ -2048,6 +2442,17 @@ struct llama_moe_cache::impl {
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
+        if (stage_prot_enabled) {
+            uint64_t total_prot_hits  = 0;
+            uint64_t total_prot_fills = 0;
+            for (const group & g : groups) {
+                total_prot_hits  += g.lru.prot_hits;
+                total_prot_fills += g.lru.prot_fills;
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: stage_prot: switches = %llu (fallback = %llu), prot_hits = %llu, prot_fills = %llu\n",
+                (unsigned long long) stage_switches, (unsigned long long) stage_fallback_switches,
+                (unsigned long long) total_prot_hits, (unsigned long long) total_prot_fills);
+        }
     }
 };
 
@@ -2197,4 +2602,50 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         }
     }
     return res;
+}
+
+llama_moe_cache_layer_info llama_moe_cache::get_layer_info(int32_t il) const {
+    llama_moe_cache_layer_info info;
+    if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
+        return info;
+    }
+    const auto & l = pimpl->layers[il];
+    info.phys_il = l.phys_il >= 0 ? l.phys_il : il;
+    const auto & pl = pimpl->layers[info.phys_il];
+    info.passes = pl.passes;
+    if (l.ig < 0 || l.ig >= (int32_t) pimpl->groups.size()) {
+        return info;
+    }
+    const auto & g = pimpl->groups[l.ig];
+    info.group_id     = l.ig;
+    info.dev_id       = g.id;
+    info.n_slots      = g.n_slots;
+    info.n_zero       = g.n_zero;
+    info.alignment    = ggml_backend_buft_get_alignment(pimpl->devices[g.id].buft);
+    info.budget       = g.budget;
+    info.host_bytes   = g.host_bytes;
+    info.weight_bytes = g.weight_bytes;
+    uint64_t eb = 0;
+    for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+        eb += (uint64_t) g.ref[ip]->nb[2];
+        for (int64_t rows : g.scale_rows[ip]) {
+            if (rows > 0) {
+                eb += (uint64_t) rows * sizeof(float);
+            }
+        }
+    }
+    info.expert_bytes = eb;
+    return info;
+}
+
+uint32_t llama_moe_cache::n_groups() const {
+    return (uint32_t) pimpl->groups.size();
+}
+
+void llama_moe_cache::set_stage(const char * stage) {
+    pimpl->set_stage(stage);
+}
+
+bool llama_moe_cache::stage_prot_enabled() const {
+    return pimpl->stage_prot_enabled;
 }

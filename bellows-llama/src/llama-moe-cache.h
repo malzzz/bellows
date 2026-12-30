@@ -36,6 +36,20 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
+struct llama_moe_cache_layer_info {
+    int32_t  group_id     = -1;
+    int32_t  dev_id       = -1;
+    int32_t  phys_il      = -1;
+    int32_t  passes       = 0;
+    int32_t  n_slots      = 0;
+    int32_t  n_zero       = 0;
+    uint64_t alignment    = 0;
+    uint64_t budget       = 0;
+    uint64_t expert_bytes = 0;
+    uint64_t host_bytes   = 0;
+    uint64_t weight_bytes = 0;
+};
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
@@ -81,6 +95,15 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // read-only metadata for routing trace v2 and offline replay verification
+    llama_moe_cache_layer_info get_layer_info(int32_t il) const;
+    uint32_t                   n_groups() const;
+
+    // opt-in lazy stage-protected eviction shielding (TOSH_MOE_CACHE_STAGE_PROT_PATH,
+    // disabled via TOSH_MOE_CACHE_STAGE_PROT_DISABLE=1). Zero-cost no-op when inactive.
+    void set_stage(const char * stage);
+    bool stage_prot_enabled() const;
 
 private:
     struct impl;

@@ -16,6 +16,18 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD Radeon Pro Vega II Duo (4x `gfx906` dies, 32 GiB HBM2 each = 128 GiB total), macOS Metal wave64 (`-ngl 99 -fa 1`).
 
+### Opt-In Lazy Stage-Protected `-cmoe` Eviction Shielding (`C15-A`, Default OFF)
+
+Adds an opt-in 9th `prot_class` LRU list with normalized-token-age linear-merge demotion to `llama_moe_cache` (`TOSH_MOE_CACHE_STAGE_PROT_PATH=<file>`, reversible via `TOSH_MOE_CACHE_STAGE_PROT_DISABLE=1`, driven by optional request `trace_stage` metadata; `0` overhead, `0` extra splits, and `0.00 MiB` VRAM delta when unset/disabled) plus unified `MOETRC02` routing traces (`TOSH_MOE_TRACE_V2`). Evaluated on `GLM-5.4-LoopAware-IQ2` (`-sm layer -ts 27,22,28,23 -cmoe --moe-cache-mib 79872`, `LLAMA_MOE_CACHE_DIRECT_IO=1`) + `mtp-GLM-5.4-Q3_K_S` (`n_max=3`) across 5 cooled alternating ABBA arms (`OFF_1 -> STAGE_1 -> GLOBAL_1 -> STAGE_2 -> OFF_2`, 9 unseen held-out agent requests / 288 tokens, train-only `.prot` tables, `peak <= 419.9 W / 49.0 C`):
+
+| Arm (`GLM-5.4` 4-die `-cmoe 78 GiB` + MTP3, 9 held-out reqs / 288 tok) | `ubatch <= 8` Hits / Misses | Live Uploaded MiB (vs `OFF`) | Total DIO Read MiB | Decode tok/s (Range) | ITL All p95 / Burst p50 (ms) | Greedy Parity |
+|---|---:|---:|---:|---:|---:|---|
+| `OFF` (`ClassLRU`, `DISABLE=1`, 2 arms) | `247,085 / 70,422` (`77.82%`) | `685,213.9` (baseline) | `2,022,408.9` | `1.112` (`[1.074, 1.149]`) | `2,580.2 / 1,731.1` | `288/288` (`100%`) |
+| `GLOBAL` (`__default__`, `rho=0.50`, 1 arm) | `249,252 / 68,255` (`78.50%`) | `663,789.6` (`-3.13%`) | `1,998,685.0` | `1.163` (`+4.63%`) | `2,452.4 / 1,658.1` | `288/288` (`100%`) |
+| **`STAGE` (lazy `rho=0.75` + `0.50` fallback, 2 arms)** | **`250,699 / 66,808` (`78.96%`)** | **`649,249.7` (`-5.25%` / `-35.12 GiB`)** | **`1,984,057.4` (`-37.45 GiB`)** | **`1.194` (`[1.193, 1.194]`, `+3.87%` vs `OFF_2`, `+2.62%` vs `GLOBAL`)** | **`2,414.2 / 1,621.7`** | **`288/288` (`100%`)** |
+
+*Verification: `test-c`, `test-server-component` (`91/91`, `568` assertions incl. `c15_trace_schema`), `test-moe-routing` (`0` failures), `tools.c15.test_c15` (`7/7`), GPU 3 `MTL_DEBUG_LAYER=1` (`0` warnings) `test-llama-archs` (`13/13` ON/DISABLE=1 + adversarial `NaN`/`4294967296` `.prot` rejection), `Inkling-2-Mini` `0`-diff live-vs-sim across `1024 MiB`, `256 MiB rho=1.0` (`9` live `prot_class` fallback evicts), `cpu_share=0.5`, and `-np 2` mixed-stage fallback + HTTP 400 validation + `100%` parity, Kill-the-Mutant (`>=` -> `<=` regressed `1,377 -> 1,366` hits, caught & reverted green), and full report in [docs/reports/C15_A_B_moe_stage_and_loop_residency.md](../docs/reports/C15_A_B_moe_stage_and_loop_residency.md).*
+
 ### Wave64 `F16` `LIGHTNING_INDEXER` (`lightning_indexer_w64.metal`, KDA-3 R6)
 
 Replaces the stock `amd_mm64_f16` `LIGHTNING_INDEXER` kernel (`DK=128`, `F16` K, `n_batch > 32 && ntg_mm64 >= 64`) on AMD wave64 with the KDA-3 R6 wave-owned XOR-swizzled kernel (`NK=64, NB=64, NT=256`, `32 KiB` LDS, `th_max=512`, `th_width=64`, post-`h=0` `simdgroup_barrier`, exact baseline FP32 FMA order) compiled lazily with per-pipeline `MTLMathModeSafe` (`1 ms` compile on first indexer use, `0 ms` on non-indexer models; reversible via `TOSH_LI_W64_DISABLE=1` and `TOSH_LI_W64_MATH_SAFE=0|1`):

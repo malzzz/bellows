@@ -5843,6 +5843,52 @@ private:
             }
         }
 
+        if (batch.view.size() > 0) {
+            int32_t n_prompt = 0;
+            int32_t n_non_prompt = 0;
+            const int first_slot = batch.tokens[off].id_slot;
+            bool same_slot = true;
+            for (int i = off, end = off + batch.view.size(); i < end; ++i) {
+                if (batch.tokens[i].is_prompt) {
+                    n_prompt++;
+                } else {
+                    n_non_prompt++;
+                }
+                if (batch.tokens[i].id_slot != first_slot) {
+                    same_slot = false;
+                }
+            }
+            const bool valid_first = first_slot >= 0 && first_slot < (int) slots.size();
+            const server_slot * s0 = valid_first ? &slots[first_slot] : nullptr;
+            const int64_t req_id = (s0 && s0->task && s0->task->params.trace_request >= 0) ? s0->task->params.trace_request : (s0 && s0->task ? (int64_t) s0->task->id : -1);
+            const int64_t sess_id = (s0 && s0->task) ? s0->task->params.trace_session : -1;
+            const std::string stage0 = (s0 && s0->task) ? s0->task->params.trace_stage : std::string();
+            bool same_stage = valid_first;
+            if (!same_slot && same_stage) {
+                for (int i = off, end = off + batch.view.size(); i < end; ++i) {
+                    const int id_slot = batch.tokens[i].id_slot;
+                    if (id_slot < 0 || id_slot >= (int) slots.size()) {
+                        same_stage = false;
+                        break;
+                    }
+                    const auto & si = slots[id_slot];
+                    const std::string st_i = si.task ? si.task->params.trace_stage : std::string();
+                    if (st_i != stage0) {
+                        same_stage = false;
+                        break;
+                    }
+                }
+            }
+            const char * stage = same_stage ? stage0.c_str() : "";
+            int32_t phase = 3;
+            if (n_prompt > 0 && n_non_prompt == 0) {
+                phase = 0;
+            } else if (n_prompt == 0 && n_non_prompt > 0) {
+                phase = (same_slot && n_non_prompt > 1) ? 2 : 1;
+            }
+            llama_moe_trace_set_context(ctx_tgt, req_id, sess_id, stage, phase);
+        }
+
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         const bool lab_time = lab_ctrl.enabled();
@@ -6059,6 +6105,12 @@ private:
             if (slot.s1_track_rng) {
                 slot.s1_last_rng_step += 1;
             }
+            {
+                const int64_t req_id = (slot.task && slot.task->params.trace_request >= 0) ? slot.task->params.trace_request : (slot.task ? (int64_t) slot.task->id : -1);
+                const int64_t sess_id = slot.task ? slot.task->params.trace_session : -1;
+                const char * stage = slot.task ? slot.task->params.trace_stage.c_str() : "";
+                llama_moe_trace_record_commit(slot.ctx_tgt, req_id, sess_id, stage, 0, 0, 1);
+            }
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
@@ -6208,6 +6260,11 @@ private:
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
+            int32_t trace_committed = 0;
+            const int64_t trace_req_id = (slot.task && slot.task->params.trace_request >= 0) ? slot.task->params.trace_request : (slot.task ? (int64_t) slot.task->id : -1);
+            const int64_t trace_sess_id = slot.task ? slot.task->params.trace_session : -1;
+            const std::string trace_stage = slot.task ? slot.task->params.trace_stage : std::string();
+
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -6221,11 +6278,13 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
+                trace_committed += 1;
                 if (slot.s1_track_rng) {
                     slot.s1_last_rng_step += 1;
                 }
 
                 if (!process_token(result, slot)) {
+                    llama_moe_trace_record_commit(slot.ctx_tgt, trace_req_id, trace_sess_id, trace_stage.c_str(), (int32_t) n_draft, (int32_t) n_accepted, trace_committed);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -6233,6 +6292,7 @@ private:
                     return;
                 }
             }
+            llama_moe_trace_record_commit(slot.ctx_tgt, trace_req_id, trace_sess_id, trace_stage.c_str(), (int32_t) n_draft, (int32_t) n_accepted, trace_committed);
 
             slot.print_timings_tg();
 

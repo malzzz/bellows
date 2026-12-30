@@ -2027,6 +2027,50 @@ static void test_server_state_envelope_s1(testing & t) {
     });
 }
 
+static void test_c15_trace_schema(testing & t) {
+    common_params base;
+    const std::vector<llama_logit_bias> logit_bias_eog;
+
+    t.test("valid trace_stage, trace_session, trace_request and null defaults", [&](testing & t) {
+        const json ok = {
+            { "trace_stage",   "code_edit" },
+            { "trace_session", 200 },
+            { "trace_request", 42 },
+        };
+        const task_params p = server_schema::eval_llama_cmpl_schema(nullptr, base, logit_bias_eog, ok);
+        t.assert_equal("trace_stage parsed", std::string("code_edit"), p.trace_stage);
+        t.assert_equal("trace_session parsed", (int64_t) 200, p.trace_session);
+        t.assert_equal("trace_request parsed", (int64_t) 42, p.trace_request);
+
+        const json nulls = {
+            { "trace_stage",   nullptr },
+            { "trace_session", nullptr },
+            { "trace_request", nullptr },
+        };
+        const task_params pn = server_schema::eval_llama_cmpl_schema(nullptr, base, logit_bias_eog, nulls);
+        t.assert_equal("null trace_stage defaults empty", std::string(""), pn.trace_stage);
+        t.assert_equal("null trace_session defaults -1", (int64_t) -1, pn.trace_session);
+        t.assert_equal("null trace_request defaults -1", (int64_t) -1, pn.trace_request);
+    });
+
+    t.test("reject invalid types and out-of-range ids", [&](testing & t) {
+        auto expect_throw = [&](const char * label, const json & bad) {
+            bool threw = false;
+            try {
+                (void) server_schema::eval_llama_cmpl_schema(nullptr, base, logit_bias_eog, bad);
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            t.assert_true(label, threw);
+        };
+        expect_throw("numeric trace_stage rejected", json{{ "trace_stage", 123 }});
+        expect_throw("array trace_stage rejected",   json{{ "trace_stage", json::array({"a"}) }});
+        expect_throw("trace_session < -1 rejected",  json{{ "trace_session", -2 }});
+        expect_throw("trace_request < -1 rejected",  json{{ "trace_request", -2 }});
+        expect_throw("string trace_request rejected", json{{ "trace_request", "abc" }});
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -2068,6 +2112,7 @@ int main(int argc, char ** argv) {
     t.test("responses_time_limit",            test_responses_time_limit);
     t.test("server_lab_l34",                  test_server_lab_l34);
     t.test("server_state_envelope_s1",        test_server_state_envelope_s1);
+    t.test("c15_trace_schema",                test_c15_trace_schema);
 
     return t.summary();
 }

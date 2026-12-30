@@ -87,6 +87,12 @@ struct task_params {
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
     int64_t s1_rng_step       = 0;  // opt-in S1 dist RNG draw-step alignment for per-step scheduler ticks
 
+    // opt-in C15 routing trace and stage-protected MoE cache metadata
+    // (no-op unless TOSH_MOE_TRACE_V2 or TOSH_MOE_CACHE_STAGE_PROT_PATH is set)
+    std::string trace_stage;
+    int64_t     trace_session = -1;
+    int64_t     trace_request = -1;
+
     int32_t n_keep    =  0; // number of tokens to keep from initial prompt
     int32_t n_discard =  0; // number of tokens after n_keep that may be discarded when shifting context, 0 defaults to half
     int32_t n_predict = -1; // new tokens to predict

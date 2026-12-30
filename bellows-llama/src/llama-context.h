@@ -16,6 +16,9 @@
 #include <array>
 #include <atomic>
 #include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <unordered_set>
 
@@ -319,6 +322,11 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // opt-in C15 MoE routing trace v2 and lazy stage-protected MoE cache hooks
+    // (no-op unless TOSH_MOE_TRACE_V2 or TOSH_MOE_CACHE_STAGE_PROT_PATH is set)
+    void moe_trace_set_context(int64_t req_id, int64_t session_id, const char * stage, int32_t phase);
+    void moe_trace_record_commit(int64_t req_id, int64_t session_id, const char * stage, int32_t n_draft, int32_t n_accepted, int32_t n_committed);
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -585,6 +593,50 @@ private:
         std::vector<int32_t> compact_buf;
     };
     std::unique_ptr<moe_trace_state> moe_trace;
+
+    // opt-in C15 unified MoE routing trace v2 (env: TOSH_MOE_TRACE_V2)
+    struct moe_trace_v2_layer {
+        int32_t  virt_layer               = 0;
+        int32_t  phys_layer               = 0;
+        int32_t  pass_idx                 = 0;
+        int32_t  n_passes                 = 0;
+        int32_t  is_moe                   = 0;
+        int32_t  dev_id                   = -1;
+        int32_t  cache_group_id           = -1;
+        int32_t  cache_group_slots        = 0;
+        int32_t  cache_group_n_zero       = 0;
+        int32_t  pad0                     = 0;
+        uint64_t expert_bytes             = 0;
+        uint64_t cache_group_align        = 0;
+        uint64_t cache_group_budget       = 0;
+        uint64_t cache_group_host_bytes   = 0;
+        uint64_t cache_group_weight_bytes = 0;
+    };
+
+    struct moe_trace_v2_state {
+        FILE *   fp             = nullptr;
+        bool     header_written = false;
+        uint64_t eval_seq       = 0;
+        int32_t  min_tok        = 1;
+        int64_t  cur_req_id     = -1;
+        int64_t  cur_session_id = -1;
+        uint32_t cur_stage_id   = 0;
+        int32_t  cur_phase      = -1;
+        bool     has_ext_meta   = false;
+        int32_t  cur_n_tokens   = 0;
+        int32_t  cur_n_outputs  = 0;
+        int32_t  cur_pos_min    = 0;
+        int32_t  cur_pos_max    = 0;
+        uint64_t cur_t_start_ns = 0;
+        std::mutex mtx;
+        std::vector<moe_trace_v2_layer> layers;
+        std::unordered_map<std::string, uint32_t> stage_ids;
+        std::vector<uint8_t> raw_buf;
+        std::vector<int32_t> compact_buf;
+
+        uint32_t intern_stage_locked(const char * stage);
+    };
+    std::unique_ptr<moe_trace_v2_state> moe_trace_v2;
 
     // true after the prism.hadamard coverage check passes on a reserved graph
 

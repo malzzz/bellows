@@ -26,6 +26,7 @@ static inline size_t tosh_dmoe_private_bytes(void) { return 0; }
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -36,6 +37,85 @@ static inline size_t tosh_dmoe_private_bytes(void) { return 0; }
 #include <string>
 #include <thread>
 #include <unordered_map>
+
+static inline uint64_t moe_trace_now_ns() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+uint32_t llama_context::moe_trace_v2_state::intern_stage_locked(const char * stage) {
+    if (stage == nullptr || stage[0] == '\0') {
+        return 0;
+    }
+    std::string key(stage);
+    auto it = stage_ids.find(key);
+    if (it != stage_ids.end()) {
+        return it->second;
+    }
+    const uint32_t id = (uint32_t) stage_ids.size() + 1;
+    stage_ids.emplace(key, id);
+    if (fp != nullptr) {
+        struct {
+            char     magic[8];
+            uint32_t stage_id;
+            uint32_t name_len;
+        } rec;
+        static_assert(sizeof(rec) == 16, "MT02STAG size mismatch");
+        memcpy(rec.magic, "MT02STAG", 8);
+        rec.stage_id = id;
+        rec.name_len = (uint32_t) key.size();
+        fwrite(&rec, sizeof(rec), 1, fp);
+        fwrite(key.data(), 1, key.size(), fp);
+        fflush(fp);
+    }
+    return id;
+}
+
+void llama_context::moe_trace_set_context(int64_t req_id, int64_t session_id, const char * stage, int32_t phase) {
+    if (moe_cache) {
+        moe_cache->set_stage(stage != nullptr ? stage : "");
+    }
+    if (!moe_trace_v2) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
+    moe_trace_v2->cur_req_id     = req_id;
+    moe_trace_v2->cur_session_id = session_id;
+    moe_trace_v2->cur_stage_id   = moe_trace_v2->intern_stage_locked(stage);
+    moe_trace_v2->cur_phase      = phase;
+    moe_trace_v2->has_ext_meta   = true;
+}
+
+void llama_context::moe_trace_record_commit(int64_t req_id, int64_t session_id, const char * stage, int32_t n_draft, int32_t n_accepted, int32_t n_committed) {
+    if (!moe_trace_v2 || !moe_trace_v2->fp) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
+    const uint32_t stage_id = moe_trace_v2->intern_stage_locked(stage);
+    struct {
+        char     magic[8];
+        uint64_t eval_seq;
+        uint64_t t_ns;
+        int64_t  req_id;
+        int64_t  session_id;
+        uint32_t stage_id;
+        int32_t  n_draft;
+        int32_t  n_accepted;
+        int32_t  n_committed;
+    } rec;
+    static_assert(sizeof(rec) == 56, "MT02CMIT size mismatch");
+    memcpy(rec.magic, "MT02CMIT", 8);
+    rec.eval_seq    = moe_trace_v2->eval_seq;
+    rec.t_ns        = moe_trace_now_ns();
+    rec.req_id      = req_id;
+    rec.session_id  = session_id;
+    rec.stage_id    = stage_id;
+    rec.n_draft     = n_draft;
+    rec.n_accepted  = n_accepted;
+    rec.n_committed = n_committed;
+    fwrite(&rec, sizeof(rec), 1, moe_trace_v2->fp);
+    fflush(moe_trace_v2->fp);
+}
 
 //
 // llama_context
@@ -355,6 +435,122 @@ llama_context::llama_context(
                         __func__, trace_path, moe_trace->min_tok, (int) moe_trace->all_projs);
             } else {
                 LLAMA_LOG_WARN("%s: failed to open TOSH_MOE_TRACE_DUMP path '%s' for writing\n", __func__, trace_path);
+            }
+        }
+    }
+
+    if (cparams.cb_eval == nullptr && !model.no_alloc()) {
+        const char * trace_v2_path = getenv("TOSH_MOE_TRACE_V2");
+        if (trace_v2_path != nullptr && trace_v2_path[0] != '\0') {
+            int32_t min_layers = 2;
+            if (const char * s = getenv("TOSH_MOE_TRACE_MIN_LAYERS")) {
+                min_layers = std::max(1, atoi(s));
+            }
+            int32_t n_moe_phys = 0;
+            const int n_phys = model.n_layer_physical();
+            for (int p = 0; p < n_phys && p < (int) model.layers.size(); ++p) {
+                if (model.layers[p].ffn_gate_exps != nullptr || model.layers[p].ffn_gate_up_exps != nullptr) {
+                    n_moe_phys++;
+                }
+            }
+            if (n_moe_phys >= min_layers) {
+                const bool append = getenv("TOSH_MOE_TRACE_V2_APPEND") != nullptr;
+                FILE * fp = fopen(trace_v2_path, append ? "ab" : "wb");
+                if (fp != nullptr) {
+                    moe_trace_v2 = std::make_unique<moe_trace_v2_state>();
+                    moe_trace_v2->fp = fp;
+                    if (const char * s = getenv("TOSH_MOE_TRACE_MIN_TOK")) {
+                        moe_trace_v2->min_tok = std::max(1, atoi(s));
+                    }
+                    cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+                        auto * st = static_cast<llama_context::moe_trace_v2_state *>(user_data);
+                        if (ask) {
+                            if (t->type != GGML_TYPE_I32 || t->nb[0] != sizeof(int32_t) || t->ne[1] < st->min_tok || t->ne[2] != 1 || t->ne[3] != 1) {
+                                return false;
+                            }
+                            if (strncmp(t->name, "ffn_moe_topk-", 13) != 0) {
+                                return false;
+                            }
+                            const char * p = t->name + 13;
+                            if (*p < '0' || *p > '9') {
+                                return false;
+                            }
+                            while (*p >= '0' && *p <= '9') {
+                                ++p;
+                            }
+                            return *p == '\0';
+                        }
+                        const int32_t virt_layer = atoi(t->name + 13);
+                        if (virt_layer < 0 || virt_layer >= (int32_t) st->layers.size()) {
+                            return true;
+                        }
+                        const int64_t ne20 = t->ne[0];
+                        const int64_t ne21 = t->ne[1];
+                        const size_t  nb21 = t->nb[1];
+                        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+                        if (ne20 <= 0 || ne21 <= 0 || buf == nullptr || t->data == nullptr || nb21 < (size_t) ne20 * sizeof(int32_t)) {
+                            return true;
+                        }
+                        const size_t span = (size_t) (ne21 - 1) * nb21 + (size_t) ne20 * sizeof(int32_t);
+                        if (span > ggml_nbytes(t)) {
+                            return true;
+                        }
+                        st->raw_buf.resize(span);
+                        ggml_backend_tensor_get(t, st->raw_buf.data(), 0, span);
+                        st->compact_buf.resize((size_t) ne20 * (size_t) ne21);
+                        for (int64_t r = 0; r < ne21; ++r) {
+                            memcpy(st->compact_buf.data() + (size_t) r * (size_t) ne20,
+                                   st->raw_buf.data() + (size_t) r * nb21,
+                                   (size_t) ne20 * sizeof(int32_t));
+                        }
+                        const auto & lm = st->layers[virt_layer];
+                        struct {
+                            char     magic[8];
+                            uint64_t eval_seq;
+                            uint64_t t_ns;
+                            int64_t  req_id;
+                            int64_t  session_id;
+                            uint32_t stage_id;
+                            int32_t  phase;
+                            int32_t  virt_layer;
+                            int32_t  phys_layer;
+                            int32_t  pass_idx;
+                            int32_t  n_expert_used;
+                            int32_t  n_tokens;
+                            int32_t  pos_min;
+                            int32_t  pos_max;
+                            int32_t  pad0;
+                            uint64_t expert_bytes;
+                        } rec;
+                        static_assert(sizeof(rec) == 88, "MT02ROUT size mismatch");
+                        std::lock_guard<std::mutex> lk(st->mtx);
+                        memcpy(rec.magic, "MT02ROUT", 8);
+                        rec.eval_seq      = st->eval_seq;
+                        rec.t_ns          = moe_trace_now_ns();
+                        rec.req_id        = st->cur_req_id;
+                        rec.session_id    = st->cur_session_id;
+                        rec.stage_id      = st->cur_stage_id;
+                        rec.phase         = st->cur_phase;
+                        rec.virt_layer    = lm.virt_layer;
+                        rec.phys_layer    = lm.phys_layer;
+                        rec.pass_idx      = lm.pass_idx;
+                        rec.n_expert_used = (int32_t) ne20;
+                        rec.n_tokens      = (int32_t) ne21;
+                        rec.pos_min       = st->cur_pos_min;
+                        rec.pos_max       = st->cur_pos_max;
+                        rec.pad0          = 0;
+                        rec.expert_bytes  = lm.expert_bytes;
+                        fwrite(&rec, sizeof(rec), 1, st->fp);
+                        fwrite(st->compact_buf.data(), sizeof(int32_t), st->compact_buf.size(), st->fp);
+                        fflush(st->fp);
+                        return true;
+                    };
+                    cparams.cb_eval_user_data = moe_trace_v2.get();
+                    LLAMA_LOG_INFO("%s: MoE routing trace v2 capture enabled -> %s (min_tok=%d, n_moe_phys=%d)\n",
+                            __func__, trace_v2_path, moe_trace_v2->min_tok, n_moe_phys);
+                } else {
+                    LLAMA_LOG_WARN("%s: failed to open TOSH_MOE_TRACE_V2 path '%s' for writing\n", __func__, trace_v2_path);
+                }
             }
         }
     }
@@ -812,6 +1008,112 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        if (moe_trace_v2 && moe_trace_v2->fp && !moe_trace_v2->header_written) {
+            std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
+            const int n_virt = (int) model.layers.size();
+            const int n_phys = model.n_layer_physical();
+            std::vector<ggml_backend_dev_t> gpu_devs;
+            for (ggml_backend_t b : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(b);
+                const auto dtype = ggml_backend_dev_type(dev);
+                if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    gpu_devs.push_back(dev);
+                }
+            }
+            std::vector<int32_t> pass_count(std::max(1, n_phys), 0);
+            std::vector<int32_t> pass_idx_of(n_virt, 0);
+            for (int il = 0; il < n_virt; ++il) {
+                const int phys = model.layer_physical(il);
+                if (phys >= 0 && phys < (int) pass_count.size()) {
+                    pass_idx_of[il] = pass_count[phys]++;
+                }
+            }
+            moe_trace_v2->layers.resize(n_virt);
+            for (int il = 0; il < n_virt; ++il) {
+                auto & lm = moe_trace_v2->layers[il];
+                const int phys = model.layer_physical(il);
+                lm.virt_layer = il;
+                lm.phys_layer = phys;
+                lm.pass_idx   = pass_idx_of[il];
+                lm.n_passes   = (phys >= 0 && phys < (int) pass_count.size()) ? pass_count[phys] : 1;
+                const auto & pl = model.layers[phys >= 0 && phys < n_virt ? phys : il];
+                uint64_t eb = 0;
+                bool has_moe = false;
+                for (ggml_tensor * w : { pl.ffn_gate_up_exps, pl.ffn_gate_exps, pl.ffn_up_exps, pl.ffn_down_exps }) {
+                    if (w != nullptr) {
+                        has_moe = true;
+                        eb += (uint64_t) w->nb[2];
+                        for (const ggml_tensor * sc : { model.w_scales.get(w), model.w_scales.get_input(w) }) {
+                            if (sc != nullptr && ggml_nelements(sc) > 1 && w->ne[2] > 0) {
+                                eb += (uint64_t) (ggml_nelements(sc) / w->ne[2]) * sizeof(float);
+                            }
+                        }
+                    }
+                }
+                lm.is_moe       = has_moe ? 1 : 0;
+                lm.expert_bytes = eb;
+                ggml_backend_dev_t ldev = model.dev_layer(phys >= 0 ? phys : il);
+                lm.dev_id = -1;
+                for (size_t id = 0; id < gpu_devs.size(); ++id) {
+                    if (gpu_devs[id] == ldev) {
+                        lm.dev_id = (int32_t) id;
+                        break;
+                    }
+                }
+                if (moe_cache) {
+                    const auto ci = moe_cache->get_layer_info(il);
+                    if (ci.group_id >= 0) {
+                        lm.cache_group_id           = ci.group_id;
+                        lm.dev_id                   = ci.dev_id;
+                        lm.cache_group_slots        = ci.n_slots;
+                        lm.cache_group_n_zero       = ci.n_zero;
+                        lm.cache_group_align        = ci.alignment;
+                        lm.cache_group_budget       = ci.budget;
+                        lm.cache_group_host_bytes   = ci.host_bytes;
+                        lm.cache_group_weight_bytes = ci.weight_bytes;
+                        if (ci.expert_bytes > 0) {
+                            lm.expert_bytes = ci.expert_bytes;
+                        }
+                    }
+                }
+            }
+
+            const std::string arch_str = model.arch_name();
+            struct {
+                char     magic[8];
+                uint32_t version;
+                uint32_t arch_len;
+                uint32_t n_layer_virt;
+                uint32_t n_layer_phys;
+                uint32_t n_expert;
+                uint32_t n_expert_used;
+                uint64_t moe_cache_budget_bytes;
+                float    moe_cache_cpu_share;
+                uint32_t n_groups;
+            } hdr;
+            static_assert(sizeof(hdr) == 48, "MT02HDR0 size mismatch");
+            static_assert(sizeof(moe_trace_v2_layer) == 80, "mt02_layer_info size mismatch");
+            memcpy(hdr.magic, "MT02HDR0", 8);
+            hdr.version                = 2;
+            hdr.arch_len               = (uint32_t) arch_str.size();
+            hdr.n_layer_virt           = (uint32_t) n_virt;
+            hdr.n_layer_phys           = (uint32_t) n_phys;
+            hdr.n_expert               = model.hparams.n_expert;
+            hdr.n_expert_used          = model.hparams.n_expert_used_max();
+            hdr.moe_cache_budget_bytes = (uint64_t) cparams.moe_cache_size;
+            hdr.moe_cache_cpu_share    = cparams.moe_cache_cpu_share;
+            hdr.n_groups               = moe_cache ? moe_cache->n_groups() : 0;
+            fwrite(&hdr, sizeof(hdr), 1, moe_trace_v2->fp);
+            fwrite(arch_str.data(), 1, arch_str.size(), moe_trace_v2->fp);
+            fwrite(moe_trace_v2->layers.data(), sizeof(moe_trace_v2_layer), moe_trace_v2->layers.size(), moe_trace_v2->fp);
+            if (const char * env_stage = getenv("TOSH_MOE_TRACE_STAGE"); env_stage != nullptr && env_stage[0] != '\0') {
+                moe_trace_v2->cur_stage_id = moe_trace_v2->intern_stage_locked(env_stage);
+                moe_trace_v2->cur_req_id   = 0;
+            }
+            fflush(moe_trace_v2->fp);
+            moe_trace_v2->header_written = true;
+        }
+
         sched_reserve();
 
         // an automatic expert arena takes what the card has left once this context is sized
@@ -858,6 +1160,15 @@ llama_context::~llama_context() {
     if (moe_trace && moe_trace->fp) {
         fclose(moe_trace->fp);
         moe_trace->fp = nullptr;
+    }
+
+    if (moe_trace_v2) {
+        std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
+        if (moe_trace_v2->fp) {
+            fflush(moe_trace_v2->fp);
+            fclose(moe_trace_v2->fp);
+            moe_trace_v2->fp = nullptr;
+        }
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -2618,6 +2929,29 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    if (moe_trace_v2) {
+        std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
+        moe_trace_v2->cur_n_tokens  = (int32_t) ubatch.n_tokens;
+        moe_trace_v2->cur_n_outputs = (int32_t) this->n_outputs;
+        if (ubatch.pos != nullptr && ubatch.n_tokens > 0) {
+            int32_t pmin = ubatch.pos[0];
+            int32_t pmax = ubatch.pos[0];
+            for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+                pmin = std::min(pmin, (int32_t) ubatch.pos[i]);
+                pmax = std::max(pmax, (int32_t) ubatch.pos[i]);
+            }
+            moe_trace_v2->cur_pos_min = pmin;
+            moe_trace_v2->cur_pos_max = pmax;
+        } else {
+            moe_trace_v2->cur_pos_min = 0;
+            moe_trace_v2->cur_pos_max = 0;
+        }
+        if (!moe_trace_v2->has_ext_meta) {
+            moe_trace_v2->cur_phase = ubatch.n_tokens == 1 ? 1 :
+                ((int32_t) this->n_outputs == (int32_t) ubatch.n_tokens && ubatch.n_tokens <= 8 ? 2 : 0);
+        }
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -4129,9 +4463,50 @@ ggml_status llama_context::graph_compute(
         moe_trace->eval_seq++;
     }
 
+    if (moe_trace_v2) {
+        std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
+        moe_trace_v2->eval_seq++;
+        moe_trace_v2->cur_t_start_ns = moe_trace_now_ns();
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (moe_trace_v2 && moe_trace_v2->fp) {
+        ggml_backend_sched_synchronize(sched.get());
+        const uint64_t t_end = moe_trace_now_ns();
+        std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
+        struct {
+            char     magic[8];
+            uint64_t eval_seq;
+            uint64_t t_start_ns;
+            uint64_t t_end_ns;
+            int64_t  req_id;
+            int64_t  session_id;
+            uint32_t stage_id;
+            int32_t  phase;
+            int32_t  n_tokens;
+            int32_t  n_outputs;
+            int32_t  pos_min;
+            int32_t  pos_max;
+        } rec;
+        static_assert(sizeof(rec) == 72, "MT02STEP size mismatch");
+        memcpy(rec.magic, "MT02STEP", 8);
+        rec.eval_seq   = moe_trace_v2->eval_seq;
+        rec.t_start_ns = moe_trace_v2->cur_t_start_ns;
+        rec.t_end_ns   = t_end;
+        rec.req_id     = moe_trace_v2->cur_req_id;
+        rec.session_id = moe_trace_v2->cur_session_id;
+        rec.stage_id   = moe_trace_v2->cur_stage_id;
+        rec.phase      = moe_trace_v2->cur_phase;
+        rec.n_tokens   = moe_trace_v2->cur_n_tokens;
+        rec.n_outputs  = moe_trace_v2->cur_n_outputs;
+        rec.pos_min    = moe_trace_v2->cur_pos_min;
+        rec.pos_max    = moe_trace_v2->cur_pos_max;
+        fwrite(&rec, sizeof(rec), 1, moe_trace_v2->fp);
+        fflush(moe_trace_v2->fp);
     }
 
     // stop polling while the other backends wrap up
@@ -6576,4 +6951,28 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_moe_trace_set_context(
+        struct llama_context * ctx,
+        int64_t                req_id,
+        int64_t                session_id,
+        const char           * stage,
+        int32_t                phase) {
+    if (ctx != nullptr) {
+        ctx->moe_trace_set_context(req_id, session_id, stage, phase);
+    }
+}
+
+void llama_moe_trace_record_commit(
+        struct llama_context * ctx,
+        int64_t                req_id,
+        int64_t                session_id,
+        const char           * stage,
+        int32_t                n_draft,
+        int32_t                n_accepted,
+        int32_t                n_committed) {
+    if (ctx != nullptr) {
+        ctx->moe_trace_record_commit(req_id, session_id, stage, n_draft, n_accepted, n_committed);
+    }
 }

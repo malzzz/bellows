@@ -47,6 +47,20 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(0, 16 * 1024 * 1024)
         ->set_desc("Optional S1 dist RNG draw-step alignment for resumed or per-step scheduled completions"));
 
+    add((new field_str("trace_stage"))
+        ->set_desc("Optional workflow stage label for opt-in C15 MoE routing traces and stage-protected MoE caching")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.trace_stage = data.at("trace_stage").get<std::string>();
+        }));
+
+    add((new field_num("trace_session", params.trace_session))
+        ->set_hard_limits(-1, std::numeric_limits<int64_t>::max())
+        ->set_desc("Optional session identifier for opt-in C15 MoE routing traces"));
+
+    add((new field_num("trace_request", params.trace_request))
+        ->set_hard_limits(-1, std::numeric_limits<int64_t>::max())
+        ->set_desc("Optional request identifier for opt-in C15 MoE routing traces"));
+
     add((new field_num("n_predict", params.n_predict))
         ->set_hard_limits(-1, INT32_MAX)
         ->add_alias("max_completion_tokens")
