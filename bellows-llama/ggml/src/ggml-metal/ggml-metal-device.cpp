@@ -1624,6 +1624,42 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext_w64(g
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext_q5k_w64(ggml_metal_library_t lib, const ggml_tensor * op, int r1ptg, bool w4r8) {
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+
+    const int16_t r2 = (int16_t) (ne12 / ne02);
+    const int16_t r3 = (int16_t) (ne13 / ne03);
+    const bool align = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->needs_aligned_loads;
+
+    char base[256];
+    char name[256];
+    snprintf(base, sizeof(base), w4r8 ? "kernel_mul_mv_ext_q5_K_f32_w4r8_r1_%d_w64"
+                                      : "kernel_mul_mv_ext_q5_K_f32_ir0_4_r1_%d_w64", r1ptg);
+    snprintf(name, sizeof(name), "%s_ne12=%d_r2=%d_r3=%d_al=%d", base, ne12, r2, r3, align);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) ne12, FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, align,          FC_MUL_MV + 8);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = w4r8 ? 8 : 4;
+    res.nr1  = r1ptg;
+    res.nsg  = w4r8 ? 4 : 1;
+    res.smem = 0;
+
+    return res;
+}
+
 // threadgroups needed to fill the GPU
 // TODO: dedup
 static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;

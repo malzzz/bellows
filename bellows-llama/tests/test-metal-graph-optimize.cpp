@@ -8865,20 +8865,21 @@ static int run_iq_q5k_w64_cases() {
     int failures = 0;
     int passed   = 0;
 
-    auto check_mm = [&](const char * name, ggml_type t, int64_t k, int64_t m, int64_t n, int64_t ne12 = 1) {
+    auto check_mm = [&](const char * name, ggml_type t, int64_t k, int64_t m, int64_t n,
+                        int64_t ne12 = 1, int64_t ne02 = 1, int64_t ne13 = 1, int64_t ne03 = 1) {
         std::vector<uint8_t> aq;
         std::vector<float> adq;
-        make_quant_and_ref(t, m, k, (uint32_t) (101 + k + m * 7 + n * 19 + (int) t), aq, adq);
+        make_quant_and_ref(t, m * ne02 * ne03, k, (uint32_t) (101 + k + m * 7 + n * 19 + ne02 * 23 + ne03 * 31 + (int) t), aq, adq);
 
-        uint32_t st = (uint32_t) (777 + k + m + n * 13 + ne12);
-        std::vector<float> bf((size_t) (k * n * ne12));
+        uint32_t st = (uint32_t) (777 + k + m + n * 13 + ne12 + ne13 * 41);
+        std::vector<float> bf((size_t) (k * n * ne12 * ne13));
         for (float & v : bf) {
             v = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
         }
 
         ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, t, k, m);
-        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, ne12);
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, t, k, m, ne02, ne03);
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, n, ne12, ne13);
         ggml_tensor * out = ggml_mul_mat(ctx, a, b);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
         ggml_backend_tensor_set(a, aq.data(), 0, aq.size());
@@ -8895,25 +8896,32 @@ static int run_iq_q5k_w64_cases() {
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
 
+        const int64_t r2 = ne12 / ne02;
+        const int64_t r3 = ne13 / ne03;
         double sse = 0.0, ssq = 0.0;
         bool finite = true;
-        for (int64_t i2 = 0; i2 < ne12 && finite; ++i2) {
-            for (int64_t c = 0; c < n && finite; ++c) {
-                const float * bp = bf.data() + (size_t) (i2 * n + c) * k;
-                for (int64_t r = 0; r < m; ++r) {
-                    const float * ap = adq.data() + (size_t) r * k;
-                    double ref = 0.0;
-                    for (int64_t kk = 0; kk < k; ++kk) {
-                        ref += (double) ap[kk] * (double) bp[kk];
+        for (int64_t i3 = 0; i3 < ne13 && finite; ++i3) {
+            const int64_t i03 = i3 / r3;
+            for (int64_t i2 = 0; i2 < ne12 && finite; ++i2) {
+                const int64_t i02 = i2 / r2;
+                const int64_t im  = i3 * ne12 + i2;
+                for (int64_t c = 0; c < n && finite; ++c) {
+                    const float * bp = bf.data() + (size_t) (im * n + c) * k;
+                    for (int64_t r = 0; r < m; ++r) {
+                        const float * ap = adq.data() + (size_t) (((i03 * ne02 + i02) * m + r) * k);
+                        double ref = 0.0;
+                        for (int64_t kk = 0; kk < k; ++kk) {
+                            ref += (double) ap[kk] * (double) bp[kk];
+                        }
+                        const float gv = got[(size_t) ((im * n + c) * m + r)];
+                        if (!std::isfinite(gv)) {
+                            finite = false;
+                            break;
+                        }
+                        const double d = (double) gv - ref;
+                        sse += d * d;
+                        ssq += ref * ref;
                     }
-                    const float gv = got[(size_t) ((i2 * n + c) * m + r)];
-                    if (!std::isfinite(gv)) {
-                        finite = false;
-                        break;
-                    }
-                    const double d = (double) gv - ref;
-                    sse += d * d;
-                    ssq += ref * ref;
                 }
             }
         }
@@ -9053,10 +9061,22 @@ static int run_iq_q5k_w64_cases() {
     check_mm("q5k_fw16r1",   GGML_TYPE_Q5_K, 1024, 17,   1);
     check_mm("q5k_fw16r2",   GGML_TYPE_Q5_K, 1024, 513,  1);
     check_mm("q5k_fw16r4",   GGML_TYPE_Q5_K, 1024, 2049, 1);
-    check_mm("q5k_ext_sw16", GGML_TYPE_Q5_K, 512,  513,  5);
-    check_mm("q5k_ext_r0_2", GGML_TYPE_Q5_K, 1024, 257,  2, 4);
-    check_mm("q5k_ext_r0_4", GGML_TYPE_Q5_K, 1280, 1025, 5);
-    check_mm("q5k_ext_r0_8", GGML_TYPE_Q5_K, 1024, 4097, 7);
+    check_mm("q5k_ext_sw16",        GGML_TYPE_Q5_K, 512,  513,  5);
+    check_mm("q5k_ext_r0_2",        GGML_TYPE_Q5_K, 1024, 257,  2, 4);
+    check_mm("q5k_ext_r0_4",        GGML_TYPE_Q5_K, 1280, 1025, 5);
+    check_mm("q5k_ext_r0_8",          GGML_TYPE_Q5_K, 1024, 4097, 7);
+    check_mm("q5k_ext_ir0_4_b7_n3071",GGML_TYPE_Q5_K, 768,  3071, 7);
+    check_mm("q5k_ext_ir0_4_b8",      GGML_TYPE_Q5_K, 1024, 2049, 8);
+    check_mm("q5k_ext_w4r8_b7_n3072", GGML_TYPE_Q5_K, 768,  3072, 7);
+    check_mm("q5k_ext_w4r8_b7",       GGML_TYPE_Q5_K, 4096, 8193, 7);
+    check_mm("q5k_ext_w4r8_b7_k8k",   GGML_TYPE_Q5_K, 8192, 4097, 7);
+    check_mm("q5k_ext_w4r8_b8",       GGML_TYPE_Q5_K, 1024, 3073, 8);
+    check_mm("q5k_ext_w4r8_b8_n3079", GGML_TYPE_Q5_K, 1280, 3079, 8);
+    check_mm("q5k_ext_w4r8_b8_bc",    GGML_TYPE_Q5_K, 1024, 3073, 8, 3);
+    check_mm("q5k_ext_w4r8_b7_4d",    GGML_TYPE_Q5_K, 768,  3079, 7, 4, 2, 4, 2);
+    check_mm("q5k_ext_w4r8_b13",      GGML_TYPE_Q5_K, 8192, 4097, 13);
+    check_mm("q5k_ext_w4r8_b15",      GGML_TYPE_Q5_K, 1024, 3073, 15);
+    check_mm("q5k_ext_w4r8_b19",      GGML_TYPE_Q5_K, 1280, 3075, 19);
 
     std::printf("IQ1_S/IQ2_XXS/Q5_K w64 cases       : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
     ggml_backend_free(gpu);

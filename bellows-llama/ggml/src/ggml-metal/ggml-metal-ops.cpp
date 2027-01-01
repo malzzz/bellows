@@ -7264,6 +7264,14 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 }
             }
 
+            static const bool ext_q5k_w4r8_disable = ggml_metal_env_bool("TOSH_EXT_Q5K_W4R8_DISABLE", false);
+            static const bool ext_q5k_w4r8_debug   = ggml_metal_env_bool("TOSH_EXT_Q5K_W4R8_DEBUG",   false);
+            static std::atomic<int64_t> g_ext_q5k_w4r8_hits { 0 };
+            static std::atomic<int64_t> g_ext_q5k_ir04_hits { 0 };
+
+            const bool use_q5k_opt  = !ext_q5k_w4r8_disable && tsrc0 == GGML_TYPE_Q5_K && !use_sw16 && r1ptg >= 7;
+            const bool use_q5k_w4r8 = use_q5k_opt && ne01 >= 3072;
+
             int nr0 = 4;
             if (use_sw16) {
                 nr0 = 4;
@@ -7274,12 +7282,43 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                     nr0 = 8;
                 }
             } else if (tsrc0 == GGML_TYPE_Q5_K && r1ptg >= 7 && ne01 >= 4096) {
-                nr0 = 8;
+                // Single-wave r0_8 spills VGPRs on gfx906 at r1ptg=7..8; default uses w4r8 or ir0_4 fallback.
+                nr0 = ext_q5k_w4r8_disable ? 8 : 4;
             } else if (tsrc0 == GGML_TYPE_Q4_K && r1ptg >= 5 && r1ptg <= 6 && ne01 >= 2048) {
                 nr0 = 8;
             }
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_w64(lib, op, nr0, r1ptg, use_sw16);
+            ggml_metal_pipeline_with_params pipeline {};
+            if (use_q5k_w4r8) {
+                pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_q5k_w64(lib, op, r1ptg, true);
+                if (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 64 * pipeline.nsg) {
+                    pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_q5k_w64(lib, op, r1ptg, false);
+                    if (!pipeline.pipeline) {
+                        pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_w64(lib, op, nr0, r1ptg, use_sw16);
+                    }
+                } else {
+                    const int64_t hit = g_ext_q5k_w4r8_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (ext_q5k_w4r8_debug && (hit <= 8 || (hit & 255) == 0)) {
+                        fprintf(stderr, "EXT_Q5K_W4R8 hit=%lld r1=%d ne00=%d ne01=%d ne11=%d th_max=%d\n",
+                                (long long) hit, r1ptg, ne00, ne01, ne11,
+                                ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+                    }
+                }
+            } else if (use_q5k_opt && nr0 == 4) {
+                pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_q5k_w64(lib, op, r1ptg, false);
+                if (!pipeline.pipeline) {
+                    pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_w64(lib, op, nr0, r1ptg, use_sw16);
+                } else {
+                    const int64_t hit = g_ext_q5k_ir04_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (ext_q5k_w4r8_debug && (hit <= 8 || (hit & 255) == 0)) {
+                        fprintf(stderr, "EXT_Q5K_IR04 hit=%lld r1=%d ne00=%d ne01=%d ne11=%d th_max=%d\n",
+                                (long long) hit, r1ptg, ne00, ne01, ne11,
+                                ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+                    }
+                }
+            } else {
+                pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_w64(lib, op, nr0, r1ptg, use_sw16);
+            }
 
             ggml_metal_kargs_mul_mv_ext args = {
                 /*.ne00  =*/ ne00,
@@ -7310,7 +7349,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
             ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + r0ptg - 1) / r0ptg, (ne11 + r1ptg - 1) / r1ptg, ne12 * ne13, 64, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + r0ptg - 1) / r0ptg, (ne11 + r1ptg - 1) / r1ptg, ne12 * ne13, 64, pipeline.nsg, 1);
 
             return 1;
         }
