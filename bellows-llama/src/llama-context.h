@@ -500,8 +500,9 @@ private:
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different
-    int32_t n_reallocs_same = 0;
-    int32_t n_reallocs_diff = 0;
+    int32_t n_reallocs_same    = 0;
+    int32_t n_reallocs_diff    = 0;
+    int32_t n_reallocs_backend = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -668,4 +669,23 @@ private:
 
     // C15-C monotonic generation tag published after each completed partition resize
     uint64_t c15c_lease_gen = 0;
+
+    // opt-in C15-E per-projection placement, residency, and split telemetry (env: TOSH_C15E_TRACE)
+    struct c15e_trace_state {
+        FILE *               fp       = nullptr;
+        uint64_t             eval_seq = 0;
+        bool                 dump_ids = false;
+        std::vector<int32_t> pass_idx_of;
+        std::mutex           mtx;
+
+        ~c15e_trace_state() {
+            if (fp != nullptr) {
+                fflush(fp);
+                fclose(fp);
+                fp = nullptr;
+            }
+        }
+    };
+    std::unique_ptr<c15e_trace_state> c15e_trace;
+    static void c15e_on_slot_event(const llama_moe_cache_slot_event & ev, void * user_data);
 };

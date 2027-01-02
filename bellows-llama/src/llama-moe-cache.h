@@ -73,6 +73,46 @@ struct llama_moe_cache_die_stats {
     uint64_t step_sync_us          = 0;
 };
 
+struct llama_moe_cache_proj_audit {
+    int32_t  phys_il                = -1;
+    int32_t  owner_dev_id           = -1;
+    int32_t  exec_dev_id            = -1;
+    int32_t  proj_idx               = -1;
+    int32_t  group_id               = -1;
+    int32_t  group_n_slots          = 0;
+    int32_t  group_n_filled         = 0;
+    int32_t  n_unique_ids           = 0;
+    int32_t  local_hits             = 0;
+    int32_t  remote_resident_misses = 0;
+    int32_t  cold_misses            = 0;
+    uint64_t expert_bytes           = 0;
+};
+
+struct llama_moe_cache_slot_event {
+    int32_t         virt_il       = -1;
+    int32_t         phys_il       = -1;
+    int32_t         pass_idx      = 0;
+    int32_t         owner_dev_id  = -1;
+    int32_t         exec_dev_id   = -1;
+    int32_t         group_id      = -1;
+    int32_t         group_n_slots = 0;
+    int32_t         n_tokens      = 0;
+    int32_t         n_unique_ids  = 0;
+    int32_t         local_hits    = 0;
+    int32_t         cold_misses   = 0;
+    int32_t         cpu_misses    = 0;
+    uint64_t        upload_bytes  = 0;
+    uint64_t        dio_bytes     = 0;
+    uint64_t        mmap_bytes    = 0;
+    uint64_t        ids_sync_us   = 0;
+    uint64_t        reload_us     = 0;
+    uint64_t        total_us      = 0;
+    const int32_t * uniq_ids      = nullptr;
+    size_t          n_uniq_ids    = 0;
+};
+
+using llama_moe_cache_slot_cb_t = void (*)(const llama_moe_cache_slot_event & ev, void * user_data);
+
 // keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
@@ -147,6 +187,13 @@ public:
     bool     elastic_enabled() const;
     uint32_t n_devices() const;
     bool     resize_budgets(const std::vector<size_t> & per_die_bytes, bool preserve_hot, resize_stats * out = nullptr, uint64_t min_free_vram_bytes = 0);
+
+    // opt-in C15-E large-batch owner prefill hint (TOSH_C15E_OWNER_PREFILL=1,
+    // disabled via TOSH_C15E_OWNER_PREFILL_DISABLE=1) and read-only audit helpers
+    bool                       owner_prefill_enabled() const;
+    ggml_backend_t             get_owner_prefill_backend(const ggml_tensor * w, int32_t il) const;
+    llama_moe_cache_proj_audit audit_large_proj(ggml_backend_t exec_backend, const ggml_tensor * w, const std::vector<bool> & used) const;
+    void                       set_c15e_slot_callback(llama_moe_cache_slot_cb_t cb, void * user_data);
 
 private:
     struct impl;

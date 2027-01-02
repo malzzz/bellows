@@ -1008,6 +1008,46 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        if (moe_cache && moe_cache->n_groups() > 0 && !model.no_alloc()) {
+            const char * c15e_path = getenv("TOSH_C15E_TRACE");
+            const char * c15e_dis  = getenv("TOSH_C15E_TRACE_DISABLE");
+            if (c15e_path != nullptr && c15e_path[0] != '\0' && (c15e_dis == nullptr || atoi(c15e_dis) == 0)) {
+                FILE * fp = fopen(c15e_path, "w");
+                if (fp != nullptr) {
+                    c15e_trace = std::make_unique<c15e_trace_state>();
+                    c15e_trace->fp = fp;
+                    const char * ids_env = getenv("TOSH_C15E_TRACE_IDS");
+                    c15e_trace->dump_ids = ids_env != nullptr && atoi(ids_env) != 0;
+                    const int n_virt = (int) model.layers.size();
+                    const int n_phys = std::max(1, model.n_layer_physical());
+                    std::vector<int32_t> pcnt(n_phys, 0);
+                    c15e_trace->pass_idx_of.assign(n_virt, 0);
+                    for (int il = 0; il < n_virt; ++il) {
+                        const int phys = model.layer_physical(il);
+                        if (phys >= 0 && phys < n_phys) {
+                            c15e_trace->pass_idx_of[il] = pcnt[phys]++;
+                        }
+                    }
+                    moe_cache->set_c15e_slot_callback(c15e_on_slot_event, this);
+
+                    fprintf(fp, "{\"type\":\"header\",\"owner_prefill\":%s,\"n_layers\":%zu,\"n_phys\":%d,\"n_expert\":%u,\"n_expert_used\":%u,\"n_groups\":%u,\"backends\":[",
+                            moe_cache->owner_prefill_enabled() ? "true" : "false",
+                            model.layers.size(), model.n_layer_physical(),
+                            model.hparams.n_expert, model.hparams.n_expert_used_max(),
+                            moe_cache->n_groups());
+                    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                        fprintf(fp, "%s\"%s\"", i > 0 ? "," : "", ggml_backend_name(backend_ptrs[i]));
+                    }
+                    fprintf(fp, "]}\n");
+                    fflush(fp);
+                    LLAMA_LOG_INFO("%s: C15-E trace enabled -> %s (dump_ids=%d, owner_prefill=%d)\n",
+                            __func__, c15e_path, (int) c15e_trace->dump_ids, (int) moe_cache->owner_prefill_enabled());
+                } else {
+                    LLAMA_LOG_WARN("%s: failed to open TOSH_C15E_TRACE '%s'\n", __func__, c15e_path);
+                }
+            }
+        }
+
         if (moe_trace_v2 && moe_trace_v2->fp && !moe_trace_v2->header_written) {
             std::lock_guard<std::mutex> lk(moe_trace_v2->mtx);
             const int n_virt = (int) model.layers.size();
@@ -1160,6 +1200,19 @@ llama_context::~llama_context() {
     if (moe_trace && moe_trace->fp) {
         fclose(moe_trace->fp);
         moe_trace->fp = nullptr;
+    }
+
+    if (moe_cache) {
+        moe_cache->set_c15e_slot_callback(nullptr, nullptr);
+    }
+
+    if (c15e_trace) {
+        std::lock_guard<std::mutex> lk(c15e_trace->mtx);
+        if (c15e_trace->fp) {
+            fflush(c15e_trace->fp);
+            fclose(c15e_trace->fp);
+            c15e_trace->fp = nullptr;
+        }
     }
 
     if (moe_trace_v2) {
@@ -4416,12 +4469,13 @@ llm_graph_params llama_context::graph_params(
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
     // reallocating after the backend assignments changed is expected, trace only the unexpected ones
     if (backend_ids_changed) {
+        lctx->n_reallocs_backend++;
         return;
     }
-
-    auto * lctx = static_cast<llama_context *>(user_data);
 
     if (graph_size_changed) {
         lctx->n_reallocs_diff++;
@@ -4432,6 +4486,36 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
     LLAMA_LOG_INFO("%s: graph reallocation: nodes = %d (changed = %d), splits = %d, n_same = %d, n_diff = %d\n",
             __func__, ggml_graph_n_nodes(gf), graph_size_changed, ggml_backend_sched_get_n_splits(sched),
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
+}
+
+void llama_context::c15e_on_slot_event(const llama_moe_cache_slot_event & ev, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    if (!lctx->c15e_trace || !lctx->c15e_trace->fp) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(lctx->c15e_trace->mtx);
+    FILE * fp = lctx->c15e_trace->fp;
+    fprintf(fp,
+            "{\"type\":\"slot_cache\",\"eval_seq\":%llu,\"path\":\"slot_cache\",\"n_tokens\":%d,"
+            "\"virt_il\":%d,\"phys_il\":%d,\"pass_idx\":%d,\"group_id\":%d,\"group_n_slots\":%d,"
+            "\"owner\":%d,\"exec\":%d,\"n_unique\":%d,\"local_hits\":%d,\"remote_hits\":0,"
+            "\"cold_misses\":%d,\"cpu_misses\":%d,\"upload_bytes\":%llu,\"dio_bytes\":%llu,"
+            "\"mmap_bytes\":%llu,\"ids_sync_us\":%llu,\"reload_us\":%llu,\"total_us\":%llu",
+            (unsigned long long) lctx->c15e_trace->eval_seq, ev.n_tokens,
+            ev.virt_il, ev.phys_il, ev.pass_idx, ev.group_id, ev.group_n_slots,
+            ev.owner_dev_id, ev.exec_dev_id, ev.n_unique_ids, ev.local_hits,
+            ev.cold_misses, ev.cpu_misses,
+            (unsigned long long) ev.upload_bytes, (unsigned long long) ev.dio_bytes,
+            (unsigned long long) ev.mmap_bytes, (unsigned long long) ev.ids_sync_us,
+            (unsigned long long) ev.reload_us, (unsigned long long) ev.total_us);
+    if (lctx->c15e_trace->dump_ids && ev.uniq_ids != nullptr) {
+        fprintf(fp, ",\"ids\":[");
+        for (size_t i = 0; i < ev.n_uniq_ids; ++i) {
+            fprintf(fp, "%s%d", i > 0 ? "," : "", ev.uniq_ids[i]);
+        }
+        fprintf(fp, "]");
+    }
+    fprintf(fp, "}\n");
 }
 
 ggml_status llama_context::graph_compute(
@@ -4469,9 +4553,73 @@ ggml_status llama_context::graph_compute(
         moe_trace_v2->cur_t_start_ns = moe_trace_now_ns();
     }
 
+    const int64_t t_c15e_0 = (c15e_trace && c15e_trace->fp) ? ggml_time_us() : 0;
+    if (c15e_trace && c15e_trace->fp) {
+        std::lock_guard<std::mutex> lk(c15e_trace->mtx);
+        c15e_trace->eval_seq++;
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (c15e_trace && c15e_trace->fp) {
+        ggml_backend_sched_synchronize(sched.get());
+        const uint64_t step_wall_us = (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_c15e_0);
+        ggml_backend_sched_c15e_stats st;
+        ggml_backend_sched_get_c15e_stats(sched.get(), &st);
+
+        int32_t step_n_tokens = 0;
+        std::vector<std::string> cpu_mmid_names;
+        const int n_nodes_gf = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes_gf; ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node != nullptr && node->op == GGML_OP_MUL_MAT_ID) {
+                if (step_n_tokens == 0) {
+                    step_n_tokens = (int32_t) node->ne[2];
+                }
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), node);
+                if (b != nullptr && b == backend_cpu) {
+                    cpu_mmid_names.emplace_back(node->name);
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lk(c15e_trace->mtx);
+        FILE * fp = c15e_trace->fp;
+        fprintf(fp,
+                "{\"type\":\"eval_summary\",\"eval_seq\":%llu,\"n_tokens\":%d,\"owner_prefill\":%s,"
+                "\"step_wall_us\":%llu,\"n_splits\":%d,\"n_act_crossings\":%d,\"act_crossing_bytes\":%llu,"
+                "\"n_reallocs_same\":%d,\"n_reallocs_diff\":%d,\"n_reallocs_backend\":%d,\"backends\":[",
+                (unsigned long long) c15e_trace->eval_seq, step_n_tokens,
+                (moe_cache && moe_cache->owner_prefill_enabled()) ? "true" : "false",
+                (unsigned long long) step_wall_us, st.n_splits, st.n_act_crossings,
+                (unsigned long long) st.act_crossing_bytes,
+                n_reallocs_same, n_reallocs_diff, n_reallocs_backend);
+        for (int i = 0; i < st.n_backends; ++i) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(sched.get(), i);
+            const size_t csz = ggml_backend_sched_get_buffer_size(sched.get(), b);
+            size_t vf = 0, vt = 0;
+            ggml_backend_dev_t dev = ggml_backend_get_device(b);
+            if (dev != nullptr) {
+                ggml_backend_dev_memory(dev, &vf, &vt);
+            }
+            fprintf(fp,
+                    "%s{\"name\":\"%s\",\"compute_bytes\":%zu,\"vram_free_bytes\":%zu,"
+                    "\"host_wgt_copies\":%d,\"host_wgt_copy_bytes\":%llu,\"max_host_wgt_bytes\":%llu,"
+                    "\"n_mmid_nodes\":%d,\"n_mmid_host_wgt_nodes\":%d}",
+                    i > 0 ? "," : "", ggml_backend_name(b), csz, vf,
+                    st.host_wgt_copies[i], (unsigned long long) st.host_wgt_copy_bytes[i],
+                    (unsigned long long) st.max_host_wgt_bytes[i],
+                    st.n_mmid_nodes[i], st.n_mmid_host_wgt_nodes[i]);
+        }
+        fprintf(fp, "],\"cpu_mmid_layers\":[");
+        for (size_t i = 0; i < cpu_mmid_names.size(); ++i) {
+            fprintf(fp, "%s\"%s\"", i > 0 ? "," : "", cpu_mmid_names[i].c_str());
+        }
+        fprintf(fp, "]}\n");
+        fflush(fp);
     }
 
     if (moe_trace_v2 && moe_trace_v2->fp) {
@@ -4551,10 +4699,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    const bool do_c15e = lctx->c15e_trace && lctx->c15e_trace->fp;
+    const int64_t t_total0 = do_c15e ? ggml_time_us() : 0;
+    uint64_t ids_sync_us = 0;
+    uint64_t lcopy_us    = 0;
+    uint64_t dio_us      = 0;
+    uint64_t mmap_us     = 0;
+    uint64_t lcopy_bytes = 0;
+    uint64_t dio_bytes   = 0;
+    uint64_t mmap_bytes  = 0;
+    bool fresh_ids       = false;
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+        fresh_ids = true;
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+        const int64_t t_sync0 = do_c15e ? ggml_time_us() : 0;
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
+        if (do_c15e) {
+            ids_sync_us = (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_sync0);
+        }
 
         st.used.assign(n_expert, false);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
@@ -4566,6 +4730,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    }
+
+    llama_moe_cache_proj_audit audit;
+    if (do_c15e && lctx->moe_cache) {
+        audit = lctx->moe_cache->audit_large_proj(backend, src, st.used);
     }
 
     // group consecutive experts and copy them together
@@ -4582,13 +4751,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
         for (int64_t e = first; e <= last && lctx->moe_cache; ) {
+            const int64_t t_lc0 = do_c15e ? ggml_time_us() : 0;
             const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+            if (do_c15e && n > 0) {
+                lcopy_us    += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_lc0);
+                lcopy_bytes += (uint64_t) n * expert_size;
+            }
             if (n == 0) {
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            if (next < e) {
+                const size_t miss_sz = (size_t) (e - next) * expert_size;
+                if (lctx->moe_cache->upload_experts(src, dst, next*expert_size, miss_sz)) {
+                    dio_bytes += miss_sz;
+                } else {
+                    const int64_t t_m0 = do_c15e ? ggml_time_us() : 0;
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, miss_sz);
+                    if (do_c15e) {
+                        mmap_us    += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_m0);
+                        mmap_bytes += miss_sz;
+                    }
+                }
             }
             e   += n;
             next = e;
@@ -4598,15 +4782,85 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        if (size > 0) {
+            if (lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size)) {
+                dio_bytes += size;
+            } else {
+                const int64_t t_m0 = do_c15e ? ggml_time_us() : 0;
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+                if (do_c15e) {
+                    mmap_us    += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_m0);
+                    mmap_bytes += size;
+                }
+            }
         }
 
         first = last + 1;
     }
 
     if (lctx->moe_cache) {
+        const int64_t t_d0 = do_c15e ? ggml_time_us() : 0;
         lctx->moe_cache->flush_uploads(backend);
+        if (do_c15e) {
+            dio_us = (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_d0);
+        }
+    }
+
+    if (do_c15e) {
+        const uint64_t total_us = (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_total0);
+        int32_t virt_il = audit.phys_il;
+        const char * proj_name = "other";
+        if (strncmp(node->name, "ffn_moe_gate_up", 15) == 0) {
+            proj_name = "gate_up";
+        } else if (strncmp(node->name, "ffn_moe_up", 10) == 0) {
+            proj_name = "up";
+        } else if (strncmp(node->name, "ffn_moe_gate", 12) == 0) {
+            proj_name = "gate";
+        } else if (strncmp(node->name, "ffn_moe_down", 12) == 0) {
+            proj_name = "down";
+        }
+        if (const char * dash = strrchr(node->name, '-')) {
+            char * endp = nullptr;
+            const long v = strtol(dash + 1, &endp, 10);
+            if (endp != dash + 1 && *endp == '\0' && v >= 0 && v < (long) lctx->model.layers.size()) {
+                virt_il = (int32_t) v;
+            }
+        }
+        const int32_t pass_idx = (virt_il >= 0 && virt_il < (int32_t) lctx->c15e_trace->pass_idx_of.size())
+            ? lctx->c15e_trace->pass_idx_of[virt_il]
+            : 0;
+
+        std::lock_guard<std::mutex> lk(lctx->c15e_trace->mtx);
+        FILE * fp = lctx->c15e_trace->fp;
+        fprintf(fp,
+                "{\"type\":\"proj\",\"eval_seq\":%llu,\"path\":\"gpu_large\",\"n_tokens\":%lld,"
+                "\"virt_il\":%d,\"phys_il\":%d,\"pass_idx\":%d,\"proj\":\"%s\",\"tensor\":\"%s\","
+                "\"group_id\":%d,\"group_n_slots\":%d,\"group_n_filled\":%d,"
+                "\"owner\":%d,\"exec\":%d,\"exec_name\":\"%s\","
+                "\"n_unique\":%d,\"local_hits\":%d,\"remote_hits\":%d,\"cold_misses\":%d,"
+                "\"expert_bytes\":%llu,\"lcopy_bytes\":%llu,\"dio_bytes\":%llu,\"mmap_bytes\":%llu,"
+                "\"ids_sync_us\":%llu,\"lcopy_us\":%llu,\"dio_us\":%llu,\"mmap_us\":%llu,\"total_us\":%llu",
+                (unsigned long long) lctx->c15e_trace->eval_seq, (long long) ids->ne[1],
+                virt_il, audit.phys_il, pass_idx, proj_name, src->name,
+                audit.group_id, audit.group_n_slots, audit.group_n_filled,
+                audit.owner_dev_id, audit.exec_dev_id, ggml_backend_name(backend),
+                audit.n_unique_ids, audit.local_hits, audit.remote_resident_misses, audit.cold_misses,
+                (unsigned long long) audit.expert_bytes,
+                (unsigned long long) lcopy_bytes, (unsigned long long) dio_bytes, (unsigned long long) mmap_bytes,
+                (unsigned long long) ids_sync_us, (unsigned long long) lcopy_us,
+                (unsigned long long) dio_us, (unsigned long long) mmap_us, (unsigned long long) total_us);
+        if (lctx->c15e_trace->dump_ids && fresh_ids) {
+            fprintf(fp, ",\"ids\":[");
+            bool first_id = true;
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (st.used[e]) {
+                    fprintf(fp, "%s%lld", first_id ? "" : ",", (long long) e);
+                    first_id = false;
+                }
+            }
+            fprintf(fp, "]");
+        }
+        fprintf(fp, "}\n");
     }
 
     return true;

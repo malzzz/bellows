@@ -3327,6 +3327,59 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
     return sched->backends[backend_index];
 }
 
+void ggml_backend_sched_get_c15e_stats(ggml_backend_sched_t sched, struct ggml_backend_sched_c15e_stats * out) {
+    GGML_ASSERT(sched && out);
+    memset(out, 0, sizeof(*out));
+    out->n_splits   = sched->n_splits;
+    out->n_backends = std::min(sched->n_backends, GGML_SCHED_C15E_MAX_BACKENDS);
+
+    for (int s = 0; s < sched->n_splits; s++) {
+        const struct ggml_backend_sched_split * split = &sched->splits[s];
+        const int bid = split->backend_id;
+        for (int k = 0; k < split->n_inputs; k++) {
+            const struct ggml_tensor * inp = split->inputs[k].tensor;
+            if (inp == NULL || !ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[k])) {
+                continue;
+            }
+            const uint64_t nb = (uint64_t) ggml_nbytes(inp);
+            if (ggml_backend_sched_is_host_weight(inp)) {
+                if (bid >= 0 && bid < GGML_SCHED_C15E_MAX_BACKENDS) {
+                    out->host_wgt_copies[bid]++;
+                    out->host_wgt_copy_bytes[bid] += nb;
+                    if (nb > out->max_host_wgt_bytes[bid]) {
+                        out->max_host_wgt_bytes[bid] = nb;
+                    }
+                }
+            } else {
+                out->n_act_crossings++;
+                out->act_crossing_bytes += nb;
+            }
+        }
+        if (bid >= 0 && bid < GGML_SCHED_C15E_MAX_BACKENDS) {
+            for (int i = 0; i < split->graph.n_nodes; i++) {
+                const struct ggml_tensor * node = split->graph.nodes[i];
+                if (node != NULL && node->op == GGML_OP_MUL_MAT_ID) {
+                    out->n_mmid_nodes[bid]++;
+                    const struct ggml_tensor * w = node->src[0];
+                    bool is_host = w != NULL && ggml_backend_sched_is_host_weight(w);
+                    if (!is_host && w != NULL) {
+                        for (int k = 0; k < split->n_inputs; k++) {
+                            if (ggml_backend_sched_split_input_copy(sched, split, k) == w &&
+                                    ggml_backend_sched_is_host_weight(split->inputs[k].tensor)) {
+                                is_host = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (is_host) {
+                        out->n_mmid_host_wgt_nodes[bid]++;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // utils
 
 bool ggml_op_alloc_size_may_expand(enum ggml_op op) {

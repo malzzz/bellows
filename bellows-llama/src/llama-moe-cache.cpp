@@ -1268,6 +1268,7 @@ struct llama_moe_cache::impl {
         int32_t ig = -1;                    // -1 if the layer is not cached
         int32_t phys_il = -1;               // canonical physical layer index (deduplicates looped virtual layers)
         int32_t passes = 0;                 // number of virtual passes mapping to this physical layer on its device
+        int32_t pass_idx = 0;               // 0-indexed loop pass for this virtual layer
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
@@ -1348,6 +1349,13 @@ struct llama_moe_cache::impl {
     bool elastic_per_group = false;
     bool no_alloc_flag     = false;
 
+    // opt-in C15-E large-batch owner prefill hint (TOSH_C15E_OWNER_PREFILL=1, disabled by TOSH_C15E_OWNER_PREFILL_DISABLE=1)
+    bool owner_prefill = false;
+
+    // opt-in C15-E slot-cache event callback (nullptr unless TOSH_C15E_TRACE is set)
+    llama_moe_cache_slot_cb_t c15e_slot_cb = nullptr;
+    void * c15e_slot_cb_data = nullptr;
+
     size_t group_alloc_size_for(const group & g, int32_t n_slots, int32_t g_n_zero, size_t g_n_scalar) const {
         const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
         const int64_t ne2 = (int64_t) n_slots + g_n_zero + 1;
@@ -1376,6 +1384,15 @@ struct llama_moe_cache::impl {
             const char * el_dis = getenv("TOSH_C15C_ELASTIC_DISABLE");
             const bool disabled = el_dis != nullptr && el_dis[0] != '\0' && atoi(el_dis) != 0;
             elastic_per_group   = !disabled && el_en != nullptr && el_en[0] != '\0' && atoi(el_en) != 0;
+        }
+        {
+            const char * c15e_en  = getenv("TOSH_C15E_OWNER_PREFILL");
+            const char * c15e_dis = getenv("TOSH_C15E_OWNER_PREFILL_DISABLE");
+            const bool disabled   = c15e_dis != nullptr && c15e_dis[0] != '\0' && atoi(c15e_dis) != 0;
+            owner_prefill         = !disabled && c15e_en != nullptr && c15e_en[0] != '\0' && atoi(c15e_en) != 0;
+            if (owner_prefill) {
+                LLAMA_LOG_INFO("%s: C15-E owner prefill placement enabled (TOSH_C15E_OWNER_PREFILL=1)\n", __func__);
+            }
         }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1452,13 +1469,15 @@ struct llama_moe_cache::impl {
             });
             if (it_owner != owner_idxs.end()) {
                 const int32_t pil = phys_layers[*it_owner].il;
-                layers[il].phys_il = pil;
+                layers[il].phys_il  = pil;
+                layers[il].pass_idx = layers[pil].passes;
                 layers[pil].passes++;
                 continue;
             }
 
-            layers[il].phys_il = (int32_t) il;
-            layers[il].passes  = 1;
+            layers[il].phys_il  = (int32_t) il;
+            layers[il].passes   = 1;
+            layers[il].pass_idx = 0;
             owner_idxs.push_back(phys_layers.size());
             phys_layers.push_back({ (int32_t) il, id, std::move(experts), std::move(scales), std::move(scale_rows), n_scalar, layer_bytes });
         }
@@ -2564,6 +2583,7 @@ struct llama_moe_cache::impl {
         if (it == layer_of.end()) {
             return false;
         }
+        const int64_t t_total0 = c15e_slot_cb != nullptr ? ggml_time_us() : 0;
         const int32_t il      = it->second.first;
         const int32_t pil     = layers[il].phys_il >= 0 ? layers[il].phys_il : il;
         const bool    has_cpu = it->second.second;
@@ -2601,11 +2621,13 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
         ids.resize(ggml_nelements(sel));
-        const int64_t t_sync0 = c15c_timing ? ggml_time_us() : 0;
+        const bool want_timing = c15c_timing || c15e_slot_cb != nullptr;
+        const int64_t t_sync0 = want_timing ? ggml_time_us() : 0;
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        const uint64_t sync_us = want_timing ? (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_sync0) : 0;
         if (c15c_timing) {
-            devices[g.id].step_sync_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_sync0);
+            devices[g.id].step_sync_us += sync_us;
         }
 
         if (trace != nullptr) {
@@ -2636,8 +2658,10 @@ struct llama_moe_cache::impl {
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
-        const int64_t t_rel0 = c15c_timing ? ggml_time_us() : 0;
+        const int64_t t_rel0 = want_timing ? ggml_time_us() : 0;
         size_t bytes = 0;
+        uint64_t dio_bytes = 0;
+        uint64_t mmap_bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
@@ -2651,8 +2675,10 @@ struct llama_moe_cache::impl {
                 const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
                 if (use_reader) {
                     uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
+                    dio_bytes += n*expert_size;
                 } else {
                     ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                    mmap_bytes += n*expert_size;
                 }
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -2661,6 +2687,7 @@ struct llama_moe_cache::impl {
                         const size_t scale_size = rows*sizeof(float);
                         ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
                         bytes += n*scale_size;
+                        mmap_bytes += n*scale_size;
                     }
                 }
                 i += n;
@@ -2671,8 +2698,9 @@ struct llama_moe_cache::impl {
             reader->upload(backend, uploads);
             uploads.clear();
         }
+        const uint64_t reload_us = want_timing ? (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rel0) : 0;
         if (c15c_timing) {
-            devices[g.id].step_reload_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_rel0);
+            devices[g.id].step_reload_us += reload_us;
         }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
@@ -2688,6 +2716,39 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+
+        if (c15e_slot_cb != nullptr) {
+            int32_t virt_il = il;
+            if (const char * dash = std::strrchr(lookup->name, '-')) {
+                char * endp = nullptr;
+                const long v = std::strtol(dash + 1, &endp, 10);
+                if (endp != dash + 1 && *endp == '\0' && v >= 0 && v < (long) layers.size()) {
+                    virt_il = (int32_t) v;
+                }
+            }
+            llama_moe_cache_slot_event ev;
+            ev.virt_il       = virt_il;
+            ev.phys_il       = pil;
+            ev.pass_idx      = (virt_il >= 0 && virt_il < (int32_t) layers.size()) ? layers[virt_il].pass_idx : 0;
+            ev.owner_dev_id  = g.id;
+            ev.exec_dev_id   = g.id;
+            ev.group_id      = l.ig;
+            ev.group_n_slots = g.n_slots;
+            ev.n_tokens      = (int32_t) n_tokens;
+            ev.n_unique_ids  = (int32_t) g.lru.uniq.size();
+            ev.local_hits    = (int32_t) n_hit;
+            ev.cold_misses   = (int32_t) (fills.size() + cpu.size());
+            ev.cpu_misses    = (int32_t) cpu.size();
+            ev.upload_bytes  = bytes;
+            ev.dio_bytes     = dio_bytes;
+            ev.mmap_bytes    = mmap_bytes;
+            ev.ids_sync_us   = sync_us;
+            ev.reload_us     = reload_us;
+            ev.total_us      = (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_total0);
+            ev.uniq_ids      = g.lru.uniq.data();
+            ev.n_uniq_ids    = g.lru.uniq.size();
+            c15e_slot_cb(ev, c15e_slot_cb_data);
+        }
 
         return true;
     }
@@ -3736,4 +3797,105 @@ uint32_t llama_moe_cache::n_devices() const {
 
 bool llama_moe_cache::resize_budgets(const std::vector<size_t> & per_die_bytes, bool preserve_hot, resize_stats * out, uint64_t min_free_vram_bytes) {
     return pimpl->resize_budgets(per_die_bytes, preserve_hot, out, min_free_vram_bytes);
+}
+
+bool llama_moe_cache::owner_prefill_enabled() const {
+    return pimpl->owner_prefill;
+}
+
+ggml_backend_t llama_moe_cache::get_owner_prefill_backend(const ggml_tensor * w, int32_t il) const {
+    if (!pimpl->owner_prefill) {
+        return nullptr;
+    }
+    const auto * pb = pimpl->find_binding(w, il);
+    if (pb == nullptr || pb->id < 0 || pb->id >= (int32_t) pimpl->devices.size()) {
+        return nullptr;
+    }
+    return pimpl->devices[pb->id].backend;
+}
+
+llama_moe_cache_proj_audit llama_moe_cache::audit_large_proj(ggml_backend_t exec_backend, const ggml_tensor * w, const std::vector<bool> & used) const {
+    llama_moe_cache_proj_audit a;
+    if (w == nullptr) {
+        return a;
+    }
+    a.expert_bytes = (uint64_t) w->nb[2];
+    const auto it_dev = std::find_if(pimpl->devices.begin(), pimpl->devices.end(), [&](const auto & d) {
+        return d.backend == exec_backend;
+    });
+    if (it_dev != pimpl->devices.end()) {
+        a.exec_dev_id = (int32_t) (it_dev - pimpl->devices.begin());
+    }
+    const auto it_b = pimpl->bindings.find(w);
+    if (it_b == pimpl->bindings.end() || it_b->second.empty()) {
+        for (bool u : used) {
+            if (u) {
+                a.n_unique_ids++;
+                a.cold_misses++;
+            }
+        }
+        return a;
+    }
+
+    const auto * exec_pb  = a.exec_dev_id >= 0 ? pimpl->find_binding_dev(w, a.exec_dev_id) : nullptr;
+    const auto & owner_pb = exec_pb != nullptr ? *exec_pb : it_b->second.front();
+    const auto & owner_l  = pimpl->layers[owner_pb.il];
+    const int32_t pil     = owner_l.phys_il >= 0 ? owner_l.phys_il : owner_pb.il;
+    const auto & owner_g  = pimpl->groups[owner_l.ig];
+
+    a.phys_il        = pil;
+    a.owner_dev_id   = owner_pb.id;
+    a.proj_idx       = owner_pb.ip;
+    a.group_id       = owner_l.ig;
+    a.group_n_slots  = owner_g.n_slots;
+    a.group_n_filled = owner_g.lru.n_filled;
+
+    const int32_t * owner_slots = owner_g.lru.slot_map[pil];
+    const int32_t * exec_slots  = nullptr;
+    int32_t         exec_nslots = 0;
+    if (exec_pb != nullptr) {
+        const auto & exec_l = pimpl->layers[exec_pb->il];
+        const int32_t epil  = exec_l.phys_il >= 0 ? exec_l.phys_il : exec_pb->il;
+        const auto & exec_g = pimpl->groups[exec_l.ig];
+        exec_slots  = exec_g.lru.slot_map[epil];
+        exec_nslots = exec_g.n_slots;
+    }
+
+    for (size_t e = 0; e < used.size(); ++e) {
+        if (!used[e]) {
+            continue;
+        }
+        a.n_unique_ids++;
+        const bool hit_exec = exec_slots != nullptr && exec_slots[e] < exec_nslots;
+        if (hit_exec) {
+            a.local_hits++;
+        } else {
+            bool hit_remote = owner_slots != nullptr && owner_slots[e] < owner_g.n_slots;
+            if (!hit_remote && it_b->second.size() > 1) {
+                for (const auto & ob : it_b->second) {
+                    if (ob.id == a.exec_dev_id) {
+                        continue;
+                    }
+                    const auto & ol = pimpl->layers[ob.il];
+                    const int32_t opil = ol.phys_il >= 0 ? ol.phys_il : ob.il;
+                    const auto & og = pimpl->groups[ol.ig];
+                    if (og.lru.slot_map[opil] != nullptr && og.lru.slot_map[opil][e] < og.n_slots) {
+                        hit_remote = true;
+                        break;
+                    }
+                }
+            }
+            if (hit_remote) {
+                a.remote_resident_misses++;
+            } else {
+                a.cold_misses++;
+            }
+        }
+    }
+    return a;
+}
+
+void llama_moe_cache::set_c15e_slot_callback(llama_moe_cache_slot_cb_t cb, void * user_data) {
+    pimpl->c15e_slot_cb      = cb;
+    pimpl->c15e_slot_cb_data = user_data;
 }

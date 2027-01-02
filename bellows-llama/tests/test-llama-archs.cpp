@@ -1794,6 +1794,363 @@ static double check_c15c_elastic_resize(
     return max_nmse;
 }
 
+// Verify C15-E opt-in owner-local large-batch prefill placement on layer-split MoE models:
+// 1. Exact logit parity at boundary sizes (31, 32, 33, 40) vs stock OFF.
+// 2. Read-only cache invariant (moe_slots_filled unchanged by >32-token prefill).
+// 3. Multi-die placement proof: exec == owner, remote_hits == 0, local hits > 0 on non-0 dies,
+//    fewer graph splits and activation crossings than stock OFF.
+// 4. Hard kill-switch (TOSH_C15E_OWNER_PREFILL_DISABLE=1) reverts cleanly to stock placement.
+// 5. Post-C15-C-elastic-resize parity and owner placement.
+static double check_c15e_owner_prefill(
+        llama_model * model_dev,
+        const size_t n_gpu_devs,
+        const size_t moe_cache_size,
+        const float moe_cache_cpu_share) {
+    struct env_guard {
+        std::string key;
+        bool had = false;
+        std::string prev;
+        env_guard(const char * k, const char * val) : key(k) {
+            if (const char * p = getenv(k)) {
+                had = true;
+                prev = p;
+            }
+            if (val != nullptr) {
+                setenv(k, val, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~env_guard() {
+            if (had) {
+                setenv(key.c_str(), prev.c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    const llama_vocab * vocab = llama_model_get_vocab(model_dev);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<llama_token> tok40(40);
+    for (size_t i = 0; i < tok40.size(); ++i) {
+        tok40[i] = (llama_token) ((i * 7 + 3) % std::max<int32_t>(1, n_vocab));
+    }
+
+    auto make_params = [&]() {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx               = 256;
+        cp.n_batch             = 64;
+        cp.n_ubatch            = 64;
+        cp.n_seq_max           = 1;
+        cp.n_threads           = 4;
+        cp.n_threads_batch     = 4;
+        cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.moe_cache_size      = moe_cache_size;
+        cp.moe_cache_cpu_share = moe_cache_cpu_share;
+        return cp;
+    };
+
+    auto warm_cache = [&](llama_context * lctx) {
+        llama_memory_clear(llama_get_memory(lctx), true);
+        for (uint32_t i = 0; i < 4; ++i) {
+            common_batch batch(lctx);
+            batch.add(tok40[i], (llama_pos) i, 0, true);
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("C15-E warm_cache decode failed");
+            }
+        }
+    };
+
+    auto eval_fresh = [&](llama_context * lctx, uint32_t n_tok) -> std::vector<float> {
+        llama_memory_clear(llama_get_memory(lctx), true);
+        common_batch batch(lctx);
+        for (uint32_t i = 0; i < n_tok; ++i) {
+            batch.add(tok40[i], (llama_pos) i, 0, i + 1 == n_tok);
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("C15-E eval_fresh decode failed");
+        }
+        const float * lg = llama_get_logits_ith(lctx, (int32_t) n_tok - 1);
+        return std::vector<float>(lg, lg + n_vocab);
+    };
+
+    struct trace_summary {
+        int proj_total         = 0;
+        int proj_exec_owner    = 0;
+        int proj_exec_nonzero  = 0;
+        int local_hits_nonzero = 0;
+        int remote_hits_total  = 0;
+        int max_pass_idx       = -1;
+        int last_n_splits      = 0;
+        int last_act_crossings = 0;
+        int last_cpu_mmid      = 0;
+    };
+
+    auto parse_trace = [](const std::filesystem::path & p) -> trace_summary {
+        trace_summary ts;
+        std::ifstream f(p);
+        GGML_ASSERT(f.good());
+        std::string line;
+        auto find_int = [](const std::string & s, const char * key, int def_val = -999) -> int {
+            const std::string pat = std::string("\"") + key + "\":";
+            const size_t pos = s.find(pat);
+            if (pos == std::string::npos) {
+                return def_val;
+            }
+            return atoi(s.c_str() + pos + pat.size());
+        };
+        while (std::getline(f, line)) {
+            if (line.find("\"type\":\"proj\"") != std::string::npos) {
+                const int nt = find_int(line, "n_tokens", 0);
+                if (nt >= 40) {
+                    const int owner = find_int(line, "owner", -1);
+                    const int exec  = find_int(line, "exec", -1);
+                    const int lh    = find_int(line, "local_hits", 0);
+                    const int rh    = find_int(line, "remote_hits", 0);
+                    const int pidx  = find_int(line, "pass_idx", -1);
+                    ts.proj_total++;
+                    if (pidx > ts.max_pass_idx) {
+                        ts.max_pass_idx = pidx;
+                    }
+                    if (owner >= 0 && exec == owner) {
+                        ts.proj_exec_owner++;
+                    }
+                    if (exec > 0) {
+                        ts.proj_exec_nonzero++;
+                        ts.local_hits_nonzero += lh;
+                    }
+                    ts.remote_hits_total += rh;
+                }
+            } else if (line.find("\"type\":\"eval_summary\"") != std::string::npos) {
+                const int nt = find_int(line, "n_tokens", 0);
+                if (nt >= 40) {
+                    ts.last_n_splits      = find_int(line, "n_splits", 0);
+                    ts.last_act_crossings = find_int(line, "n_act_crossings", 0);
+                    const size_t cpos = line.find("\"cpu_mmid_layers\":[");
+                    if (cpos != std::string::npos) {
+                        const size_t cend = line.find(']', cpos);
+                        if (cend != std::string::npos && cend > cpos + 19) {
+                            int cnt = 1;
+                            for (size_t k = cpos + 19; k < cend; ++k) {
+                                if (line[k] == ',') {
+                                    cnt++;
+                                }
+                            }
+                            ts.last_cpu_mmid = cnt;
+                        } else {
+                            ts.last_cpu_mmid = 0;
+                        }
+                    }
+                }
+            }
+        }
+        return ts;
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string tag = std::to_string((unsigned long long) ggml_time_us());
+    const auto p_off   = tmp_dir / ("bellows_c15e_off_" + tag + ".jsonl");
+    const auto p_on    = tmp_dir / ("bellows_c15e_on_" + tag + ".jsonl");
+    const auto p_dis   = tmp_dir / ("bellows_c15e_dis_" + tag + ".jsonl");
+    const auto p_el    = tmp_dir / ("bellows_c15e_el_" + tag + ".jsonl");
+    const auto p_nooff = tmp_dir / ("bellows_c15e_nooff_" + tag + ".jsonl");
+    const auto p_np2   = tmp_dir / ("bellows_c15e_np2_" + tag + ".jsonl");
+    struct cleanup_files {
+        std::vector<std::filesystem::path> ps;
+        ~cleanup_files() {
+            for (const auto & p : ps) {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+        }
+    } cleaner { { p_off, p_on, p_dis, p_el, p_nooff, p_np2 } };
+
+    double max_nmse = 0.0;
+    std::vector<float> ref31, ref32, ref33, ref40;
+    trace_summary ts_off, ts_on, ts_dis, ts_el;
+
+    // 1. Stock OFF baseline
+    {
+        env_guard g1("TOSH_C15E_OWNER_PREFILL", nullptr);
+        env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", "1");
+        env_guard g3("TOSH_C15E_TRACE", p_off.string().c_str());
+        llama_context_ptr lctx(llama_init_from_model(model_dev, make_params()));
+        GGML_ASSERT(lctx != nullptr);
+        warm_cache(lctx.get());  // populate slot cache on all owning dies (1 tok/step fits small test budgets)
+        ref31 = eval_fresh(lctx.get(), 31);
+        ref32 = eval_fresh(lctx.get(), 32);
+        ref33 = eval_fresh(lctx.get(), 33);
+        ref40 = eval_fresh(lctx.get(), 40);
+    }
+    ts_off = parse_trace(p_off);
+    GGML_ASSERT(ts_off.proj_total > 0);
+
+    // 2. Opt-in C15-E ON
+    {
+        env_guard g1("TOSH_C15E_OWNER_PREFILL", "1");
+        env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", nullptr);
+        env_guard g3("TOSH_C15E_TRACE", p_on.string().c_str());
+        llama_context_ptr lctx(llama_init_from_model(model_dev, make_params()));
+        GGML_ASSERT(lctx != nullptr);
+        warm_cache(lctx.get());  // populate slot cache on all owning dies
+        const auto lg31 = eval_fresh(lctx.get(), 31);
+        const auto lg32 = eval_fresh(lctx.get(), 32);
+        const auto lg33 = eval_fresh(lctx.get(), 33);
+
+        // Read-only cache invariant across >32-token prefill
+        const auto snap_pre = llama_c15c_get_snapshot(lctx.get(), nullptr, { 0 }, false);
+        const auto lg40 = eval_fresh(lctx.get(), 40);
+        const auto snap_post = llama_c15c_get_snapshot(lctx.get(), nullptr, { 0 }, false);
+        GGML_ASSERT(snap_pre.dies.size() == snap_post.dies.size());
+        for (size_t di = 0; di < snap_pre.dies.size(); ++di) {
+            GGML_ASSERT(snap_pre.dies[di].moe_slots_filled == snap_post.dies[di].moe_slots_filled);
+            GGML_ASSERT(snap_pre.dies[di].moe_live_bytes == snap_post.dies[di].moe_live_bytes);
+        }
+
+        max_nmse = std::max(max_nmse, nmse(ref31, lg31));
+        max_nmse = std::max(max_nmse, nmse(ref32, lg32));
+        max_nmse = std::max(max_nmse, nmse(ref33, lg33));
+        max_nmse = std::max(max_nmse, nmse(ref40, lg40));
+    }
+    ts_on = parse_trace(p_on);
+    GGML_ASSERT(ts_on.proj_total == ts_off.proj_total);
+    GGML_ASSERT(ts_on.proj_exec_owner == ts_on.proj_total);
+    GGML_ASSERT(ts_on.remote_hits_total == 0);
+    if (n_gpu_devs >= 2 && ts_off.proj_exec_owner < ts_off.proj_total) {
+        // Multi-die layer split: owner prefill must execute on non-0 dies, hit their caches, and not add splits
+        GGML_ASSERT(ts_on.proj_exec_nonzero > 0);
+        GGML_ASSERT(ts_on.local_hits_nonzero > 0);
+        GGML_ASSERT(ts_off.proj_exec_nonzero == 0);
+        GGML_ASSERT(ts_off.remote_hits_total > 0);
+        GGML_ASSERT(ts_on.last_n_splits <= ts_off.last_n_splits);
+        GGML_ASSERT(ts_on.last_act_crossings <= ts_off.last_act_crossings);
+    }
+
+    // 3. Hard kill-switch (OWNER_PREFILL=1 + DISABLE=1 must exactly revert to stock)
+    {
+        env_guard g1("TOSH_C15E_OWNER_PREFILL", "1");
+        env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", "1");
+        env_guard g3("TOSH_C15E_TRACE", p_dis.string().c_str());
+        llama_context_ptr lctx(llama_init_from_model(model_dev, make_params()));
+        GGML_ASSERT(lctx != nullptr);
+        warm_cache(lctx.get());
+        const auto lg40 = eval_fresh(lctx.get(), 40);
+        max_nmse = std::max(max_nmse, nmse(ref40, lg40));
+    }
+    ts_dis = parse_trace(p_dis);
+    GGML_ASSERT(ts_dis.proj_exec_nonzero == 0);
+    GGML_ASSERT(ts_dis.last_n_splits == ts_off.last_n_splits);
+
+    // 4. Post-C15-C-elastic-resize owner placement + parity
+    {
+        env_guard g0("TOSH_C15C_ELASTIC", "1");
+        env_guard g0d("TOSH_C15C_ELASTIC_DISABLE", nullptr);
+        env_guard g1("TOSH_C15E_OWNER_PREFILL", "1");
+        env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", nullptr);
+        env_guard g3("TOSH_C15E_TRACE", p_el.string().c_str());
+        llama_context_ptr lctx(llama_init_from_model(model_dev, make_params()));
+        GGML_ASSERT(lctx != nullptr);
+        warm_cache(lctx.get());
+        const auto snap0 = llama_c15c_get_snapshot(lctx.get(), nullptr, { 0 }, false);
+        std::vector<size_t> moe_shrunk;
+        for (const auto & d : snap0.dies) {
+            moe_shrunk.push_back((size_t) std::max<uint64_t>(d.moe_reserved_bytes / 2, 16ull << 20));
+        }
+        const auto mr = llama_c15c_resize_partition(lctx.get(), nullptr, 512, moe_shrunk, false, true, 0);
+        GGML_ASSERT(mr.status == LLAMA_C15C_RESIZE_OK);
+        const auto lg40 = eval_fresh(lctx.get(), 40);
+        max_nmse = std::max(max_nmse, nmse(ref40, lg40));
+    }
+    ts_el = parse_trace(p_el);
+    GGML_ASSERT(ts_el.proj_total == ts_off.proj_total);
+    GGML_ASSERT(ts_el.proj_exec_owner == ts_el.proj_total);
+    GGML_ASSERT(ts_el.remote_hits_total == 0);
+    GGML_ASSERT(ts_on.max_pass_idx >= 1);
+
+    // 5. Safe fallback under --no-op-offload (must stay on CPU, zero GPU MUL_MAT_ID offload)
+    {
+        env_guard g1("TOSH_C15E_OWNER_PREFILL", "1");
+        env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", nullptr);
+        env_guard g3("TOSH_C15E_TRACE", p_nooff.string().c_str());
+        llama_context_params cp = make_params();
+        cp.op_offload = false;
+        llama_context_ptr lctx(llama_init_from_model(model_dev, cp));
+        GGML_ASSERT(lctx != nullptr);
+        const auto lg40 = eval_fresh(lctx.get(), 40);
+        max_nmse = std::max(max_nmse, nmse(ref40, lg40));
+    }
+    const auto ts_nooff = parse_trace(p_nooff);
+    GGML_ASSERT(ts_nooff.proj_total == 0);
+    GGML_ASSERT(ts_nooff.last_cpu_mmid > 0);
+
+    // 6. Clean no-op when moe_cache_size == 0
+    {
+        env_guard g1("TOSH_C15E_OWNER_PREFILL", "1");
+        env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", nullptr);
+        env_guard g3("TOSH_C15E_TRACE", nullptr);
+        llama_context_params cp = make_params();
+        cp.moe_cache_size = 0;
+        llama_context_ptr lctx(llama_init_from_model(model_dev, cp));
+        GGML_ASSERT(lctx != nullptr);
+        const auto lg40 = eval_fresh(lctx.get(), 40);
+        max_nmse = std::max(max_nmse, nmse(ref40, lg40));
+    }
+
+    // 7. Multi-slot (-np 2 --kv-unified) combined 40-token batch parity & owner placement
+    {
+        auto eval_np2 = [&](llama_context * lctx) -> std::vector<float> {
+            llama_memory_clear(llama_get_memory(lctx), true);
+            common_batch batch(lctx);
+            for (uint32_t i = 0; i < 20; ++i) {
+                batch.add(tok40[i], (llama_pos) i, 0, i == 19);
+            }
+            for (uint32_t i = 0; i < 20; ++i) {
+                batch.add(tok40[20 + i], (llama_pos) i, 1, i == 19);
+            }
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("C15-E np2 eval failed");
+            }
+            const float * lg0 = llama_get_logits_ith(lctx, 19);
+            const float * lg1 = llama_get_logits_ith(lctx, 39);
+            std::vector<float> out;
+            out.reserve((size_t) n_vocab * 2);
+            out.insert(out.end(), lg0, lg0 + n_vocab);
+            out.insert(out.end(), lg1, lg1 + n_vocab);
+            return out;
+        };
+        llama_context_params cp = make_params();
+        cp.n_seq_max  = 2;
+        cp.kv_unified = true;
+        std::vector<float> ref_np2;
+        {
+            env_guard g1("TOSH_C15E_OWNER_PREFILL", nullptr);
+            env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", "1");
+            env_guard g3("TOSH_C15E_TRACE", nullptr);
+            llama_context_ptr lctx(llama_init_from_model(model_dev, cp));
+            GGML_ASSERT(lctx != nullptr);
+            warm_cache(lctx.get());
+            ref_np2 = eval_np2(lctx.get());
+        }
+        {
+            env_guard g1("TOSH_C15E_OWNER_PREFILL", "1");
+            env_guard g2("TOSH_C15E_OWNER_PREFILL_DISABLE", nullptr);
+            env_guard g3("TOSH_C15E_TRACE", p_np2.string().c_str());
+            llama_context_ptr lctx(llama_init_from_model(model_dev, cp));
+            GGML_ASSERT(lctx != nullptr);
+            warm_cache(lctx.get());
+            const auto lg_np2 = eval_np2(lctx.get());
+            max_nmse = std::max(max_nmse, nmse(ref_np2, lg_np2));
+        }
+        const auto ts_np2 = parse_trace(p_np2);
+        GGML_ASSERT(ts_np2.proj_total == ts_off.proj_total);
+        GGML_ASSERT(ts_np2.proj_exec_owner == ts_np2.proj_total);
+        GGML_ASSERT(ts_np2.remote_hits_total == 0);
+    }
+
+    return max_nmse;
+}
+
 // verify NemoChonk -sm tensor with non-power-of-two head ratios (S_v=128 not divisible by H_v/H_dev) and uneven tensor_split
 static double check_nemochonk_uneven_tensor_split(
         const size_t seed, const float stdev,
@@ -2346,6 +2703,14 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_c15c <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (c15c-elastic)";
+                                }
+                                test_ok = false;
+                            }
+                            const double nmse_c15e = check_c15e_owner_prefill(
+                                    model_and_ctx_dev.first.get(), dc.devs.size(), dc.moe_cache_size, dc.moe_cache_cpu_share);
+                            if (!(nmse_c15e <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (c15e-owner)";
                                 }
                                 test_ok = false;
                             }

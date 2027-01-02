@@ -2743,6 +2743,9 @@ static bool ggml_metal_cpy_xdev_events(ggml_metal_t ctx_src, ggml_metal_t ctx_ds
 
 bool ggml_metal_cpy_xdev_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
                                const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    if (ggml_nbytes(src) == 0) {
+        return true;
+    }
     ggml_metal_fb_residual_flush(ctx_src, nil);
     if (ctx_dst != ctx_src) {
         ggml_metal_fb_residual_flush(ctx_dst, nil);
@@ -2765,6 +2768,9 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 }
 
 bool ggml_metal_cpy_tensor_async_ex(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst, bool prefer_events, bool hold_dst) {
+    if (ggml_nbytes(src) == 0) {
+        return true;
+    }
     ggml_metal_fb_residual_flush(ctx_src, nil);
     if (ctx_dst != ctx_src) {
         ggml_metal_fb_residual_flush(ctx_dst, nil);

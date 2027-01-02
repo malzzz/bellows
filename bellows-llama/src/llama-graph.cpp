@@ -2083,6 +2083,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
 
+    if (slots == nullptr && moe_cache != nullptr && sched != nullptr && il >= 0 && cparams.op_offload &&
+            w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)) {
+        if (ggml_backend_t owner = moe_cache->get_owner_prefill_backend(w, il)) {
+            if (ggml_backend_supports_op(owner, res) && ggml_backend_offload_op(owner, res)) {
+                ggml_backend_sched_set_tensor_backend(sched, res, owner);
+            }
+        }
+    }
+
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }

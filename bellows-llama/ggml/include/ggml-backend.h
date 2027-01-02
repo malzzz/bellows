@@ -389,6 +389,21 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
+    // Read-only split/staging telemetry for opt-in C15-E diagnostics (zero overhead when unused)
+    #define GGML_SCHED_C15E_MAX_BACKENDS 16
+    struct ggml_backend_sched_c15e_stats {
+        int32_t  n_splits;
+        int32_t  n_backends;
+        int32_t  n_act_crossings;
+        uint64_t act_crossing_bytes;
+        int32_t  host_wgt_copies[GGML_SCHED_C15E_MAX_BACKENDS];
+        uint64_t host_wgt_copy_bytes[GGML_SCHED_C15E_MAX_BACKENDS];
+        uint64_t max_host_wgt_bytes[GGML_SCHED_C15E_MAX_BACKENDS];
+        int32_t  n_mmid_nodes[GGML_SCHED_C15E_MAX_BACKENDS];
+        int32_t  n_mmid_host_wgt_nodes[GGML_SCHED_C15E_MAX_BACKENDS];
+    };
+    GGML_API void                 ggml_backend_sched_get_c15e_stats(ggml_backend_sched_t sched, struct ggml_backend_sched_c15e_stats * out);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
