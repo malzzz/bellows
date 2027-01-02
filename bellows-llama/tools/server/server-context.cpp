@@ -1609,6 +1609,7 @@ private:
                 { "moe_miss_bytes",   d.moe_step_miss_bytes },
                 { "moe_lcopy_bytes",  d.moe_step_large_copy_bytes },
                 { "moe_ldio_bytes",   d.moe_step_large_dio_bytes },
+                { "moe_host_hit_bytes", d.moe_step_host_hit_bytes },
                 { "moe_reload_us",    d.moe_step_reload_us },
                 { "moe_sync_us",      d.moe_step_sync_us },
             });

@@ -69,8 +69,28 @@ struct llama_moe_cache_die_stats {
     uint64_t step_miss_bytes       = 0;
     uint64_t step_large_copy_bytes = 0;
     uint64_t step_large_dio_bytes  = 0;
+    uint64_t step_host_hit_bytes   = 0;
     uint64_t step_reload_us        = 0;
     uint64_t step_sync_us          = 0;
+};
+
+struct llama_moe_cache_host_stats {
+    bool     enabled          = false;
+    uint64_t budget_bytes     = 0;
+    uint64_t headroom_bytes   = 0;
+    uint64_t used_bytes       = 0;
+    uint64_t peak_used_bytes  = 0;
+    uint64_t shadow_bytes     = 0;
+    uint64_t hits             = 0;
+    uint64_t hit_bytes        = 0;
+    uint64_t cold_misses      = 0;
+    uint64_t cold_miss_bytes  = 0;
+    uint64_t cap_misses       = 0;
+    uint64_t cap_miss_bytes   = 0;
+    uint64_t evictions        = 0;
+    uint64_t shadow_evictions = 0;
+    uint64_t failed_fills     = 0;
+    uint64_t pressure_pauses  = 0;
 };
 
 struct llama_moe_cache_proj_audit {
@@ -101,7 +121,9 @@ struct llama_moe_cache_slot_event {
     int32_t         local_hits    = 0;
     int32_t         cold_misses   = 0;
     int32_t         cpu_misses    = 0;
+    uint64_t        expert_bytes  = 0;
     uint64_t        upload_bytes  = 0;
+    uint64_t        host_hit_bytes = 0;
     uint64_t        dio_bytes     = 0;
     uint64_t        mmap_bytes    = 0;
     uint64_t        ids_sync_us   = 0;
@@ -155,7 +177,7 @@ public:
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
-    void flush_uploads(ggml_backend_t backend);
+    void flush_uploads(ggml_backend_t backend, uint64_t * out_host_hit_bytes = nullptr, uint64_t * out_dio_bytes = nullptr, uint64_t * out_mmap_bytes = nullptr);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
@@ -194,6 +216,10 @@ public:
     ggml_backend_t             get_owner_prefill_backend(const ggml_tensor * w, int32_t il) const;
     llama_moe_cache_proj_audit audit_large_proj(ggml_backend_t exec_backend, const ggml_tensor * w, const std::vector<bool> & used) const;
     void                       set_c15e_slot_callback(llama_moe_cache_slot_cb_t cb, void * user_data);
+
+    // opt-in C15-G bounded host expert tier telemetry (default OFF unless TOSH_C15G_HOST_CACHE_MIB set)
+    bool                       host_tier_enabled() const;
+    llama_moe_cache_host_stats get_host_tier_stats() const;
 
 private:
     struct impl;

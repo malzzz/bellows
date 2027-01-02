@@ -238,6 +238,7 @@ struct llama_c15c_die_snapshot {
     uint64_t moe_step_miss_bytes    = 0;
     uint64_t moe_step_large_copy_bytes = 0;
     uint64_t moe_step_large_dio_bytes  = 0;
+    uint64_t moe_step_host_hit_bytes   = 0;
     uint64_t moe_step_reload_us     = 0;
     uint64_t moe_step_sync_us       = 0;
 };
@@ -304,5 +305,26 @@ LLAMA_API llama_c15c_resize_metrics llama_c15c_resize_partition(
         bool                         preserve_live_kv,
         bool                         preserve_hot_moe,
         uint64_t                     min_free_vram_bytes);
+
+struct llama_c15g_host_stats {
+    bool     enabled          = false;
+    uint64_t budget_bytes     = 0;
+    uint64_t headroom_bytes   = 0;
+    uint64_t used_bytes       = 0;
+    uint64_t peak_used_bytes  = 0;
+    uint64_t shadow_bytes     = 0;
+    uint64_t hits             = 0;
+    uint64_t hit_bytes        = 0;
+    uint64_t cold_misses      = 0;
+    uint64_t cold_miss_bytes  = 0;
+    uint64_t cap_misses       = 0;
+    uint64_t cap_miss_bytes   = 0;
+    uint64_t evictions        = 0;
+    uint64_t shadow_evictions = 0;
+    uint64_t failed_fills     = 0;
+    uint64_t pressure_pauses  = 0;
+};
+
+LLAMA_API llama_c15g_host_stats llama_c15g_get_host_stats(const struct llama_context * ctx);
 
 LLAMA_API uint64_t llama_c15c_get_lease_gen(const struct llama_context * ctx);

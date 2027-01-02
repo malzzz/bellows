@@ -338,6 +338,7 @@ public:
             uint64_t                    min_free_vram_bytes);
 
     uint64_t c15c_get_lease_gen() const { return c15c_lease_gen; }
+    llama_c15g_host_stats c15g_get_host_stats() const;
 
 private:
     llm_graph_result * get_gf_res_prev();

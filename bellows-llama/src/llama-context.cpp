@@ -4499,13 +4499,13 @@ void llama_context::c15e_on_slot_event(const llama_moe_cache_slot_event & ev, vo
             "{\"type\":\"slot_cache\",\"eval_seq\":%llu,\"path\":\"slot_cache\",\"n_tokens\":%d,"
             "\"virt_il\":%d,\"phys_il\":%d,\"pass_idx\":%d,\"group_id\":%d,\"group_n_slots\":%d,"
             "\"owner\":%d,\"exec\":%d,\"n_unique\":%d,\"local_hits\":%d,\"remote_hits\":0,"
-            "\"cold_misses\":%d,\"cpu_misses\":%d,\"upload_bytes\":%llu,\"dio_bytes\":%llu,"
+            "\"cold_misses\":%d,\"cpu_misses\":%d,\"expert_bytes\":%llu,\"upload_bytes\":%llu,\"host_hit_bytes\":%llu,\"dio_bytes\":%llu,"
             "\"mmap_bytes\":%llu,\"ids_sync_us\":%llu,\"reload_us\":%llu,\"total_us\":%llu",
             (unsigned long long) lctx->c15e_trace->eval_seq, ev.n_tokens,
             ev.virt_il, ev.phys_il, ev.pass_idx, ev.group_id, ev.group_n_slots,
             ev.owner_dev_id, ev.exec_dev_id, ev.n_unique_ids, ev.local_hits,
             ev.cold_misses, ev.cpu_misses,
-            (unsigned long long) ev.upload_bytes, (unsigned long long) ev.dio_bytes,
+            (unsigned long long) ev.expert_bytes, (unsigned long long) ev.upload_bytes, (unsigned long long) ev.host_hit_bytes, (unsigned long long) ev.dio_bytes,
             (unsigned long long) ev.mmap_bytes, (unsigned long long) ev.ids_sync_us,
             (unsigned long long) ev.reload_us, (unsigned long long) ev.total_us);
     if (lctx->c15e_trace->dump_ids && ev.uniq_ids != nullptr) {
@@ -4705,9 +4705,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     uint64_t lcopy_us    = 0;
     uint64_t dio_us      = 0;
     uint64_t mmap_us     = 0;
-    uint64_t lcopy_bytes = 0;
-    uint64_t dio_bytes   = 0;
-    uint64_t mmap_bytes  = 0;
+    uint64_t lcopy_bytes    = 0;
+    uint64_t host_hit_bytes = 0;
+    uint64_t dio_bytes      = 0;
+    uint64_t mmap_bytes     = 0;
     bool fresh_ids       = false;
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
@@ -4763,9 +4764,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             if (next < e) {
                 const size_t miss_sz = (size_t) (e - next) * expert_size;
-                if (lctx->moe_cache->upload_experts(src, dst, next*expert_size, miss_sz)) {
-                    dio_bytes += miss_sz;
-                } else {
+                if (!lctx->moe_cache->upload_experts(src, dst, next*expert_size, miss_sz)) {
                     const int64_t t_m0 = do_c15e ? ggml_time_us() : 0;
                     ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, miss_sz);
                     if (do_c15e) {
@@ -4783,9 +4782,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            if (lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size)) {
-                dio_bytes += size;
-            } else {
+            if (!lctx->moe_cache || !lctx->moe_cache->upload_experts(src, dst, offset, size)) {
                 const int64_t t_m0 = do_c15e ? ggml_time_us() : 0;
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
                 if (do_c15e) {
@@ -4800,7 +4797,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     if (lctx->moe_cache) {
         const int64_t t_d0 = do_c15e ? ggml_time_us() : 0;
-        lctx->moe_cache->flush_uploads(backend);
+        lctx->moe_cache->flush_uploads(backend, &host_hit_bytes, &dio_bytes, &mmap_bytes);
         if (do_c15e) {
             dio_us = (uint64_t) std::max<int64_t>(0, ggml_time_us() - t_d0);
         }
@@ -4838,7 +4835,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 "\"group_id\":%d,\"group_n_slots\":%d,\"group_n_filled\":%d,"
                 "\"owner\":%d,\"exec\":%d,\"exec_name\":\"%s\","
                 "\"n_unique\":%d,\"local_hits\":%d,\"remote_hits\":%d,\"cold_misses\":%d,"
-                "\"expert_bytes\":%llu,\"lcopy_bytes\":%llu,\"dio_bytes\":%llu,\"mmap_bytes\":%llu,"
+                "\"expert_bytes\":%llu,\"lcopy_bytes\":%llu,\"host_hit_bytes\":%llu,\"dio_bytes\":%llu,\"mmap_bytes\":%llu,"
                 "\"ids_sync_us\":%llu,\"lcopy_us\":%llu,\"dio_us\":%llu,\"mmap_us\":%llu,\"total_us\":%llu",
                 (unsigned long long) lctx->c15e_trace->eval_seq, (long long) ids->ne[1],
                 virt_il, audit.phys_il, pass_idx, proj_name, src->name,
@@ -4846,7 +4843,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 audit.owner_dev_id, audit.exec_dev_id, ggml_backend_name(backend),
                 audit.n_unique_ids, audit.local_hits, audit.remote_resident_misses, audit.cold_misses,
                 (unsigned long long) audit.expert_bytes,
-                (unsigned long long) lcopy_bytes, (unsigned long long) dio_bytes, (unsigned long long) mmap_bytes,
+                (unsigned long long) lcopy_bytes, (unsigned long long) host_hit_bytes, (unsigned long long) dio_bytes, (unsigned long long) mmap_bytes,
                 (unsigned long long) ids_sync_us, (unsigned long long) lcopy_us,
                 (unsigned long long) dio_us, (unsigned long long) mmap_us, (unsigned long long) total_us);
         if (lctx->c15e_trace->dump_ids && fresh_ids) {
@@ -7314,6 +7311,7 @@ llama_c15c_snapshot llama_context::c15c_get_snapshot(
                 d.moe_step_miss_bytes       += ms.step_miss_bytes;
                 d.moe_step_large_copy_bytes += ms.step_large_copy_bytes;
                 d.moe_step_large_dio_bytes  += ms.step_large_dio_bytes;
+                d.moe_step_host_hit_bytes   += ms.step_host_hit_bytes;
                 d.moe_inflight_bytes        += ms.step_miss_bytes + ms.step_large_dio_bytes;
                 d.moe_step_reload_us        += ms.step_reload_us;
                 d.moe_step_sync_us          += ms.step_sync_us;
@@ -7615,4 +7613,33 @@ llama_c15c_resize_metrics llama_c15c_resize_partition(
 
 uint64_t llama_c15c_get_lease_gen(const struct llama_context * ctx) {
     return ctx != nullptr ? ctx->c15c_get_lease_gen() : 0;
+}
+
+llama_c15g_host_stats llama_context::c15g_get_host_stats() const {
+    llama_c15g_host_stats out;
+    if (!moe_cache) {
+        return out;
+    }
+    const auto st = moe_cache->get_host_tier_stats();
+    out.enabled          = st.enabled;
+    out.budget_bytes     = st.budget_bytes;
+    out.headroom_bytes   = st.headroom_bytes;
+    out.used_bytes       = st.used_bytes;
+    out.peak_used_bytes  = st.peak_used_bytes;
+    out.shadow_bytes     = st.shadow_bytes;
+    out.hits             = st.hits;
+    out.hit_bytes        = st.hit_bytes;
+    out.cold_misses      = st.cold_misses;
+    out.cold_miss_bytes  = st.cold_miss_bytes;
+    out.cap_misses       = st.cap_misses;
+    out.cap_miss_bytes   = st.cap_miss_bytes;
+    out.evictions        = st.evictions;
+    out.shadow_evictions = st.shadow_evictions;
+    out.failed_fills     = st.failed_fills;
+    out.pressure_pauses  = st.pressure_pauses;
+    return out;
+}
+
+llama_c15g_host_stats llama_c15g_get_host_stats(const struct llama_context * ctx) {
+    return ctx != nullptr ? ctx->c15g_get_host_stats() : llama_c15g_host_stats{};
 }
